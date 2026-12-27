@@ -62,6 +62,10 @@ let
     trap 'exit 0' TERM
     ip address add 172.16.0.2/32 dev dexgram0
     ip link set dexgram0 up
+    # Mirror TrustTunnel's per-link DNS setup using a test-only resolver.
+    ip route add 192.0.2.53/32 dev dexgram0
+    resolvectl dns dexgram0 192.0.2.53
+    resolvectl domain dexgram0 '~.'
     echo "Successfully connected to endpoint" >&2
     while true; do sleep 0.1; done
   '';
@@ -71,6 +75,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = {
     imports = [ ../nixos-module.nix ];
+    services.resolved.enable = true;
     services.dexgram-vpn = {
       enable = true;
       autoStart = false;
@@ -93,7 +98,7 @@ pkgs.testers.runNixOSTest {
       environment.XDG_CONFIG_HOME = "/var/lib/dexgram-test/config";
       environment.XDG_STATE_HOME = "/var/lib/dexgram-test";
       serviceConfig.KillMode = "mixed";
-      path = [ pkgs.iproute2 pkgs.gnugrep ];
+      path = [ pkgs.iproute2 pkgs.gnugrep pkgs.systemd ];
       script = ''
         if ! test -e "$XDG_CONFIG_HOME/dexgram-vpn/config.toml"; then
           ${client}/bin/dexgram-vpn login --file --account-stdin <<< '0123456789012345'
@@ -105,6 +110,9 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("systemd-resolved.service")
+    machine.succeed("systemctl show -p After --value dexgram-vpn.service | grep -F systemd-resolved.service")
+    machine.succeed("grep -F 'nameserver 127.0.0.53' /etc/resolv.conf")
     machine.wait_for_unit("dexgram-vpn-early.service")
     machine.succeed("dexgram-vpn firewall status | grep absent")
     machine.succeed("dexgram-vpn firewall check")
@@ -117,6 +125,9 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_open_port(18895)
     machine.succeed("systemctl start dexgram-test-tun")
     machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Paris'")
+    machine.succeed("resolvectl dns dexgram0 | grep -F 192.0.2.53")
+    machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
+    machine.fail("dexgram-vpn status | grep 'only LAN DNS'")
     # A second terminal controls the existing session without its custom API
     # or profile path. Only the original process reads the saved account.
     device = "/var/lib/dexgram-test/dexgram-vpn/device-id"
@@ -125,6 +136,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
     machine.succeed("dexgram-vpn connect AT")
     machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
+    machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.succeed("dexgram-vpn firewall status | grep connected")
     machine.succeed("dexgram-vpn connect --server paris.test")
     machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Paris'")
@@ -135,6 +147,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("dexgram-vpn disconnect")
     machine.wait_until_succeeds("dexgram-vpn firewall status | grep blocked")
     machine.wait_until_succeeds("systemctl show -p ActiveState --value dexgram-test-tun | grep -x inactive")
+    machine.fail("resolvectl dns dexgram0")
     machine.fail("dexgram-vpn firewall release")
     machine.succeed("dexgram-vpn lockdown-mode set off")
     machine.succeed("dexgram-vpn firewall status | grep absent")

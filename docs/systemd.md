@@ -113,6 +113,12 @@ Use the [pinned module in the README](../README.md#install-the-system-vpn-on-nix
 It installs the [early firewall unit](../systemd/dexgram-vpn-early.service)
 and the [connection unit](../systemd/dexgram-vpn.service).
 
+For automatic TUN DNS, set `services.resolved.enable = true;` alongside
+`services.dexgram-vpn`. The module orders the VPN after the resolver when
+enabled. If you enable it with a VPN already running, restart the VPN once
+so TrustTunnel can register `dexgram0` with the resolver. A SOCKS-only
+profile does not change system DNS. See [DNS recovery on NixOS](troubleshooting.md#recover-dns-on-nixos).
+
 If the first start failed with `78/CONFIG` because the profile was missing,
 check `dexgram-vpn login --help`. If `--system` is available, sign in and
 restart the service without rebuilding.

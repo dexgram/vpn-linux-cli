@@ -53,8 +53,18 @@ in "${dexgram.outPath}/nixos-module.nix")
 **Outside the list**, at the same level as `imports`, add the service
 settings. Start manually the first time so you can set up your account.
 
+> [!IMPORTANT]
+> **Enable `systemd-resolved` for automatic DNS in TUN mode.** Put
+> `services.resolved.enable = true;` alongside `services.dexgram-vpn`.
+> Declare it only once. TrustTunnel registers its DNS servers on `dexgram0`.
+> If your system keeps using a LAN router for DNS, the kill switch blocks
+> those queries and websites can fail to load even when the VPN says `Connected`.
+> In `/etc/dexgram-vpn/config.toml`, leave `upstreams = []` under `[dns]`
+> to use the VPN defaults.
+
 ```nix
 # DexGram VPN
+services.resolved.enable = true;
 services.dexgram-vpn = {
   enable = true;
   autoStart = false;
@@ -66,8 +76,15 @@ and verify that the installed CLI offers `--system`.
 
 ```sh
 sudo nixos-rebuild switch
+systemctl is-active systemd-resolved
 dexgram-vpn connect --help
 ```
+
+**Already connected when you enabled the resolver?** Once the rebuild
+finishes and the resolver is active, run `sudo systemctl restart dexgram-vpn`
+to register the tunnel DNS settings. Skip the login step and
+[verify DNS and HTTPS](#verify-dns-and-https). If DNS prevents the rebuild
+from downloading files, follow [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos).
 
 ### 2. Sign in once
 
@@ -98,8 +115,30 @@ sudo dexgram-vpn firewall check &&
 sudo dexgram-vpn connect
 ```
 
-Look for `Connected to` and `system kill switch on`. Check
-`resolvectl status dexgram0` for [DNS setup](docs/firewall.md#dns).
+Look for `Connected to` and `system kill switch on`.
+
+#### Verify DNS and HTTPS
+
+Check the [tunnel DNS settings](docs/firewall.md#dns), resolve a hostname
+and make an HTTPS request.
+
+```sh
+resolvectl status dexgram0
+getent ahostsv4 www.debian.org
+curl -fsS --max-time 15 -o /dev/null -w 'HTTP %{http_code}\n' https://www.debian.org/
+```
+
+Look for the `~.` routing domain on `dexgram0`, an IP address from `getent`
+and a successful response such as `HTTP 200` from `curl`. These checks test
+DNS and web access. They do not verify the VPN exit country.
+
+- **`Name or service not known`** indicates a name lookup failure.
+  Follow [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos).
+- **`ping` shows an IP address but gets no replies.** The name resolved.
+  [TrustTunnel's ICMP forwarding](https://github.com/TrustTunnel/TrustTunnel/blob/master/CONFIGURATION.md#icmp-settings)
+  is optional on the VPN server, and the destination can also ignore echo
+  requests. HTTPS can work normally in either case. Keep the kill switch on.
+
 To stop the service, run `sudo systemctl stop dexgram-vpn`. If a failed
 connection left Internet access blocked, see [recovery](docs/firewall.md#recover-after-a-failure).
 
@@ -305,8 +344,9 @@ The service reads `/etc/dexgram-vpn/config.toml` without a prompt or keyring.
   changes use a local Unix socket with peer UID checks. A change request
   sends only location filters and whether TUN is required. The running
   process reads the saved account. Server lists stay in memory.
-  Status is the most recent local connection state. It does not probe the
-  network or verify the exit country.
+  Status shows the most recent local connection state. For a protected
+  TUN it also warns when `/etc/resolv.conf` lists only LAN nameservers.
+  It does not probe the network or verify DNS answers or the exit country.
 
 ## Build and test
 

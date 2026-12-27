@@ -24,7 +24,7 @@ pub use api::{AccountRejected, Backend as Client};
 pub use catalog::{Catalog, Selection, Server};
 pub use config::Mode;
 pub use device::DeviceFingerprint;
-pub use dns::DnsSettings;
+pub use dns::{DnsSettings, system_dns_is_lan_only};
 pub use firewall::KillSwitch;
 pub use profile::Storage;
 pub use service::ServiceConfig;

@@ -453,12 +453,9 @@ fn connect(
     } else {
         "TrustTunnel default"
     };
+    let protected_tun = protection.is_some_and(|p| p.enabled);
     let tun_status = |location: &str, issue: bool| {
-        let switch = if protection.is_some_and(|p| p.enabled) {
-            "on"
-        } else {
-            "off"
-        };
+        let switch = if protected_tun { "on" } else { "off" };
         let warning = if issue {
             " (system DNS setup unconfirmed)"
         } else {
@@ -491,16 +488,17 @@ fn connect(
                 }
                 Event::DnsWarning => {
                     dns_issue = true;
-                    channel.update(tun_status(&location, true));
+                    channel.update_connection(tun_status(&location, true), protected_tun);
                 }
                 Event::Connected(mode) => {
                     online.store(true, Ordering::Release);
-                    channel.update(match mode {
+                    let status = match mode {
                         Mode::Socks(port) => {
                             format!("Connected to {location} · socks5h://127.0.0.1:{port}")
                         }
                         _ => tun_status(&location, dns_issue),
-                    });
+                    };
+                    channel.update_connection(status, protected_tun);
                     if run_mode == RunMode::Service && !ready {
                         readiness = systemd::ready();
                         if readiness.is_err() {

@@ -122,15 +122,19 @@ fn read_response(action: u8, stream: impl Read) -> Result<String> {
     Ok(response)
 }
 
-fn reply<'a>(action: u8, status: &'a str, stop: &AtomicBool) -> &'a str {
+fn reply(action: u8, status: &Mutex<Status>, stop: &AtomicBool) -> String {
     match action {
         DISCONNECT => {
             stop.store(true, Ordering::Relaxed);
-            "Disconnect requested."
+            "Disconnect requested.".into()
         }
-        STATUS if stop.load(Ordering::Relaxed) => "Disconnecting.",
-        STATUS => status,
-        _ => "Unknown command.",
+        STATUS if stop.load(Ordering::Acquire) => "Disconnecting.".into(),
+        STATUS => {
+            // Read it on each status request so fixing DNS is reflected immediately.
+            let current = status.lock().unwrap().clone();
+            current.render(dexgram_vpn::system_dns_is_lan_only)
+        }
+        _ => "Unknown command.".into(),
     }
 }
 
@@ -145,9 +149,26 @@ fn read_selection(reader: impl Read) -> Result<Selection> {
     Ok(selection)
 }
 
+#[derive(Clone, Default)]
+struct Status {
+    text: String,
+    protected_tun: bool,
+}
+
+impl Status {
+    fn render(mut self, lan_only: impl FnOnce() -> bool) -> String {
+        if self.protected_tun && lan_only() {
+            self.text.push_str(
+                " · Warning — /etc/resolv.conf lists only LAN DNS servers. The kill switch blocks direct DNS to them. Check systemd-resolved.",
+            );
+        }
+        self.text
+    }
+}
+
 fn serve(
     mut stream: impl Read + Write + Send + 'static,
-    message: &Mutex<String>,
+    message: &Mutex<Status>,
     stop: &AtomicBool,
     switch: Option<&SwitchHandler>,
     catalog: Option<&OnceLock<Catalog>>,
@@ -189,13 +210,12 @@ fn serve(
         }));
         return Ok(());
     }
-    let status = message.lock().unwrap().clone();
-    stream.write_all(reply(action[0], &status, stop).as_bytes())?;
+    stream.write_all(reply(action[0], message, stop).as_bytes())?;
     Ok(())
 }
 
 pub struct Control {
-    message: Arc<Mutex<String>>,
+    message: Arc<Mutex<Status>>,
     done: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -209,7 +229,10 @@ impl Control {
         let listener = UnixListener::bind_addr(&address()?)
             .context("Cannot bind the control socket. Run dexgram-vpn status")?;
         listener.set_nonblocking(true)?;
-        let message = Arc::new(Mutex::new("Connecting.".into()));
+        let message = Arc::new(Mutex::new(Status {
+            text: "Connecting.".into(),
+            protected_tun: false,
+        }));
         let done = Arc::new(AtomicBool::new(false));
         let status = Arc::clone(&message);
         let closed = Arc::clone(&done);
@@ -245,7 +268,14 @@ impl Control {
     }
 
     pub fn update(&self, status: String) {
-        *self.message.lock().unwrap() = status;
+        self.update_connection(status, false);
+    }
+
+    pub fn update_connection(&self, text: String, protected_tun: bool) {
+        *self.message.lock().unwrap() = Status {
+            text,
+            protected_tun,
+        };
     }
 }
 
@@ -317,7 +347,7 @@ mod tests {
         let output = Arc::new(Mutex::new(Vec::new()));
         serve(
             Stream(Cursor::new(vec![CATALOG]), Arc::clone(&output)),
-            &Mutex::new("Connected.".into()),
+            &Mutex::default(),
             &stop,
             None,
             Some(&catalog),
@@ -368,7 +398,7 @@ mod tests {
         let mut worker = None;
         serve(
             Stream(Cursor::new(bytes), Arc::clone(&output)),
-            &Mutex::new(String::new()),
+            &Mutex::default(),
             &AtomicBool::new(false),
             Some(&handler),
             None,
@@ -424,13 +454,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_protected_connection_warns_about_lan_dns_on_each_status_request() {
+        let status = Status {
+            text: "Connected.".into(),
+            protected_tun: true,
+        };
+        assert!(status.clone().render(|| true).contains("systemd-resolved"));
+        assert_eq!(status.render(|| false), "Connected.");
+        let proxy = Status {
+            text: "SOCKS".into(),
+            protected_tun: false,
+        };
+        assert_eq!(
+            proxy.render(|| panic!("must not inspect system DNS")),
+            "SOCKS"
+        );
+    }
+
+    #[test]
     fn only_disconnect_stops_the_tunnel() {
         let stop = AtomicBool::new(false);
-        assert_eq!(reply(STATUS, "Paris", &stop), "Paris");
-        assert_eq!(reply(b'?', "Paris", &stop), "Unknown command.");
+        let status = Mutex::new(Status {
+            text: "Paris".into(),
+            protected_tun: false,
+        });
+        assert_eq!(reply(STATUS, &status, &stop), "Paris");
+        assert_eq!(reply(b'?', &status, &stop), "Unknown command.");
         assert!(!stop.load(Ordering::Relaxed));
-        assert_eq!(reply(DISCONNECT, "Paris", &stop), "Disconnect requested.");
+        assert_eq!(reply(DISCONNECT, &status, &stop), "Disconnect requested.");
         assert!(stop.load(Ordering::Relaxed));
-        assert_eq!(reply(STATUS, "Paris", &stop), "Disconnecting.");
+        assert_eq!(reply(STATUS, &status, &stop), "Disconnecting.");
     }
 }

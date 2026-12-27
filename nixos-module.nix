@@ -2,6 +2,7 @@
 
 let
   cfg = config.services.dexgram-vpn;
+  resolver = lib.optional config.services.resolved.enable "systemd-resolved.service";
 in
 {
   options.services.dexgram-vpn = {
@@ -22,9 +23,12 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    warnings = lib.optional
-      (config.networking.nftables.enable && (config.networking.nftables.flushRuleset or false))
-      "A full nftables ruleset flush removes the DexGram kill switch. Use table-scoped updates and verify firewall reloads.";
+    warnings =
+      lib.optional
+        (config.networking.nftables.enable && (config.networking.nftables.flushRuleset or false))
+        "A full nftables ruleset flush removes the DexGram kill switch. Use table-scoped updates and verify firewall reloads."
+      ++ lib.optional (!config.services.resolved.enable)
+        "For automatic TUN DNS with DexGram VPN, set services.resolved.enable to true. The kill switch blocks direct DNS to LAN routers. You can ignore this warning if you already manage tunnel DNS or only use SOCKS.";
 
     # Never evaluate account credentials through Nix. The service reads the
     # private /etc/dexgram-vpn/config.toml file at runtime.
@@ -33,6 +37,9 @@ in
     systemd.services.dexgram-vpn = {
       overrideStrategy = "asDropin";
       wantedBy = lib.optional cfg.autoStart "multi-user.target";
+      # TrustTunnel configures per-link DNS with resolvectl during TUN setup.
+      wants = resolver;
+      after = resolver;
       path = [ pkgs.systemd ];
     };
   };
