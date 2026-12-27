@@ -3,6 +3,7 @@
 pkgs.mkShell {
   DEXGRAM_NFT = "${pkgs.nftables}/bin/nft";
   DEXGRAM_IP = "${pkgs.iproute2}/bin/ip";
+  DEXGRAM_SYSTEMD_RUN = "${pkgs.systemd}/bin/systemd-run";
   packages = with pkgs; [
     cargo
     rustc

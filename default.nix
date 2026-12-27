@@ -27,8 +27,10 @@ pkgs.rustPlatform.buildRustPackage {
   DEXGRAM_NFT = "${pkgs.nftables}/bin/nft";
   DEXGRAM_IP = "${pkgs.iproute2}/bin/ip";
   DEXGRAM_SYSTEMCTL = "${pkgs.systemd}/bin/systemctl";
+  DEXGRAM_SYSTEMD_RUN = "${pkgs.systemd}/bin/systemd-run";
   nativeBuildInputs = [ pkgs.makeWrapper ];
   postInstall = ''
+    test -x "$out/bin/dexgram-vpn-exclude"
     install -Dm644 LICENSE "$out/share/licenses/dexgram-vpn/LICENSE"
     install -Dm644 examples/config.toml.example "$out/share/dexgram-vpn/config.toml.example"
     for unit in systemd/dexgram-vpn*.service; do

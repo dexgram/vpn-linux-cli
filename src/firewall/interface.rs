@@ -47,7 +47,7 @@ fn parse(output: &[u8], index: u32) -> Result<Link> {
     Ok(Link { index, addresses })
 }
 
-fn ip() -> Result<&'static Path> {
+pub(super) fn ip() -> Result<&'static Path> {
     option_env!("DEXGRAM_IP")
         .into_iter()
         .chain([

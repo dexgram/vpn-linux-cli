@@ -7,7 +7,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use super::policy::{OWNER, Policy, TABLE};
+use super::exclude;
+use super::policy::{OWNER, Phase, Policy, TABLE};
 
 pub(crate) trait Runner {
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>>;
@@ -77,6 +78,40 @@ pub(super) struct Snapshot {
     entries: Vec<Value>,
 }
 
+impl Snapshot {
+    pub fn exclusions(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry["chain"]["name"] == "split_route")
+    }
+
+    fn has_hook(&self, name: &str, kind: &str, hook: &str, policy: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            let chain = &entry["chain"];
+            chain["hook"] == hook
+                && chain["policy"] == policy
+                && chain["name"] == name
+                && chain["type"] == kind
+        })
+    }
+}
+
+// Some nft versions render a cgroup by path until systemd removes it,
+// then by inode number. Compare the same kernel ID in both cases.
+fn resolve_slice(entries: &mut [Value], id: u64) {
+    for expr in entries
+        .iter_mut()
+        .filter_map(|entry| entry.get_mut("rule")?.get_mut("expr")?.as_array_mut())
+        .flatten()
+    {
+        if expr["match"]["left"]["socket"]["key"] == "cgroupv2"
+            && expr["match"]["right"] == exclude::SLICE
+        {
+            expr["match"]["right"] = Value::String(id.to_string());
+        }
+    }
+}
+
 fn entries(output: &[u8]) -> Result<Vec<Value>> {
     let mut doc: Value = serde_json::from_slice(output).context("nft must support JSON output.")?;
     let entries = doc["nftables"]
@@ -92,11 +127,15 @@ pub(super) struct Firewall<R>(pub R);
 
 impl<R: Runner> Firewall<R> {
     fn table(&self) -> Result<Snapshot> {
-        let entries = entries(
+        let slice = exclude::slice_id();
+        let mut entries = entries(
             &self
                 .0
                 .run(&["-j", "-n", "list", "table", "inet", "dexgram_vpn"], None)?,
         )?;
+        if let Some(id) = slice {
+            resolve_slice(&mut entries, id);
+        }
         let chains = || entries.iter().filter_map(|v| v.get("chain"));
         let phase = chains()
             .filter_map(|chain| chain["name"].as_str())
@@ -147,14 +186,16 @@ impl<R: Runner> Firewall<R> {
         );
         for hook in ["input", "output", "forward"] {
             ensure!(
-                current.entries.iter().any(|entry| {
-                    let chain = &entry["chain"];
-                    chain["hook"] == hook
-                        && chain["policy"] == "drop"
-                        && chain["name"] == hook
-                        && chain["type"] == "filter"
-                }),
+                current.has_hook(hook, "filter", hook, "drop"),
                 "Missing default-drop firewall chain."
+            );
+        }
+        if matches!(policy.phase, Phase::Excluding(_)) {
+            ensure!(
+                current.has_hook("split_route", "route", "output", "accept")
+                    && current.has_hook("split_reply", "filter", "prerouting", "accept")
+                    && current.has_hook("split_nat", "nat", "postrouting", "accept"),
+                "Missing application exclusion hooks."
             );
         }
         let rules = current
@@ -193,10 +234,23 @@ impl<R: Runner> Firewall<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firewall::policy::Phase;
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+
+    #[test]
+    fn only_normalize_the_known_cgroup_comparison() {
+        let mut rules = [json!({"rule":{"expr":[
+            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":exclude::SLICE}},
+            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":"other.slice"}},
+            {"match":{"left":{"meta":{"key":"oifname"}},"right":exclude::SLICE}}
+        ]}})];
+        resolve_slice(&mut rules, 42);
+        let expr = &rules[0]["rule"]["expr"];
+        assert_eq!(expr[0]["match"]["right"], "42");
+        assert_eq!(expr[1]["match"]["right"], "other.slice");
+        assert_eq!(expr[2]["match"]["right"], exclude::SLICE);
+    }
 
     const LIST: &[&str] = &["-j", "list", "tables"];
     const READ: &[&str] = &["-j", "-n", "list", "table", "inet", "dexgram_vpn"];

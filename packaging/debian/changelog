@@ -1,3 +1,10 @@
+dexgram-vpn (0.1.1-1) UNRELEASED; urgency=medium
+
+  * Install dexgram-vpn-exclude alongside the VPN client.
+  * Support per-application exclusions on protected TUN connections.
+
+ -- DexGram VPN maintainers <dexgram@users.noreply.github.com>  Sun, 27 Dec 2026 23:14:02 +0000
+
 dexgram-vpn (0.1.0-1) unstable; urgency=medium
 
   * Initial experimental Debian package with systemd units.

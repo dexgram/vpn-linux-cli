@@ -107,7 +107,7 @@ and reads the installed table back. The normal host firewall still applies.
 | `bootstrap` | Root TCP to the fixed bootstrap resolver addresses on port 443 |
 | `api` | Root TCP to the resolved API addresses on the origin's port |
 | `connecting` | Root TCP to the selected TrustTunnel gateway addresses on port 443 |
-| `connected` | The same gateway and the confirmed `dexgram0` device, matched by name and index |
+| `connected` | The same gateway, the confirmed `dexgram0` device matched by name and index, and any active [application exclusions](#application-exclusions) |
 
 - The baseline permits loopback, DHCP discovery, IPv6 neighbor discovery
   and related ICMP errors. Replies to endpoint connections are restricted
@@ -139,6 +139,58 @@ and reads the installed table back. The normal host firewall still applies.
   profiles can use `[killswitch].enabled = false`. Lockdown requires system
   protection. An opt-out can expose your public IP and DNS traffic. It
   leaves the engine's own `killswitch_enabled` flag enabled.
+
+## Application exclusions
+
+`dexgram-vpn-exclude COMMAND [ARG...]` starts a new program with direct
+Internet access while the rest of the machine stays protected. This works
+with the service or a protected foreground TUN. SOCKS5 is already opt-in
+per application. An unprotected TUN cannot grant exclusions.
+
+Use the launcher as your normal user. It requests a
+[systemd scope](https://man7.org/linux/man-pages/man1/systemd-run.1.html)
+in the system slice `dexgramexclude.slice`. The system manager authorizes
+the scope and may prompt through polkit. The program keeps your identity,
+terminal, environment and working directory. Do not use `sudo` to start a
+desktop application. If authorization fails, check your session's polkit
+agent. Avoid granting unrestricted systemd unit management.
+
+The supervisor checks the caller's kernel cgroup membership and confirms
+the rules over a separate local socket. It never accepts a program name,
+arguments, or a target PID. If setup fails, the launcher exits before
+starting the program. `dexgram-vpn-exclude --check` exercises the same
+setup with local route lookups. Test actual traffic separately.
+
+- Use systemd 254 or later, cgroup v2, iproute2 and nftables with
+  [socket cgroupv2 matching](https://netfilter.org/projects/nftables/manpage.html),
+  conntrack and masquerading. Reserve the top-level `dexgramexclude.slice`
+  for this launcher. Every program in this slice shares the exception.
+- Public TCP and UDP flows use packet and connection mark `0x44475801`.
+  IPv4 and IPv6 policy rules at priority `30799` consult the main table
+  before [TrustTunnel's rules](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/os_tunnel_linux.cpp).
+  Direct output also requires a matching socket. Only tracked replies
+  receive the return exception. A marked packet routed back to the TUN
+  is dropped. A host without native IPv6 may need an IPv4-only application
+  setting. Host firewall rules still apply.
+- On hosts with strict kernel reverse path filtering, check
+  [`src_valid_mark`](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html)
+  on the uplink and under `net.ipv4.conf.all`. One of them must be `1` so
+  replies are validated against the marked route. DexGram leaves sysctls
+  unchanged. Do not disable reverse path filtering.
+- Loopback, LAN policy, TCP and UDP ports 53 and 853, and ICMP keep their
+  normal rules. Use the system resolver for tunnel DNS. An application's
+  own HTTPS resolver can see your direct IP. A proxy, an existing browser
+  instance or a separate service can make connections in a different scope.
+- A reported tunnel outage or restart withdraws the exception. On a
+  successful reconnect, DexGram tries to restore it for surviving scopes.
+  Connections can break during a switch. Lockdown blocks direct Internet
+  access while the VPN is down, including for previously excluded programs.
+  A deliberate disconnect with lockdown off restores ordinary host routing.
+- While an excluded process is running, `sudo dexgram-vpn firewall status`
+  reports `application exclusions active`. The supervisor removes the
+  exception and its policy rules after the last process leaves, normally
+  within two seconds. After a forced termination the last rules can persist.
+  Follow [recovery after a failure](#recover-after-a-failure).
 
 ## DNS
 
@@ -191,7 +243,9 @@ overwrites `/etc/resolv.conf` or opens a direct DNS exception as a fallback.
 On a NixOS machine with KVM, run the disposable VM test. It exercises the
 real CLI with a local API fixture and a test engine that creates a TUN device.
 It switches countries and servers and verifies that the device ID stays
-the same. It also checks kernel packet filtering, firewall changes, a reboot
+the same. A separate simulated uplink tests per-application TCP and UDP,
+both IP families, DNS, policy conflicts and cleanup. The VM also checks
+kernel packet filtering, firewall changes, a reboot
 with lockdown, local sockets and the official engine configuration.
 It never uses your account or the host's network configuration.
 

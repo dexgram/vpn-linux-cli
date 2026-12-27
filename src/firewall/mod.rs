@@ -1,5 +1,6 @@
 //! System protection for TUN mode. A process exit must never implicitly
 //! reopen the network. Only a deliberate, successful stop can remove rules.
+pub mod exclude;
 mod interface;
 #[cfg(test)]
 mod lifecycle;
@@ -7,6 +8,7 @@ mod linux;
 #[cfg(all(test, feature = "netns-test"))]
 mod netns;
 mod policy;
+mod routing;
 mod state;
 
 use std::net::SocketAddr;
@@ -64,6 +66,18 @@ fn firewall() -> Result<Firewall<Nft>> {
     Ok(Firewall(Nft::locate()?))
 }
 
+// Only call while holding the exclusive TUN lease. A SIGKILL can leave
+// both our nft table and its two dedicated policy rules behind.
+fn idle_firewall() -> Result<Firewall<Nft>> {
+    let nft = firewall()?;
+    if nft.inspect()?.is_some_and(|snapshot| snapshot.exclusions()) {
+        if let Err(error) = routing::Routes::recover() {
+            eprintln!("Warning — cannot clean up previous application exclusions. {error}");
+        }
+    }
+    Ok(nft)
+}
+
 /// Validate a complete representative dual-stack ruleset in nft check mode.
 /// No rules are committed. The interface index is a numeric test value.
 pub fn check() -> Result<()> {
@@ -82,7 +96,13 @@ pub fn check() -> Result<()> {
 /// The last kernel policy is distinct from the user preference and from
 /// the engine's connection state, particularly after a process crash.
 pub fn status() -> Result<Option<String>> {
-    Ok(firewall()?.inspect()?.map(|snapshot| snapshot.label))
+    Ok(firewall()?.inspect()?.map(|snapshot| {
+        if snapshot.exclusions() {
+            format!("{} · application exclusions active", snapshot.label)
+        } else {
+            snapshot.label
+        }
+    }))
 }
 
 pub fn lockdown(default: KillSwitch) -> Result<bool> {
@@ -93,10 +113,15 @@ pub fn lockdown(default: KillSwitch) -> Result<bool> {
 /// Never tear down a live session's policy, even when switching lockdown off.
 pub fn set_lockdown(default: KillSwitch, preference: Option<bool>) -> Result<bool> {
     let state = State::lock()?;
-    if !preference.unwrap_or(default.lockdown) && state.lease()?.is_some() {
-        interface::ensure_free()?;
-    }
-    update_lockdown(state, firewall()?, default, preference)
+    let nft = if let Some(_idle) = state.lease()? {
+        if !preference.unwrap_or(default.lockdown) {
+            interface::ensure_free()?;
+        }
+        idle_firewall()?
+    } else {
+        firewall()?
+    };
+    update_lockdown(state, nft, default, preference)
 }
 
 fn update_lockdown(
@@ -168,7 +193,7 @@ pub fn release(default: KillSwitch) -> Result<()> {
         "Lockdown is enabled. Run 'sudo dexgram-vpn lockdown-mode set off' to disable it."
     );
     interface::ensure_free()?;
-    firewall()?.remove()
+    idle_firewall()?.remove()
 }
 
 pub(crate) struct Protection<R = Nft> {
@@ -177,6 +202,7 @@ pub(crate) struct Protection<R = Nft> {
     expected: Snapshot,
     checked: Instant,
     server: Vec<SocketAddr>,
+    exclusions: Option<exclude::Exclusions>,
 }
 
 impl<R: Runner> Protection<R> {
@@ -205,25 +231,40 @@ impl<R: Runner> Protection<R> {
     }
 
     pub fn link(&mut self, connected: bool, stop: &AtomicBool) -> Result<()> {
-        let link;
-        let phase = if connected {
-            link = interface::ready(stop)?;
-            Phase::Connected(&link)
+        if connected {
+            let link = interface::ready(stop)?;
+            self.install(Phase::Connected(&link), &self.server.clone())?;
+            self.listen_for_exclusions(link)
         } else {
-            Phase::Connecting
-        };
-        self.install(phase, &self.server.clone())
+            self.install(Phase::Connecting, &self.server.clone())?;
+            self.exclusions = None;
+            Ok(())
+        }
+    }
+
+    pub fn withdraw_exclusions(&mut self) -> Result<()> {
+        if self.expected.exclusions() {
+            self.install(Phase::Connecting, &self.server.clone())?;
+        }
+        self.exclusions = None;
+        Ok(())
     }
 
     pub fn verify(&mut self) -> Result<()> {
-        if self.checked.elapsed() >= Duration::from_secs(2) {
+        let request = self
+            .exclusions
+            .as_ref()
+            .and_then(exclude::Exclusions::request);
+        if request.is_some() || self.checked.elapsed() >= Duration::from_secs(2) {
             self.checked = Instant::now();
             if let Err(error) = self.nft.verify(&self.expected) {
                 // Close exits before waiting for TrustTunnel to shut down.
                 self.install(Phase::Blocked, &[])
                     .context("Cannot restore the changed firewall policy.")?;
+                self.exclusions = None;
                 return Err(error.context("Firewall integrity check failed. Stopping the tunnel."));
             }
+            self.sync_exclusions(request, false)?;
         }
         Ok(())
     }
@@ -245,7 +286,7 @@ pub(crate) fn with_protection(
     let Some(settings) = settings else {
         return start(None);
     };
-    tun_session(settings, stop, preserve, State::lock, firewall, start)
+    tun_session(settings, stop, preserve, State::lock, idle_firewall, start)
 }
 
 fn tun_session<R: Runner>(
@@ -278,6 +319,7 @@ fn tun_session<R: Runner>(
         expected,
         allow_lan: settings.allow_lan,
         server: Vec::new(),
+        exclusions: None,
         checked: Instant::now(),
     };
     let result = start(Some(&mut protection));
@@ -298,6 +340,8 @@ fn tun_session<R: Runner>(
             .apply(settings.blocked())
             .context("Cannot confirm the blocking policy. Check the system firewall.")?;
     }
+    // Remove our routing policy before another supervisor can take the lease.
+    drop(protection);
     // Drop the session lease while the state directory is still locked.
     // A concurrent lockdown command must see the final, idle state.
     drop(lease);

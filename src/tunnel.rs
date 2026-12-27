@@ -148,8 +148,17 @@ impl Prepared {
             |client, file| Running::start(Command::new(client), file),
             gateway_tcp,
         )?;
-        let result = child.supervise(self.mode, stop, protection, probe, &mut notify);
+        let result = child.supervise(
+            self.mode,
+            stop,
+            protection.as_deref_mut(),
+            probe,
+            &mut notify,
+        );
+        // Close direct paths before waiting for the engine to restore routes.
+        let withdrawn = protection.map(Protection::withdraw_exclusions).transpose();
         child.shutdown()?;
+        withdrawn?;
         // The engine may report the reason just after the probe fails.
         // Both log readers have now finished processing its output.
         if result.is_err() && self.mode != Mode::Tun && !stop.load(Ordering::Relaxed) {

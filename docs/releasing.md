@@ -38,7 +38,7 @@ sudo apt install build-essential dpkg-dev ca-certificates cargo curl rustc xz-ut
 
 The builder runs the Rust tests with `Cargo.lock`, verifies the pinned
 TrustTunnel archive and runs the engine configuration test.
-It packages both executables and licenses, systemd units, an example
+It packages both DexGram commands, TrustTunnel, licenses, systemd units, an example
 profile and installation instructions. `dpkg-shlibdeps` calculates shared
 library dependencies. The build runs `tests/deb.sh` against the extracted
 package before writing the `.deb` and its `.sha256` file to `target/dist/`.

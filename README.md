@@ -6,6 +6,12 @@ to run a **SOCKS5 proxy** for selected applications or a **TUN interface**
 for the whole machine. You need an active subscription and your 16-digit
 DexGram account number.
 
+> [!NOTE]
+> **0.1.1 test branch.** This branch adds [per-application exclusions](#exclude-an-application).
+> The stable 0.1.0 downloads do not include the new launcher. To test it,
+> use the [Debian or Ubuntu build](#test-011-on-debian-or-ubuntu) or
+> [NixOS branch import](#test-011-on-nixos).
+
 | Distribution | Installation | Testing status |
 | --- | --- | --- |
 | Debian 13 | [`.deb` for amd64](#install-on-debian-and-ubuntu) | **Experimental.** Package checks passed. Live VPN untested. |
@@ -13,8 +19,9 @@ DexGram account number.
 | NixOS | [Module for x86_64 and aarch64](#install-the-system-vpn-on-nixos) | Live connection tested. Boot and firewall recovery still need testing. |
 
 Already installed? [Check the connection](#first-connection),
-[save your account](#save-your-account) or
-[switch countries or servers](#switch-countries-or-servers).
+[save your account](#save-your-account),
+[switch countries or servers](#switch-countries-or-servers) or
+[exclude an application](#exclude-an-application).
 
 ## Install on Debian and Ubuntu
 
@@ -23,7 +30,7 @@ Already installed? [Check the connection](#first-connection),
 > test machine with systemd. On both distributions, we still need to verify
 > a live tunnel, DNS, recovery after a network outage and startup at boot.
 
-### Install the package
+### Install stable 0.1.0
 
 The [0.1.0 release](https://github.com/dexgram/vpn-linux-cli/releases/tag/0.1.0)
 includes an `amd64` package built on Debian 13. Check that
@@ -51,6 +58,21 @@ VPN stopped and disabled at boot. It creates no account profile. See the
 For a [SOCKS5 proxy](#use-a-local-socks5-proxy), you can skip system DNS
 setup. For a system-wide VPN, check the resolver on [Debian 13](#debian-13)
 or [Ubuntu 24.04 LTS](#ubuntu-2404-lts) before connecting.
+
+### Test 0.1.1 on Debian or Ubuntu
+
+From a checkout of this branch, [build the package](docs/releasing.md#test-a-local-debian-build)
+and install the local build instead of the 0.1.0 download. For amd64, run
+
+```sh
+./scripts/build-deb
+cd target/dist
+sha256sum --check dexgram-vpn_0.1.1-1_amd64.deb.sha256 &&
+sudo apt install ./dexgram-vpn_0.1.1-1_amd64.deb
+```
+
+If upgrading a running service, restart it from a local console with
+`sudo systemctl restart dexgram-vpn`. This interrupts the connection.
 
 ### Debian 13
 
@@ -129,6 +151,29 @@ the [commit for release 0.1.0](https://github.com/dexgram/vpn-linux-cli/commit/b
   };
 in "${dexgram.outPath}/nixos-module.nix")
 ```
+
+### Test 0.1.1 on NixOS
+
+To follow the test branch on GitHub, use this import instead of either
+stable example. If you already have a top-level `dexgram = builtins.fetchGit`
+block, change its `ref` to `"refs/heads/0.1.1"` and remove the pinned `rev`.
+Keep your existing `imports` entry.
+
+```nix
+# DexGram VPN 0.1.1 test branch
+(let
+  dexgram = builtins.fetchGit {
+    url = "https://github.com/dexgram/vpn-linux-cli.git";
+    ref = "refs/heads/0.1.1";
+  };
+in "${dexgram.outPath}/nixos-module.nix")
+```
+
+This trusts new commits on the branch at rebuild time.
+[Nix caches the branch](https://nix.dev/manual/nix/stable/language/builtins.html#builtins-fetchGit).
+To test the latest pushed commit, run `sudo nixos-rebuild test --option tarball-ttl 0`
+from a local console after configuring the service below. Return to the
+stable import when testing is complete.
 
 ### Configure the service
 
@@ -287,6 +332,44 @@ before restarting, then fetches fresh loads. The new selection replaces
 the old filters and persists across reboots. You can
 [switch destinations](docs/systemd.md#change-the-destination) without
 running `login` again.
+
+## Exclude an application
+
+> [!WARNING]
+> **Experimental in 0.1.1.** Update both the launcher and the running
+> VPN service before testing. Excluded applications expose your
+> **direct IP address** to the sites they contact.
+
+With a protected TUN connected, run `dexgram-vpn-exclude` as your normal
+user. systemd may ask you to authorize the application scope. The first
+command checks the local rules and routes without starting an application.
+
+```sh
+dexgram-vpn --version
+dexgram-vpn-exclude --version
+dexgram-vpn-exclude --check
+dexgram-vpn-exclude firefox --no-remote -P
+```
+
+Close existing instances first or choose a separate browser profile. The
+exclusion applies to new TCP and UDP sockets opened by the program and
+children that stay in its scope. Other applications keep using the VPN.
+Close the excluded processes to end the exception. Start the application
+normally to use the VPN again.
+
+To compare IPv4 addresses, these optional requests share both exit addresses
+with the same external IP checker. The second request should show your
+Internet provider's address.
+
+```sh
+curl -4fsS --noproxy '*' https://api.ipify.org && echo
+dexgram-vpn-exclude curl -4fsS --noproxy '*' https://api.ipify.org && echo
+```
+
+System DNS keeps using the tunnel. A browser's own DNS over HTTPS can
+travel directly. An explicit application proxy still applies. See the
+[requirements and limits](docs/firewall.md#application-exclusions) before
+relying on this feature.
 
 ## Save your account
 

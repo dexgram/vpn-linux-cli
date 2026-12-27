@@ -22,6 +22,8 @@ done
 cli=$root/usr/bin/dexgram-vpn
 upstream=${version%%[-~]*}
 [[ $("$cli" --version) == "dexgram-vpn $upstream" ]]
+[[ $("$cli-exclude" --version) == "dexgram-vpn-exclude $upstream" ]]
+"$cli-exclude" --help | grep -F -- '--check' >/dev/null
 "$cli" connect --help | grep -F -- '--system' >/dev/null
 units=$root/usr/lib/systemd/system
 grep -Fx 'ExecStart=/usr/bin/dexgram-vpn service' "$units/dexgram-vpn.service" >/dev/null

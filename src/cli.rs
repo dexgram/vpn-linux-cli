@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
     name = "dexgram-vpn",
     version,
     about = "DexGram VPN client for Linux",
-    after_help = "Use 'dexgram-vpn connect AT' with your saved account.\nUse 'sudo dexgram-vpn connect AT' after 'sudo dexgram-vpn login --system'.",
+    after_help = "Use 'dexgram-vpn connect AT' with your saved account.\nUse 'sudo dexgram-vpn connect AT' after 'sudo dexgram-vpn login --system'.\nUse 'dexgram-vpn-exclude COMMAND [ARG...]' to run an application outside a protected TUN.",
     arg_required_else_help = true
 )]
 pub struct Cli {

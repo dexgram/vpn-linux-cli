@@ -60,7 +60,7 @@ mkdir -p "$root/DEBIAN" "$doc/examples"
 cp packaging/debian/{control,changelog} "$work/debian/"
 
 # Do not embed Nix store overrides or pick up a cross-compiled binary.
-unset DEXGRAM_NFT DEXGRAM_IP DEXGRAM_SYSTEMCTL CARGO_BUILD_TARGET
+unset DEXGRAM_NFT DEXGRAM_IP DEXGRAM_SYSTEMCTL DEXGRAM_SYSTEMD_RUN CARGO_BUILD_TARGET
 cargo test --locked --target-dir target
 
 if [[ $bundled == yes ]]; then
@@ -87,13 +87,14 @@ flags=${RUSTFLAGS:-}
 flags=${CARGO_ENCODED_RUSTFLAGS-${flags// /$'\x1f'}}
 flags+="${flags:+$'\x1f'}--remap-path-prefix=$(pwd -P)=/usr/src/dexgram-vpn"
 flags+=$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/share/cargo"
-CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked --release --target-dir target --bin dexgram-vpn
+CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked --release --target-dir target --bins
 cli=target/release/dexgram-vpn
 if [[ $("$cli" --version) != "dexgram-vpn $upstream" ]]; then
     echo "Update packaging/debian/changelog to match Cargo.toml." >&2
     exit 1
 fi
 install -Dm755 "$cli" "$root/usr/bin/dexgram-vpn"
+install -Dm755 target/release/dexgram-vpn-exclude "$root/usr/bin/dexgram-vpn-exclude"
 for unit in systemd/dexgram-vpn{,-early}.service; do
     dest=$root/usr/lib/systemd/system/${unit##*/}
     install -Dm644 "$unit" "$dest"
@@ -112,7 +113,7 @@ done
 filename=dexgram-vpn_${version}_${arch}.deb
 (
     cd "$work"
-    binaries=(debian/dexgram-vpn/usr/bin/dexgram-vpn)
+    binaries=(debian/dexgram-vpn/usr/bin/dexgram-vpn{,-exclude})
     engine=debian/dexgram-vpn/usr/libexec/dexgram-vpn/trusttunnel_client
     if [[ -f $engine ]]; then
         # A statically linked engine contributes no shared library dependencies.

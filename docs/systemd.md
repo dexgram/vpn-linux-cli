@@ -151,6 +151,7 @@ DNS. Use a trusted checkout. Build and download as an ordinary user.
 cargo build --locked --release
 ./scripts/fetch-engine
 sudo install -Dm755 target/release/dexgram-vpn /usr/local/bin/dexgram-vpn
+sudo install -Dm755 target/release/dexgram-vpn-exclude /usr/local/bin/dexgram-vpn-exclude
 sudo install -Dm755 target/libexec/dexgram-vpn/trusttunnel_client /usr/local/libexec/dexgram-vpn/trusttunnel_client
 sudo install -Dm644 LICENSE /usr/local/share/licenses/dexgram-vpn/LICENSE
 sudo install -Dm644 target/libexec/dexgram-vpn/LICENSE /usr/local/share/licenses/trusttunnel-client/LICENSE

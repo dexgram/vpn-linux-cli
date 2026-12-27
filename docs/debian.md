@@ -26,6 +26,16 @@ and does not enable either unit. `libsecret-tools` and a desktop Secret
 Service are needed for a personal keyring login. A system login works
 without them.
 
+### Excluding an application
+
+Packages built from the 0.1.1 test branch also install
+`/usr/bin/dexgram-vpn-exclude`. The published 0.1.0 package predates this
+feature. After upgrading, restart the VPN service to load the matching
+supervisor. From a regular user session with a protected TUN connected,
+run `dexgram-vpn-exclude --check`. The system manager may require a polkit
+authentication agent. See [application exclusions](https://github.com/dexgram/vpn-linux-cli/blob/0.1.1/docs/firewall.md#application-exclusions)
+for the network requirements and privacy implications.
+
 ### Only for a package with `~external` in its name
 
 This local test build needs a separate TrustTunnel client. Use these
@@ -34,8 +44,8 @@ and verify the pinned archive as your normal user. The personal client
 can use this directory directly.
 
 ```sh
-sha256sum -c dexgram-vpn_0.1.0~external1-1_amd64.deb.sha256 &&
-sudo apt install curl ./dexgram-vpn_0.1.0~external1-1_amd64.deb
+sha256sum -c dexgram-vpn_0.1.1~external1-1_amd64.deb.sha256 &&
+sudo apt install curl ./dexgram-vpn_0.1.1~external1-1_amd64.deb
 engine="$HOME/.local/opt/trusttunnel_client"
 /usr/libexec/dexgram-vpn/fetch-engine --output "$engine"
 ```

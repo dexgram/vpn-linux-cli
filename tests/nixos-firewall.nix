@@ -53,15 +53,81 @@ let
     HTTPServer(("127.0.0.1", 18895), Handler).serve_forever()
   '';
 
+  # A separate network namespace answers on a simulated public uplink.
+  # The TUN table captures the same addresses, so a reply proves bypass,
+  # correct address translation and return routing, without Internet access.
+  peer = pkgs.writeText "dexgram-test-peer.py" ''
+    import selectors
+    import socket
+    import sys
+
+    links = [(socket.AF_INET, "198.51.100.1", "198.51.100.2"),
+             (socket.AF_INET6, "2001:db8::1", "2001:db8::2")]
+    kinds = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+    if sys.argv[1] == "serve":
+        selector = selectors.DefaultSelector()
+        for family, address, _ in links:
+            for kind in kinds:
+                for port in (17894, 53, 853):
+                    sock = socket.socket(family, kind)
+                    sock.bind((address, port))
+                    if kind == socket.SOCK_STREAM:
+                        sock.listen()
+                    selector.register(sock, selectors.EVENT_READ)
+        while True:
+            for event, _ in selector.select():
+                sock = event.fileobj
+                if sock.type == socket.SOCK_STREAM:
+                    conn, addr = sock.accept()
+                    with conn:
+                        conn.sendall(addr[0].encode())
+                else:
+                    _, addr = sock.recvfrom(1024)
+                    sock.sendto(addr[0].encode(), addr)
+
+    def probe(family, address, kind, port):
+        with socket.socket(family, kind) as sock:
+            sock.settimeout(0.5)
+            if sys.argv[1] == "marked":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x44475801)
+            sock.connect((address, port))
+            if kind == socket.SOCK_DGRAM:
+                sock.send(b"test")
+            return sock.recv(128).decode()
+
+    for family, address, expected in links:
+        for kind in kinds:
+            for port in (17894, 53, 853):
+                allowed = sys.argv[1] == "baseline" or (sys.argv[1] == "excluded" and port == 17894)
+                try:
+                    result = probe(family, address, kind, port)
+                except OSError:
+                    if allowed:
+                        raise
+                else:
+                    assert allowed and result == expected, (address, kind, port, result)
+  '';
+
   engine = pkgs.writeShellScript "dexgram-test-engine" ''
     set -eu
     test "$1" = "--config"
     grep -q 'device_name = "dexgram0"' "$2"
     ip tuntap add dev dexgram0 mode tun
-    trap 'ip tuntap del dev dexgram0 mode tun' EXIT
+    cleanup() {
+      ip -4 rule del pref 30801 table 880 || true
+      ip -6 rule del pref 30801 table 880 || true
+      ip tuntap del dev dexgram0 mode tun
+    }
+    trap cleanup EXIT
     trap 'exit 0' TERM
     ip address add 172.16.0.2/32 dev dexgram0
+    ip -6 address add fd00:dead::2/128 dev dexgram0 nodad
     ip link set dexgram0 up
+    # Mirror TrustTunnel's priority and routing table for the simulated WAN.
+    ip -4 route add 198.51.100.1/32 dev dexgram0 table 880
+    ip -6 route add 2001:db8::1/128 dev dexgram0 table 880
+    ip -4 rule add pref 30801 table 880
+    ip -6 rule add pref 30801 table 880
     # Mirror TrustTunnel's per-link DNS setup using a test-only resolver.
     ip route add 192.0.2.53/32 dev dexgram0
     resolvectl dns dexgram0 192.0.2.53
@@ -81,7 +147,8 @@ pkgs.testers.runNixOSTest {
       autoStart = false;
       package = client;
     };
-    boot.kernelModules = [ "dummy" "tun" "nf_tables" ];
+    boot.kernelModules = [ "dummy" "tun" "nf_tables" "nft_socket" "veth" ];
+    boot.kernel.sysctl."net.ipv4.conf.all.src_valid_mark" = 1;
     environment.systemPackages = [
       pkgs.iproute2 pkgs.nftables pkgs.util-linux
       (pkgs.callPackage ../trusttunnel.nix { })
@@ -92,6 +159,21 @@ pkgs.testers.runNixOSTest {
     };
     systemd.services.dexgram-test-api = {
       serviceConfig.ExecStart = "${pkgs.python3}/bin/python ${api}";
+    };
+    systemd.services.dexgram-test-peer = {
+      path = [ pkgs.iproute2 ];
+      script = ''
+        set -eu
+        ip netns add test-peer
+        ip link add testwan type veth peer name testpeer netns test-peer
+        ip link set testwan up
+        ip addr add 198.51.100.2/24 dev testwan
+        ip -6 addr add 2001:db8::2/64 dev testwan nodad
+        ip -n test-peer link set testpeer up
+        ip -n test-peer addr add 198.51.100.1/24 dev testpeer
+        ip -n test-peer -6 addr add 2001:db8::1/64 dev testpeer nodad
+        exec ip netns exec test-peer ${pkgs.python3}/bin/python ${peer} serve
+      '';
     };
     systemd.services.dexgram-test-tun = {
       environment.DEXGRAM_BACKEND_URL = "http://127.0.0.1:18895";
@@ -121,6 +203,11 @@ pkgs.testers.runNixOSTest {
     machine.fail("systemctl start dexgram-vpn")
     machine.succeed("systemctl show -p ExecMainStatus --value dexgram-vpn | grep -x 78")
     machine.succeed("nft add table inet unrelated")
+    probe = "${pkgs.python3}/bin/python ${peer} "
+    machine.fail("dexgram-vpn-exclude touch /tmp/unexpected-execution")
+    machine.succeed("test ! -e /tmp/unexpected-execution")
+    machine.succeed("systemctl start dexgram-test-peer")
+    machine.wait_until_succeeds(probe + "baseline")
     machine.succeed("systemctl start dexgram-test-api")
     machine.wait_for_open_port(18895)
     machine.succeed("systemctl start dexgram-test-tun")
@@ -128,6 +215,23 @@ pkgs.testers.runNixOSTest {
     machine.succeed("resolvectl dns dexgram0 | grep -F 192.0.2.53")
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.fail("dexgram-vpn status | grep 'only LAN DNS'")
+    machine.succeed(probe + "blocked")
+    # A priority collision must not launch the command or disable the VPN.
+    # Fail on the second family to exercise rollback of the first.
+    machine.succeed("ip -6 rule add pref 30799 fwmark 123 table main")
+    machine.fail("dexgram-vpn-exclude touch /tmp/unexpected-execution")
+    machine.succeed("test ! -e /tmp/unexpected-execution")
+    machine.succeed("test -z \"$(ip -4 rule show pref 30799)\"")
+    machine.succeed("ip -6 rule del pref 30799 fwmark 123 table main")
+    machine.succeed("dexgram-vpn-exclude --check")
+    machine.succeed("dexgram-vpn-exclude sh -c 'exec setpriv --reuid=65534 --regid=65534 --clear-groups " + probe + "excluded'")
+    machine.succeed("status=0; dexgram-vpn-exclude sh -c 'exit 47' || status=$?; test $status = 47")
+    # Keep one excluded process alive during concurrent traffic and switches.
+    machine.succeed("dexgram-vpn-exclude sh -c 'echo $$ >/run/excluded.pid; exec sleep 120' >/tmp/exclude.log 2>&1 &")
+    machine.wait_until_succeeds("test -s /run/excluded.pid")
+    machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
+    machine.succeed(probe + "blocked")
+    machine.succeed(probe + "marked")
     # A second terminal controls the existing session without its custom API
     # or profile path. Only the original process reads the saved account.
     device = "/var/lib/dexgram-test/dexgram-vpn/device-id"
@@ -136,6 +240,11 @@ pkgs.testers.runNixOSTest {
     machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
     machine.succeed("dexgram-vpn connect AT")
     machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
+    machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
+    machine.succeed("dexgram-vpn-exclude " + probe + "excluded")
+    machine.succeed("kill $(cat /run/excluded.pid)")
+    machine.wait_until_succeeds("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
+    machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.succeed("dexgram-vpn firewall status | grep connected")
     machine.succeed("dexgram-vpn connect --server paris.test")

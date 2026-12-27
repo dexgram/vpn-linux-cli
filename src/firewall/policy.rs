@@ -1,6 +1,7 @@
 //! Render a single nft transaction from typed values. Never interpolate a
 //! host name, account, process argument or configuration string into a rule.
-use super::interface::Link;
+use super::{exclude::SLICE, interface::Link, routing::MARK};
+use std::fmt::Write;
 use std::net::SocketAddr;
 
 pub(super) const TABLE: &str = "inet dexgram_vpn";
@@ -14,6 +15,7 @@ pub(super) enum Phase<'a> {
     Api,
     Connecting,
     Connected(&'a Link),
+    Excluding(&'a Link),
 }
 
 impl Phase<'_> {
@@ -23,7 +25,7 @@ impl Phase<'_> {
             Self::Bootstrap => "bootstrap",
             Self::Api => "api",
             Self::Connecting => "connecting",
-            Self::Connected(_) => "connected",
+            Self::Connected(_) | Self::Excluding(_) => "connected",
         }
     }
 }
@@ -36,7 +38,6 @@ pub(super) struct Policy<'a> {
 
 impl Policy<'_> {
     pub fn batch(&self, replace: bool) -> String {
-        use std::fmt::Write;
         let mut batch = String::new();
         if replace {
             writeln!(batch, "delete table {TABLE}").unwrap();
@@ -50,6 +51,9 @@ impl Policy<'_> {
                 "add chain {TABLE} {hook} {{ type filter hook {hook} priority -10; policy drop; }}"
             )
             .unwrap();
+        }
+        if matches!(self.phase, Phase::Excluding(_)) {
+            exclusion_rules(&mut batch);
         }
         let mut rule =
             |chain: &str, expr: &str| writeln!(batch, "add rule {TABLE} {chain} {expr}").unwrap();
@@ -92,7 +96,7 @@ impl Policy<'_> {
 
         // Require both the device index and the name. Never let a physical
         // interface impersonate the tunnel through the LAN exceptions.
-        if let Phase::Connected(link) = self.phase {
+        if let Phase::Connected(link) | Phase::Excluding(link) = self.phase {
             rule(
                 "output",
                 &format!("meta oif {} oifname \"{INTERFACE}\" accept", link.index),
@@ -151,9 +155,127 @@ impl Policy<'_> {
     }
 }
 
+// Only a systemd-authorized scope can create sockets under this top-level
+// slice. A route hook triggers a second lookup after setting the packet mark.
+// The initial lookup may already have selected a TUN source address, so
+// masquerade those flows and accept only their conntracked replies.
+fn exclusion_rules(batch: &mut String) {
+    for (name, hook) in [
+        ("split_route", "route hook output priority -160"),
+        ("split_reply", "filter hook prerouting priority -160"),
+        ("split_nat", "nat hook postrouting priority srcnat"),
+    ] {
+        writeln!(
+            batch,
+            "add chain {TABLE} {name} {{ type {hook}; policy accept; }}"
+        )
+        .unwrap();
+    }
+    let mut rule =
+        |chain: &str, expr: &str| writeln!(batch, "add rule {TABLE} {chain} {expr}").unwrap();
+    // Keep loopback, LAN policy, multicast, DNS and DoT on their usual paths.
+    rule("split_route", "oifname \"lo\" return");
+    rule(
+        "split_route",
+        "ip daddr { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return",
+    );
+    rule("split_route", "ip6 daddr != 2000::/3 return");
+    rule("split_route", "tcp dport { 53, 853 } return");
+    rule("split_route", "udp dport { 53, 853 } return");
+    let socket = format!("socket cgroupv2 level 1 \"{SLICE}\"");
+    rule(
+        "split_route",
+        &format!(
+            "meta l4proto {{ tcp, udp }} ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
+        ),
+    );
+    // Restore the mark before host reverse path filtering, including on NixOS.
+    rule(
+        "split_reply",
+        &format!(
+            "iifname != \"{INTERFACE}\" ct direction reply ct mark {MARK} meta mark set {MARK}"
+        ),
+    );
+    let direct =
+        format!("meta mark {MARK} ct mark {MARK} ct direction original oifname != \"{INTERFACE}\"");
+    rule("split_nat", &format!("{direct} masquerade"));
+    // Recheck the socket after rerouting. A packet or connection mark alone
+    // must never grant another application access to the physical network.
+    rule("output", &format!("{direct} {socket} accept"));
+    rule("output", &format!("meta mark {MARK} drop"));
+    rule(
+        "input",
+        &format!(
+            "iifname != \"{INTERFACE}\" ct direction reply ct mark {MARK} ct state established accept"
+        ),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connected_opt_in_can_exclude_a_socket() {
+        let link = Link {
+            index: 9,
+            addresses: vec!["172.16.0.2".parse().unwrap()],
+        };
+        let batch = |phase| {
+            Policy {
+                phase,
+                peers: &[],
+                allow_lan: false,
+            }
+            .batch(true)
+        };
+        for phase in [
+            Phase::Blocked,
+            Phase::Bootstrap,
+            Phase::Api,
+            Phase::Connecting,
+            Phase::Connected(&link),
+        ] {
+            let rules = batch(phase);
+            for value in [SLICE, MARK, "split_", "masquerade", "policy accept"] {
+                assert!(!rules.contains(value));
+            }
+        }
+        let rules = batch(Phase::Excluding(&link));
+        assert_eq!(rules.matches("policy drop").count(), 3);
+        assert_eq!(rules.matches("policy accept").count(), 3);
+        assert!(!rules.contains("forward accept"));
+        let socket = format!("socket cgroupv2 level 1 \"{SLICE}\"");
+        assert_eq!(rules.matches(&socket).count(), 2);
+        assert!(rules.contains(&format!(
+            "ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
+        )));
+        assert!(rules.contains(&format!("output meta mark {MARK} ct mark {MARK} ct direction original oifname != \"dexgram0\" {socket} accept")));
+        assert!(rules.contains(&format!(
+            "ct direction reply ct mark {MARK} ct state established accept"
+        )));
+        assert!(rules.contains("type route hook output priority -160"));
+        assert!(rules.contains("type nat hook postrouting priority srcnat"));
+        assert!(rules.contains("type filter hook prerouting priority -160"));
+        for skip in [
+            "tcp dport { 53, 853 } return",
+            "udp dport { 53, 853 } return",
+            "oifname \"lo\" return",
+            "192.168.0.0/16",
+            "ip6 daddr != 2000::/3 return",
+        ] {
+            assert!(rules.find(skip).unwrap() < rules.find(&socket).unwrap());
+        }
+        // Never allow a packet marked for direct access to fall back into the VPN.
+        assert!(
+            rules
+                .find(&format!("output meta mark {MARK} drop"))
+                .unwrap()
+                < rules
+                    .find("meta oif 9 oifname \"dexgram0\" accept")
+                    .unwrap()
+        );
+    }
 
     #[test]
     fn only_a_confirmed_interface_is_allowed_and_forwarding_is_closed() {
