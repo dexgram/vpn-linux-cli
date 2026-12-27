@@ -7,7 +7,7 @@ mod systemd;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -19,7 +19,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
 use cli::{Action, Cli};
 use dexgram_vpn::{
-    Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, Selection,
+    Account, Catalog, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, Selection,
     ServiceConfig, Storage,
 };
 
@@ -99,6 +99,7 @@ fn resolve_account(
 
 fn report(event: Event<'_>, run_mode: RunMode) {
     match event {
+        Event::Catalog(_) => {}
         Event::Connecting(s) => eprintln!(
             "Connecting to {} ({}) via {}:443…",
             s.city, s.country, s.domain
@@ -241,17 +242,25 @@ fn run(args: Cli) -> Result<()> {
             .map(drop);
         }
         Action::List { selection, profile } => {
-            let (client, account) = if profile.use_system(args.account_stdin)? {
-                let client = Client::for_service()?;
+            let selection = selection.into();
+            let servers = if profile.use_system(args.account_stdin)? {
+                Client::check_service_env()?;
                 let config = ServiceConfig::load(Path::new(ServiceConfig::PATH))?;
-                (client, config.account)
+                if let control::ServiceCatalog::Ready(catalog) = control::system_catalog()? {
+                    eprintln!(
+                        "Using the running service's server list. Loads are from connection time."
+                    );
+                    catalog.matching(&selection)?.into_servers()
+                } else {
+                    Client::for_service()?.list(config.account, &selection)?
+                }
             } else {
                 let client = interactive_client()?;
                 let (account, _) =
                     resolve_account(&client.origin(), args.account_stdin, !profile.personal)?;
-                (client, account)
+                client.list(account, &selection)?
             };
-            return match cli::display(&client.list(account, &selection.into())?) {
+            return match cli::display(&servers) {
                 // A pipe such as "list | head" can close after the first few rows.
                 Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
                 result => Ok(result?),
@@ -406,9 +415,11 @@ fn connect(
     }
     let (send, receive) = mpsc::channel();
     let online = Arc::new(AtomicBool::new(false));
+    let catalog = Arc::new(OnceLock::<Catalog>::new());
     let switch: Option<control::SwitchHandler> =
         if matches!(run_mode, RunMode::Interactive { saved: true }) {
-            let client = client.clone();
+            let origin = client.origin();
+            let catalog = Arc::clone(&catalog);
             let change = ForegroundSwitch {
                 tun: protection.is_some(),
                 online: Arc::clone(&online),
@@ -418,17 +429,20 @@ fn connect(
             };
             Some(Arc::new(move |destination, tun| {
                 change.request(destination, tun, |selection| {
-                    let account = identity::saved_account(&client.origin())?
-                        .context("No saved personal account. Run 'dexgram-vpn login' first.")?;
-                    client.check_destination(&account, selection)?;
-                    Ok(account)
+                    catalog
+                        .get()
+                        .context("Waiting for the server list.")?
+                        .check(selection)?;
+                    identity::saved_account(&origin)?
+                        .context("No saved personal account. Run 'dexgram-vpn login' first.")
                 })
             }))
         } else {
             None
         };
+    let shared_catalog = (run_mode == RunMode::Service).then(|| Arc::clone(&catalog));
     let control = (run_mode != RunMode::Check)
-        .then(|| control::Control::start(Arc::clone(&stop), switch))
+        .then(|| control::Control::start(Arc::clone(&stop), switch, shared_catalog))
         .transpose()?;
     let mut location = String::new();
     let mut readiness = Ok(());
@@ -459,7 +473,11 @@ fn connect(
     };
     client.connect_with_device(account, &selection, tunnel, device, &stop, |event| {
         if let Some(channel) = &control {
-            match &event {
+            match event {
+                Event::Catalog(servers) => {
+                    let _ = catalog.set(servers);
+                    return;
+                }
                 Event::Connecting(s) => {
                     location = format!("{} ({}) · {}", s.city, s.country, s.domain);
                     channel.update(format!("Connecting to {location}…"));

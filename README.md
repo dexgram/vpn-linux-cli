@@ -121,6 +121,12 @@ from the list.
 sudo dexgram-vpn connect --server SERVER_DOMAIN
 ```
 
+While the service is running, `list` shows the servers and loads from its
+last connection. `connect` checks your destination against the same list,
+so changing servers works even if the current tunnel cannot reach the API.
+The new connection still needs to reach DexGram to sign in and fetch the
+latest servers and loads.
+
 The service saves the new selection for the next boot. Each destination
 replaces the previous country, city and server filters together. Running
 `sudo dexgram-vpn connect` without a destination keeps the saved selection.
@@ -228,7 +234,7 @@ can still use IPv6.
 
 If you started the proxy with a saved account, leave the original terminal
 open. Run `dexgram-vpn connect AT` in a second terminal as the same user.
-The first process checks the destination, then reconnects using the same
+The first process checks its in-memory server list, then reconnects using the same
 port and network settings. Check progress with `dexgram-vpn status`. Personal
 switches only affect the current session. If the first process predates this
 feature, stop it and start it once with the updated CLI.
@@ -295,9 +301,10 @@ The service reads `/etc/dexgram-vpn/config.toml` without a prompt or keyring.
 - The API session token and VPN credentials stay in memory. The engine reads
   its generated configuration through a sealed Linux memory file. It uses
   HTTP/2 with server certificate verification.
-- `status`, `disconnect` and foreground destination changes use a local Unix
-  socket with peer UID checks. A change request sends only location filters
-  and whether TUN is required. The running process reads the saved account.
+- `status`, `disconnect`, the service's server list and foreground destination
+  changes use a local Unix socket with peer UID checks. A change request
+  sends only location filters and whether TUN is required. The running
+  process reads the saved account. Server lists stay in memory.
   Status is the most recent local connection state. It does not probe the
   network or verify the exit country.
 

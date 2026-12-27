@@ -90,18 +90,43 @@ impl Backend {
         })
     }
 
-    pub fn from_env() -> Result<Self> {
+    fn configured_origin() -> Result<Url> {
         for key in ["DEXGRAM_PIN_PRIMARY", "DEXGRAM_PIN_BACKUP"] {
             ensure!(
                 env::var_os(key).is_none_or(|s| s.is_empty()),
                 "{key} is set. The Python client's TLS pinning is unsupported."
             );
         }
-        let origin = match env::var("DEXGRAM_BACKEND_URL") {
-            Ok(value) => parse_origin(&value)?,
-            Err(env::VarError::NotPresent) => parse_origin(DEFAULT_ORIGIN)?,
+        match env::var("DEXGRAM_BACKEND_URL") {
+            Ok(value) => parse_origin(&value),
+            Err(env::VarError::NotPresent) => parse_origin(DEFAULT_ORIGIN),
             Err(_) => bail!("Invalid DEXGRAM_BACKEND_URL encoding."),
-        };
+        }
+    }
+
+    fn service_origin() -> Result<Url> {
+        let origin = Self::configured_origin()?;
+        ensure!(
+            origin.origin().ascii_serialization() == DEFAULT_ORIGIN,
+            "The service only uses the built-in API. Unset DEXGRAM_BACKEND_URL."
+        );
+        Ok(origin)
+    }
+
+    /// Validate the service environment without creating an HTTP client.
+    pub fn check_service_env() -> Result<()> {
+        Self::service_origin().map(drop)
+    }
+
+    pub fn for_service() -> Result<Self> {
+        Self::new(Self::service_origin()?)
+    }
+
+    pub fn from_env() -> Result<Self> {
+        Self::new(Self::configured_origin()?)
+    }
+
+    fn new(origin: Url) -> Result<Self> {
         Ok(Self {
             origin,
             client: http_client(None)?,
@@ -210,9 +235,22 @@ fn connection_issue(error: &(dyn Error + 'static), proxy: bool) -> NetworkIssue 
         if text.contains("tls handshake") || text.contains("received fatal alert") {
             return Message("TLS handshake with the DexGram API interrupted");
         }
+        if !proxy
+            && (text.contains("dns error")
+                || text.contains("failed to lookup address")
+                || text.contains("temporary failure in name resolution")
+                || text.contains("name or service not known"))
+        {
+            return Message(
+                "cannot resolve the DexGram API hostname. Check the system DNS settings",
+            );
+        }
         if let Some(io) = current.downcast_ref::<std::io::Error>() {
             use std::io::ErrorKind;
             match io.kind() {
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable if !proxy => {
+                    return Message("no network route to the DexGram API");
+                }
                 ErrorKind::PermissionDenied => {
                     return Message("connection blocked by the system");
                 }
@@ -612,6 +650,29 @@ mod tests {
         assert!(
             api.request(TOKEN, Some("bad\nvalue"), Some(json!({})))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn connector_errors_distinguish_dns_and_routes_without_printing_private_data() {
+        use std::io::{Error, ErrorKind};
+        for reason in [
+            "dns error: private-hostname",
+            "failed to lookup address information: private-hostname",
+            "temporary failure in name resolution",
+        ] {
+            let message = connection_issue(&Error::other(reason), false).to_string();
+            assert!(message.contains("DNS"));
+            assert!(!message.contains("private-hostname"));
+        }
+        for kind in [ErrorKind::NetworkUnreachable, ErrorKind::HostUnreachable] {
+            let message = connection_issue(&Error::from(kind), false).to_string();
+            assert!(message.contains("network route"));
+        }
+        assert!(
+            !connection_issue(&Error::other("dns error"), true)
+                .to_string()
+                .contains("system DNS")
         );
     }
 

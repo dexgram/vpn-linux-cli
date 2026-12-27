@@ -20,10 +20,16 @@ let
   api = pkgs.writeText "dexgram-test-api.py" ''
     import json
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    from pathlib import Path
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            # The old tunnel cannot reach the API. Only login during a
+            # fresh connection (after the previous engine stops) can work.
+            if Path("/sys/class/net/dexgram0").exists():
+                self.send_error(503)
+                return
             replies = {
                 "/v1/auth/account-id": {"token": "test-token"},
                 "/v1/vpn/servers": {"servers": [

@@ -57,17 +57,6 @@ pub struct ServiceConfig {
     pub dns: DnsSettings,
 }
 
-impl Client {
-    pub fn for_service() -> Result<Self> {
-        let client = Self::from_env()?;
-        ensure!(
-            client.is_default_origin(),
-            "The service only uses the built-in API. Unset DEXGRAM_BACKEND_URL."
-        );
-        Ok(client)
-    }
-}
-
 impl Settings {
     fn decode(text: &str) -> Result<Self> {
         // TOML diagnostics can include source lines, including the account number.

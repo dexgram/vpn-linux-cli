@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use api::Session;
 pub use api::{AccountRejected, Backend as Client};
-pub use catalog::{Selection, Server};
+pub use catalog::{Catalog, Selection, Server};
 pub use config::Mode;
 pub use device::DeviceFingerprint;
 pub use dns::DnsSettings;
@@ -31,9 +31,14 @@ pub use service::ServiceConfig;
 pub use tunnel::Prepared;
 
 pub enum Event<'a> {
+    /// The full validated server list from this connection's login.
+    Catalog(Catalog),
     Connecting(&'a Server),
     Retrying(&'a str),
-    Gateway { ipv6: bool, result: &'static str },
+    Gateway {
+        ipv6: bool,
+        result: &'static str,
+    },
     Verifying(u16),
     Recovering,
     DnsWarning,
@@ -73,7 +78,8 @@ impl Account {
 }
 
 impl Client {
-    /// Validate a requested destination without provisioning a device or a tunnel.
+    /// Check the live API without provisioning a device. Running tunnels use
+    /// their in-memory catalog instead, even if the current route has failed.
     pub fn check_destination(&self, account: &Account, selection: &Selection) -> Result<()> {
         let session = Session::login(self, &account.0)?;
         session.catalog(selection).map(drop)
@@ -115,7 +121,7 @@ impl Client {
         prepared: Prepared,
         device: impl FnOnce() -> Result<DeviceFingerprint>,
         stop: &AtomicBool,
-        notify: impl FnMut(Event<'_>),
+        mut notify: impl FnMut(Event<'_>),
     ) -> Result<()> {
         check_stop(stop)?;
         let preserve = prepared.preserve_on_stop();
@@ -131,15 +137,19 @@ impl Client {
             if let Some(guard) = guard.as_deref_mut() {
                 guard.verify()?;
             }
-            let catalog = session.catalog(selection)?;
+            // Keep the entire list for later switches. Filter before provisioning
+            // so an invalid destination never registers a device.
+            let catalog = session.catalog(&Selection::default())?;
+            let matches = catalog.matching(selection)?;
             check_stop(stop)?;
             if let Some(guard) = guard.as_deref_mut() {
                 guard.verify()?;
             }
-            let access = session.provision(catalog, device)?;
+            let access = session.provision(matches, device)?;
             drop(session);
             drop(backend);
             check_stop(stop)?;
+            notify(Event::Catalog(catalog));
             if let Some(guard) = guard.as_deref_mut() {
                 guard.connecting(access.server.sockets(prepared.ipv4_only).collect())?;
             }

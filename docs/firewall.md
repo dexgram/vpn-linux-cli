@@ -154,8 +154,21 @@ Once connected, the pinned TrustTunnel engine asks `resolvectl` to install
 [`46.243.231.30` and `46.243.231.31`](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/include/net/utils.h#L166-L169)
 and the [`~.` routing domain](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/os_tunnel_linux.cpp#L300-L349).
 On NixOS, `services.resolved.enable = true;` is one way to provide the
-system DNS service. Supplying the `resolvectl` executable alone cannot
-activate the resolver.
+system DNS service. The [NixOS resolved module](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/nixos/modules/system/boot/resolved.nix)
+also connects NetworkManager to the resolver when NetworkManager is enabled.
+Supplying the `resolvectl` executable alone cannot activate the resolver.
+Check the service and [per-link settings](https://man7.org/linux/man-pages/man1/resolvectl.1.html)
+while the VPN is connected.
+
+```sh
+systemctl is-active systemd-resolved
+resolvectl status dexgram0
+```
+
+The protected TUN uses its own encrypted DNS bootstrap during login, so it
+can connect even if the host resolver is unavailable. The running service
+can still show its server list and validate a switch locally. Applications
+that rely on system DNS still need a working resolver.
 
 You can pass DNS upstreams to TrustTunnel with repeated `--dns` options
 or the `[dns]` section in the service profile. An empty list keeps the

@@ -180,14 +180,24 @@ sudo dexgram-vpn connect --country AT --city "CITY_NAME"
 sudo dexgram-vpn connect --server SERVER_DOMAIN
 ```
 
-When the service is active, the CLI checks the requested destination against
-your account's server catalog before restarting. A missing server or rejected
-account leaves the running connection alone. A valid change replaces the
-saved location filters together and restarts the service. Reconnecting can
-briefly interrupt traffic. The account, device ID, mode, DNS and firewall
-settings stay the same. If startup fails after a change, the CLI restores
-the previous profile and tries to restart a previously active service.
-Check `sudo dexgram-vpn status` before relying on the connection.
+The service keeps the full server list from its last connection in memory.
+`sudo dexgram-vpn list` shows that snapshot, including the loads at the time
+of connection. `connect` checks the new destination against it before
+restarting. This step requires no DNS lookup or API access through the
+current VPN. An unknown destination leaves the active connection untouched.
+
+The CLI saves the new location filters together and restarts the service.
+The service signs in, fetches fresh loads and checks your plan again during
+startup. Reconnecting can briefly interrupt traffic. The account, device
+ID, mode, DNS and firewall settings stay the same. If startup fails after
+a change, the CLI restores the previous profile and tries to restart a
+previously active service. Check `sudo dexgram-vpn status` before relying
+on the connection.
+
+When testing a newer CLI against an older installed service that cannot
+share a server list, `connect` prints a warning and defers the destination
+check to startup. A typo can interrupt the connection in this case. Update
+the installed service too for local checks and offline access to `list`.
 
 ### Inspect or stop the service
 

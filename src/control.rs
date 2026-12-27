@@ -5,20 +5,23 @@ use std::net::Shutdown;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use dexgram_vpn::Selection;
+use dexgram_vpn::{Catalog, Selection};
 use rustix::{net::sockopt::get_socket_peercred, process::geteuid};
 
 const STATUS: u8 = b'S';
 const DISCONNECT: u8 = b'D';
+const CATALOG: u8 = b'L';
 const SWITCH: u8 = b'C';
 const SWITCH_TUN: u8 = b'T';
 const ACCEPTED: &str = "Switching destination. Run 'dexgram-vpn status' to check the connection.";
 const MAX_SELECTION: u64 = 2048;
+const MAX_CATALOG: u64 = 8 * 1024 * 1024;
+const UNAVAILABLE: &str = "No system catalog.";
 
 pub type SwitchHandler = Arc<dyn Fn(Selection, bool) -> Result<()> + Send + Sync>;
 
@@ -42,6 +45,27 @@ fn check_peer(stream: &UnixStream, timeout: Duration) -> Result<()> {
 
 pub fn request(disconnect: bool) -> Result<Option<String>> {
     exchange(if disconnect { DISCONNECT } else { STATUS }, &[])
+}
+
+/// One byte, with no trailing payload, also works with older services:
+/// they can reply "Unknown command." without resetting the connection.
+pub fn system_catalog() -> Result<ServiceCatalog> {
+    let response = exchange(CATALOG, &[])?;
+    decode_catalog(response.as_deref())
+}
+
+pub enum ServiceCatalog {
+    Ready(Catalog),
+    Legacy,
+    Unavailable,
+}
+
+fn decode_catalog(response: Option<&str>) -> Result<ServiceCatalog> {
+    match response {
+        None | Some(UNAVAILABLE) => Ok(ServiceCatalog::Unavailable),
+        Some("Unknown command.") => Ok(ServiceCatalog::Legacy),
+        Some(text) => Catalog::from_snapshot(text.as_bytes()).map(ServiceCatalog::Ready),
+    }
 }
 
 /// Only location filters cross the socket. The running process owns the
@@ -79,16 +103,23 @@ fn exchange(action: u8, payload: &[u8]) -> Result<Option<String>> {
     if !payload.is_empty() {
         stream.write_all(payload)?;
         stream.shutdown(Shutdown::Write)?;
-        // Account lookup and a catalog query happen before the old tunnel stops.
+        // The keyring may need to unlock before the old tunnel stops.
         stream.set_read_timeout(Some(Duration::from_secs(75)))?;
     }
+    read_response(action, stream).map(Some)
+}
+
+fn read_response(action: u8, stream: impl Read) -> Result<String> {
+    let limit = if action == CATALOG { MAX_CATALOG } else { 2048 };
     let mut response = String::new();
-    stream.take(2049).read_to_string(&mut response)?;
+    stream.take(limit + 1).read_to_string(&mut response)?;
     ensure!(
-        !response.is_empty() && response.len() <= 2048 && !response.chars().any(char::is_control),
+        !response.is_empty()
+            && response.len() as u64 <= limit
+            && !response.chars().any(char::is_control),
         "Invalid control response."
     );
-    Ok(Some(response))
+    Ok(response)
 }
 
 fn reply<'a>(action: u8, status: &'a str, stop: &AtomicBool) -> &'a str {
@@ -119,10 +150,21 @@ fn serve(
     message: &Mutex<String>,
     stop: &AtomicBool,
     switch: Option<&SwitchHandler>,
+    catalog: Option<&OnceLock<Catalog>>,
     pending: &mut Option<thread::JoinHandle<()>>,
 ) -> Result<()> {
     let mut action = [0];
     stream.read_exact(&mut action)?;
+    if action[0] == CATALOG {
+        if let Some(servers) = catalog.and_then(OnceLock::get) {
+            let data = serde_json::to_vec(servers)?;
+            ensure!(data.len() as u64 <= MAX_CATALOG, "Server list too large.");
+            stream.write_all(&data)?;
+        } else {
+            stream.write_all(UNAVAILABLE.as_bytes())?;
+        }
+        return Ok(());
+    }
     if matches!(action[0], SWITCH | SWITCH_TUN) {
         let selection = read_selection(&mut stream)?;
         let Some(handler) = switch else {
@@ -135,7 +177,7 @@ fn serve(
             stream.write_all(b"A connection change is already in progress.")?;
             return Ok(());
         }
-        // The keyring or API can take time. Keep status and disconnect available.
+        // The keyring can take time. Keep status and disconnect available.
         let handler = Arc::clone(handler);
         *pending = Some(thread::spawn(move || {
             let result = handler(selection, action[0] == SWITCH_TUN);
@@ -159,7 +201,11 @@ pub struct Control {
 }
 
 impl Control {
-    pub fn start(stop: Arc<AtomicBool>, switch: Option<SwitchHandler>) -> Result<Self> {
+    pub fn start(
+        stop: Arc<AtomicBool>,
+        switch: Option<SwitchHandler>,
+        catalog: Option<Arc<OnceLock<Catalog>>>,
+    ) -> Result<Self> {
         let listener = UnixListener::bind_addr(&address()?)
             .context("Cannot bind the control socket. Run dexgram-vpn status")?;
         listener.set_nonblocking(true)?;
@@ -173,7 +219,14 @@ impl Control {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if check_peer(&stream, Duration::from_millis(250)).is_ok() {
-                            let _ = serve(stream, &status, &stop, switch.as_ref(), &mut pending);
+                            let _ = serve(
+                                stream,
+                                &status,
+                                &stop,
+                                switch.as_ref(),
+                                catalog.as_deref(),
+                                &mut pending,
+                            );
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -229,22 +282,80 @@ mod tests {
         assert!(read_selection(serde_json::to_vec(&long).unwrap().as_slice()).is_err());
     }
 
+    struct Stream(Cursor<Vec<u8>>, Arc<Mutex<Vec<u8>>>);
+    impl Read for Stream {
+        fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(data)
+        }
+    }
+    impl Write for Stream {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.1.lock().unwrap().write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_catalog() -> Catalog {
+        let rows: Vec<_> = (0..40)
+            .map(|id| {
+                serde_json::json!({
+                    "country": "AT", "domain": format!("at-{id}.test"),
+                    "city": "Vienna", "ipv4": "192.0.2.1",
+                    "token": "private-token", "account_id": "0123456789012345"
+                })
+            })
+            .collect();
+        Catalog::from_snapshot(&serde_json::to_vec(&rows).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_local_catalog_request_does_not_stop_the_service_or_transfer_credentials() {
+        let catalog = OnceLock::from(test_catalog());
+        let stop = AtomicBool::new(false);
+        let output = Arc::new(Mutex::new(Vec::new()));
+        serve(
+            Stream(Cursor::new(vec![CATALOG]), Arc::clone(&output)),
+            &Mutex::new("Connected.".into()),
+            &stop,
+            None,
+            Some(&catalog),
+            &mut None,
+        )
+        .unwrap();
+        assert!(!stop.load(Ordering::Acquire));
+        let bytes = output.lock().unwrap();
+        assert!(bytes.len() > 2048);
+        assert!(read_response(STATUS, bytes.as_slice()).is_err());
+        let text = read_response(CATALOG, bytes.as_slice()).unwrap();
+        assert!(!text.contains("private-token") && !text.contains("0123456789012345"));
+        let ServiceCatalog::Ready(servers) = decode_catalog(Some(&text)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(servers.into_servers().len(), 40);
+    }
+
+    #[test]
+    fn malformed_or_missing_catalogs_are_distinct_from_the_legacy_reply() {
+        assert!(matches!(
+            decode_catalog(Some("Unknown command.")),
+            Ok(ServiceCatalog::Legacy)
+        ));
+        for reply in [Some(UNAVAILABLE), None] {
+            assert!(matches!(
+                decode_catalog(reply),
+                Ok(ServiceCatalog::Unavailable)
+            ));
+        }
+        assert!(decode_catalog(Some("invalid")).is_err());
+        assert!(read_response(CATALOG, std::io::repeat(b' ')).is_err());
+        assert!(read_response(CATALOG, b"[]\n".as_slice()).is_err());
+        assert!(read_response(CATALOG, std::io::empty()).is_err());
+    }
+
     #[test]
     fn switch_protocol_only_forwards_the_destination_to_the_running_client() {
-        struct Stream(Cursor<Vec<u8>>, Arc<Mutex<Vec<u8>>>);
-        impl Read for Stream {
-            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-                self.0.read(data)
-            }
-        }
-        impl Write for Stream {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.1.lock().unwrap().write(data)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut bytes = vec![SWITCH_TUN];
         bytes.extend_from_slice(br#"{"server":"vienna.test"}"#);
@@ -260,6 +371,7 @@ mod tests {
             &Mutex::new(String::new()),
             &AtomicBool::new(false),
             Some(&handler),
+            None,
             &mut worker,
         )
         .unwrap();
@@ -276,7 +388,11 @@ mod tests {
             assert!(!tun);
             Ok(())
         });
-        let control = Control::start(Arc::clone(&stop), Some(handler)).unwrap();
+        let control = Control::start(Arc::clone(&stop), Some(handler), None).unwrap();
+        assert!(matches!(
+            system_catalog().unwrap(),
+            ServiceCatalog::Unavailable
+        ));
         control.update("Paris (FR)".to_owned());
         assert_eq!(request(false).unwrap().as_deref(), Some("Paris (FR)"));
         let destination = Selection {
@@ -295,6 +411,16 @@ mod tests {
         assert!(stop.load(Ordering::Relaxed));
         drop(control);
         assert_eq!(request(false).unwrap(), None);
+        let _service = Control::start(
+            Arc::default(),
+            None,
+            Some(Arc::new(OnceLock::from(test_catalog()))),
+        )
+        .unwrap();
+        let ServiceCatalog::Ready(servers) = system_catalog().unwrap() else {
+            panic!()
+        };
+        assert_eq!(servers.into_servers().len(), 40);
     }
 
     #[test]

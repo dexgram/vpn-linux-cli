@@ -38,7 +38,7 @@ impl Selection {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Server {
     pub domain: String,
@@ -111,30 +111,56 @@ impl Server {
     }
 }
 
+/// Server records only. Authentication, device and tunnel credentials are
+/// never part of the catalog shared with the local CLI.
+#[derive(Serialize)]
 pub struct Catalog(Vec<Server>);
 
+const NO_MATCH: &str = "No matching servers. Run dexgram-vpn list to see available servers.";
+
 impl Catalog {
-    pub fn parse(rows: Vec<Value>, selection: &Selection) -> Result<Self> {
+    pub(crate) fn parse(rows: Vec<Value>, selection: &Selection) -> Result<Self> {
         // Skip malformed records so the rest of the catalog stays available.
         let mut servers: Vec<Server> = rows
             .into_iter()
             .filter_map(|row| serde_json::from_value::<Server>(row).ok())
             .filter(|s| s.valid() && s.matches(selection))
             .collect();
-        ensure!(
-            !servers.is_empty(),
-            "No matching servers. Run dexgram-vpn list to see available servers."
-        );
+        ensure!(!servers.is_empty(), NO_MATCH);
         servers
             .sort_unstable_by(|a, b| a.load_rate.cmp(&b.load_rate).then(a.domain.cmp(&b.domain)));
         Ok(Self(servers))
+    }
+
+    /// Validate local records exactly like the server list from the API.
+    pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
+        let rows = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid server list from the running VPN."))?;
+        Self::parse(rows, &Selection::default())
+    }
+
+    pub fn check(&self, selection: &Selection) -> Result<()> {
+        selection.validate()?;
+        ensure!(self.0.iter().any(|s| s.matches(selection)), NO_MATCH);
+        Ok(())
+    }
+
+    pub fn matching(&self, selection: &Selection) -> Result<Self> {
+        self.check(selection)?;
+        Ok(Self(
+            self.0
+                .iter()
+                .filter(|s| s.matches(selection))
+                .cloned()
+                .collect(),
+        ))
     }
 
     pub fn into_servers(self) -> Vec<Server> {
         self.0
     }
 
-    pub fn choose(self, full: bool) -> Result<(Server, Option<Server>)> {
+    pub(crate) fn choose(self, full: bool) -> Result<(Server, Option<Server>)> {
         let mut eligible = self.0.into_iter().filter(|s| full || !s.premium_only);
         let first = eligible
             .next()
@@ -187,6 +213,52 @@ mod tests {
             json!({"domain":"lyon.test","country":"FR","city":"Lyon","loadRate":72,"ipv4":"192.0.2.2","ipv6":null}),
             json!({"domain":"paris.test","country":"FR","city":"Paris","loadRate":4,"premiumOnly":true,"ipv4":"192.0.2.1","ipv6":"2001:db8::1"}),
         ]
+    }
+
+    #[test]
+    fn switching_uses_all_locations_from_the_last_login() {
+        let mut records = rows();
+        records.push(
+            json!({"domain":"vienna.test","country":"AT","city":"Vienna",
+                            "ipv4":"192.0.2.5","loadRate":15,"unrelated":"private-field"}),
+        );
+        let catalog = Catalog::parse(records, &Selection::default()).unwrap();
+        let fr = Selection {
+            country: Some("FR".into()),
+            ..Default::default()
+        };
+        let (first, next) = catalog.matching(&fr).unwrap().choose(true).unwrap();
+        assert_eq!(first.domain, "paris.test");
+        assert_eq!(next.unwrap().domain, "lyon.test");
+
+        let data = serde_json::to_string(&catalog).unwrap();
+        assert!(!data.contains("private-field") && !data.contains("invalid|host"));
+        let snapshot = Catalog::from_snapshot(data.as_bytes()).unwrap();
+        let mut at = Selection {
+            country: Some("at".into()),
+            server: Some("VIENNA.TEST".into()),
+            city: Some("vienna".into()),
+        };
+        snapshot.check(&at).unwrap();
+        let servers = snapshot.matching(&at).unwrap().into_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].domain, "vienna.test");
+        at.city = Some("Paris".into());
+        assert!(snapshot.check(&at).is_err());
+        assert!(snapshot.matching(&at).is_err());
+    }
+
+    #[test]
+    fn corrupt_snapshots_never_supply_a_destination_or_expose_raw_values() {
+        for data in [
+            "[]",
+            "private-input",
+            r#"[{"domain":"private-input","country":"AT","city":"bad\ncity","ipv4":"192.0.2.2"}]"#,
+            r#"[{"domain":"private-input","country":"AT","city":"Wien","ipv4":"192.0.2.2","loadRate":101}]"#,
+        ] {
+            let err = Catalog::from_snapshot(data.as_bytes()).err().unwrap();
+            assert!(!format!("{err:#}").contains("private-input"));
+        }
     }
 
     #[test]

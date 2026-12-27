@@ -12,6 +12,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use dexgram_vpn::{Client, Mode, Selection, ServiceConfig};
 
+use crate::control::ServiceCatalog;
+
 const UNIT: &str = "dexgram-vpn.service";
 
 fn systemctl() -> Result<&'static Path> {
@@ -76,8 +78,25 @@ fn service_state(state: &str) -> Result<State> {
     }
 }
 
+fn check_switch(catalog: ServiceCatalog, destination: &Selection) -> Result<()> {
+    match catalog {
+        ServiceCatalog::Ready(servers) => servers.check(destination),
+        ServiceCatalog::Unavailable => anyhow::bail!(
+            "The running service's server list is unavailable. Check 'sudo dexgram-vpn status'."
+        ),
+        // An older service still checks the destination during startup.
+        // Only this explicit legacy reply permits deferring the check.
+        ServiceCatalog::Legacy => {
+            eprintln!(
+                "No server list from the running service. It will check the destination on restart."
+            );
+            Ok(())
+        }
+    }
+}
+
 pub fn connect(destination: Selection, tun: bool) -> Result<()> {
-    let client = Client::for_service()?;
+    Client::check_service_env()?;
     let program = systemctl()?;
     let previous = Cell::new(State::Idle);
     let switching = !destination.is_empty();
@@ -101,12 +120,10 @@ pub fn connect(destination: Selection, tun: bool) -> Result<()> {
                     "A foreground VPN is running as root. Stop it before starting the service."
                 );
             } else if switching {
-                // This only lists servers. A typo must not interrupt a working VPN.
-                client
-                    .check_destination(&config.account, &destination)
-                    .context(
-                        "Cannot verify the destination. The current service was left running.",
-                    )?;
+                // The current tunnel may have broken DNS or no Internet access.
+                // Never require a new API login through it to change servers.
+                check_switch(crate::control::system_catalog()?, &destination)
+                    .context("The current service was left running")?;
             }
             Ok(())
         },
@@ -181,6 +198,21 @@ fn notify(socket: &OsStr) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_is_checked_locally_even_when_the_api_is_unreachable() {
+        let rows = br#"[{"domain":"at.test","city":"Vienna","country":"AT","ipv4":"192.0.2.1"}]"#;
+        let snapshot = || ServiceCatalog::Ready(dexgram_vpn::Catalog::from_snapshot(rows).unwrap());
+        let mut selection = Selection {
+            country: Some("AT".into()),
+            ..Default::default()
+        };
+        check_switch(snapshot(), &selection).unwrap();
+        assert!(check_switch(ServiceCatalog::Unavailable, &selection).is_err());
+        check_switch(ServiceCatalog::Legacy, &selection).unwrap();
+        selection.server = Some("missing.test".into());
+        assert!(check_switch(snapshot(), &selection).is_err());
+    }
 
     #[test]
     fn the_service_must_be_loaded_and_ready_for_a_change() {
