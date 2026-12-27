@@ -1,50 +1,123 @@
-# dexgram-vpn
+# DexGram VPN for Linux
 
-A Rust command-line client for DexGram VPN on Linux. Use a
-local SOCKS5 proxy, route traffic through a TUN interface, or keep the VPN
-running as a [systemd service](docs/systemd.md). The official
-[TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient) runs
-the tunnel.
+`dexgram-vpn` is a Rust command-line client for DexGram VPN. It uses the
+official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
+to run a **SOCKS5 proxy** for selected applications or a **TUN interface**
+for the whole machine. You need an active subscription and your 16-digit
+DexGram account number.
 
-**NixOS is the first distribution tested with a live VPN connection.**
-The Debian package is experimental. Live Debian and Ubuntu connections,
-firewall recovery and boot behaviour still need testing. RPM packaging
-is planned.
+| Distribution | Installation | Testing status |
+| --- | --- | --- |
+| Debian 13 | [`.deb` for amd64](#install-on-debian-and-ubuntu) | **Experimental.** Package checks passed. Live VPN untested. |
+| Ubuntu 24.04 LTS | [`.deb` for amd64](#install-on-debian-and-ubuntu) | **Experimental.** Installation and live VPN untested. |
+| NixOS | [Module for x86_64 and aarch64](#install-the-system-vpn-on-nixos) | Live connection tested. Boot and firewall recovery still need testing. |
 
-- [Install the system VPN on NixOS](#install-the-system-vpn-on-nixos) to route the whole machine through the VPN.
-- [Follow stable NixOS releases](#follow-stable-releases-on-nixos) without editing a commit hash every time.
-- [Test the Debian package](docs/debian.md) on Debian 13 or Ubuntu 24.04.
-- [Switch countries or servers](#switch-countries-or-servers) using your saved system account.
-- [Try the CLI from a local checkout](#try-the-cli-from-a-local-checkout) to test a SOCKS5 proxy without changing system routes.
-- [Save your account](#save-your-account) to choose between a personal profile and the system service.
+Already installed? [Check the connection](#first-connection),
+[save your account](#save-your-account) or
+[switch countries or servers](#switch-countries-or-servers).
+
+## Install on Debian and Ubuntu
+
+> [!IMPORTANT]
+> **Debian and Ubuntu both need testing.** Use a disposable VM or a local
+> test machine with systemd. On both distributions, we still need to verify
+> a live tunnel, DNS, recovery after a network outage and startup at boot.
+
+### Install the package
+
+The [0.1.0 release](https://github.com/dexgram/vpn-linux-cli/releases/tag/0.1.0)
+includes an `amd64` package built on Debian 13. Check that
+`dpkg --print-architecture` prints `amd64`. This build requires glibc 2.39
+or newer. Do not force installation on Debian 12 or Ubuntu 22.04.
+
+Download both files to the same directory.
+
+- [dexgram-vpn_0.1.0-1_amd64.deb](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb)
+- [dexgram-vpn_0.1.0-1_amd64.deb.sha256](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb.sha256)
+
+From that directory, verify the checksum and install with APT.
+
+```sh
+sha256sum --check dexgram-vpn_0.1.0-1_amd64.deb.sha256 &&
+sudo apt install ./dexgram-vpn_0.1.0-1_amd64.deb &&
+dexgram-vpn --version
+```
+
+The package includes the CLI, TrustTunnel and both systemd units. APT
+installs the required networking tools. A fresh installation leaves the
+VPN stopped and disabled at boot. It creates no account profile. See the
+[package guide](docs/debian.md) if you previously installed from source.
+
+For a [SOCKS5 proxy](#use-a-local-socks5-proxy), you can skip system DNS
+setup. For a system-wide VPN, check the resolver on [Debian 13](#debian-13)
+or [Ubuntu 24.04 LTS](#ubuntu-2404-lts) before connecting.
+
+### Debian 13
+
+Run `resolvectl status`. The DexGram package leaves your DNS setup in place.
+If `resolvectl` is missing, the following commands install systemd-resolved
+and check its status. Use them only if you want to
+[switch Debian's DNS management to systemd-resolved](https://packages.debian.org/trixie/systemd-resolved).
+Installing it replaces `/etc/resolv.conf`.
+
+```sh
+sudo apt install systemd-resolved
+resolvectl status
+```
+
+If you manage DNS another way, check that your resolver can use the
+[tunnel DNS settings](docs/firewall.md#dns) before starting TUN.
+
+### Ubuntu 24.04 LTS
+
+Use the same `amd64` package. Check whether
+[Ubuntu already uses systemd-resolved](https://documentation.ubuntu.com/server/explanation/networking/configuring-networks/).
+
+```sh
+systemctl is-active systemd-resolved
+resolvectl status
+```
+
+If the service is active and DNS works, keep the current setup. If either
+check fails, resolve the DNS issue before enabling system-wide routing.
+
+### Test the installation
+
+On either distribution, start with the [first connection](#first-connection)
+and [verify DNS and HTTPS](#verify-dns-and-https) before enabling startup
+at boot. Use the [firewall checklist](docs/firewall.md#verify-the-target-host)
+to test network outages and recovery on a disposable machine.
 
 ## Install the system VPN on NixOS
 
-You need an active DexGram VPN subscription and an x86_64 or aarch64 Linux
-machine. The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel,
-the network tools and both systemd units. You can use a standard
-`/etc/nixos/configuration.nix` without flakes or a source checkout.
+The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel, networking
+tools and systemd units. Open `/etc/nixos/configuration.nix` with `sudoedit`.
+Choose **one** of the following imports and add it inside your existing
+`imports = [ ... ];` list. Keep the other imports. Both options work without
+flakes or a local checkout.
 
-Already installed and seeing `78/CONFIG` because the service profile is
-missing? [Check your CLI version and create the profile](docs/systemd.md#3-install-on-nixos).
+### Follow stable releases on NixOS
 
-### 1. Import a specific revision
-
-For reproducible builds, pin a commit using the steps below. To track
-published versions, use the [release import](#follow-stable-releases-on-nixos)
-instead. Use only one import and keep the same service settings.
-
-Get the current commit on `main`. Copy the 40-character hash from the first
-column. You can also choose a commit you reviewed on [GitHub](https://github.com/dexgram/vpn-linux-cli/commits/main/).
-
-```sh
-nix-shell -p git --run 'git ls-remote https://github.com/dexgram/vpn-linux-cli.git refs/heads/main'
+```nix
+# DexGram VPN
+(let
+  dexgram = builtins.fetchTarball
+    "https://github.com/dexgram/vpn-linux-cli/releases/latest/download/dexgram-vpn-nixos.tar.gz";
+in "${dexgram}/nixos-module.nix")
 ```
 
-Run `sudoedit /etc/nixos/configuration.nix`. **Inside your existing `imports = [ ... ];`
-list**, add this entry and replace `PASTE_COMMIT_HERE` with the hash. Keep the
-other imports. Nix [fetches the pinned source](https://nix.dev/manual/nix/stable/language/builtins.html#builtins-fetchGit)
-into the Nix store.
+Nix checks the [latest stable release asset](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
+on rebuild. Drafts and prereleases are excluded. The URL has no pinned
+hash, so you trust each future release to supply system configuration code.
+
+If `dexgram` is already defined in a top-level `let`, replace its assignment
+there and use `"${dexgram}/nixos-module.nix"` in `imports`. Remove `.outPath`
+when switching from `fetchGit` to `fetchTarball`.
+
+### Pin a specific revision
+
+To keep the module source fixed, pin a reviewed commit. This example uses
+the [commit for release 0.1.0](https://github.com/dexgram/vpn-linux-cli/commit/bce52033bdb1679e00ca7fcd4b6a4abc9c0b7aa3).
 
 ```nix
 # DexGram VPN
@@ -52,22 +125,16 @@ into the Nix store.
   dexgram = builtins.fetchGit {
     url = "https://github.com/dexgram/vpn-linux-cli.git";
     ref = "main";
-    rev = "PASTE_COMMIT_HERE";
+    rev = "bce52033bdb1679e00ca7fcd4b6a4abc9c0b7aa3";
   };
 in "${dexgram.outPath}/nixos-module.nix")
 ```
 
-**Outside the list**, at the same level as `imports`, add the service
-settings. Start manually the first time so you can set up your account.
+### Configure the service
 
-> [!IMPORTANT]
-> **Enable `systemd-resolved` for automatic DNS in TUN mode.** Put
-> `services.resolved.enable = true;` alongside `services.dexgram-vpn`.
-> Declare it only once. TrustTunnel registers its DNS servers on `dexgram0`.
-> If your system keeps using a LAN router for DNS, the kill switch blocks
-> those queries and websites can fail to load even when the VPN says `Connected`.
-> In `/etc/dexgram-vpn/config.toml`, leave `upstreams = []` under `[dns]`
-> to use the VPN defaults.
+Place these settings **outside** the imports list. Declare each option
+only once. Leave `autoStart` off until you have created the system profile
+and tested the connection.
 
 ```nix
 # DexGram VPN
@@ -78,56 +145,83 @@ services.dexgram-vpn = {
 };
 ```
 
-[Apply the configuration](https://nixos.org/manual/nixos/stable/#sec-changing-config)
-and verify that the installed CLI offers `--system`.
+Enable `systemd-resolved` for automatic tunnel DNS. **Keep the account
+number out of `configuration.nix`, Git and the Nix store.** Apply the
+configuration and check the installation.
 
 ```sh
-sudo nixos-rebuild switch
-systemctl is-active systemd-resolved
-dexgram-vpn connect --help
+sudo nixos-rebuild switch &&
+systemctl is-active systemd-resolved &&
+dexgram-vpn --version
 ```
 
-**Already connected when you enabled the resolver?** Once the rebuild
-finishes and the resolver is active, run `sudo systemctl restart dexgram-vpn`
-to register the tunnel DNS settings. Skip the login step and
-[verify DNS and HTTPS](#verify-dns-and-https). If DNS prevents the rebuild
-from downloading files, follow [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos).
+Continue to [First connection](#first-connection). If you enabled the resolver
+with the VPN already running, restart the service once with
+`sudo systemctl restart dexgram-vpn` to register the tunnel DNS settings.
+See [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos)
+if DNS problems prevent a rebuild.
+
+## First connection
+
+These steps apply to all three distributions. If you already have a
+system profile, [check and start the VPN](#3-check-and-start-the-vpn).
+
+### 1. Check the proxy
+
+Run this as your regular user. Enter your account number at the hidden
+prompt if you have no saved personal account.
+
+```sh
+dexgram-vpn check FR
+```
+
+`Check passed` means DexGram's `/health` endpoint responded through a
+temporary SOCKS5 proxy. The proxy closes automatically. The check can
+register a device but does not save the account number or change system
+routes, DNS or firewall rules.
+
+To route only selected applications, follow the [SOCKS5 instructions](#use-a-local-socks5-proxy).
+For the system-wide VPN, continue below.
 
 ### 2. Sign in once
+
+Run the command from your normal account with `sudo` so the service can
+reuse your device ID. Enter the account number at the hidden prompt.
 
 ```sh
 sudo dexgram-vpn login --system --country FR
 ```
 
-Enter your 16-digit account number at the hidden prompt. Replace `FR` with
-another country code or omit `--country FR` for automatic server selection
-on a new profile. The command creates `/etc/dexgram-vpn/config.toml` for
-root, with TUN mode and the system kill switch enabled. **Keep the account
-number out of `configuration.nix`, Git and the Nix store.**
-
-If you already use the CLI on this machine, run the command with `sudo` from
-your usual account to reuse your device ID. An existing system ID always
-takes priority. Later logins preserve the service settings unless you
-explicitly change the country.
+Replace `FR` with a two-letter country code or omit `--country FR` for
+automatic selection on a new profile. The command creates the root-only
+file `/etc/dexgram-vpn/config.toml` with TUN and the system kill switch
+enabled. Leave `upstreams = []` under `[dns]` for TrustTunnel's defaults.
 
 ### 3. Check and start the VPN
 
-**Use a local terminal for the first connection.** Stop any other VPN first.
-TUN changes system routes and DNS and can interrupt SSH. The kill switch
-can block Internet access if the connection fails.
+> [!WARNING]
+> Use a local console and stop other VPNs first. TUN changes system routes
+> and DNS. It can disconnect SSH or interrupt container traffic. The kill
+> switch can keep Internet access blocked if the connection fails.
+
+Check that `/dev/net/tun` exists. The first two commands below validate
+the profile and test the nftables rules without applying them.
 
 ```sh
 sudo dexgram-vpn service --check-config &&
 sudo dexgram-vpn firewall check &&
-sudo dexgram-vpn connect
+sudo dexgram-vpn connect --system &&
+sudo dexgram-vpn status
 ```
 
-Look for `Connected to` and `system kill switch on`.
+Look for `Connected to` and `system kill switch on`. To stop the service,
+run `sudo systemctl stop dexgram-vpn`. If a failed connection leaves the
+network blocked, follow [firewall recovery](#kill-switch-and-recovery).
 
 #### Verify DNS and HTTPS
 
-Check the [tunnel DNS settings](docs/firewall.md#dns), resolve a hostname
-and make an HTTPS request.
+With `systemd-resolved` active, look for the `~.` routing domain on
+`dexgram0`. Check that a hostname resolves and an HTTPS request succeeds.
 
 ```sh
 resolvectl status dexgram0
@@ -135,305 +229,217 @@ getent ahostsv4 www.debian.org
 curl -fsS --max-time 15 -o /dev/null -w 'HTTP %{http_code}\n' https://www.debian.org/
 ```
 
-Look for the `~.` routing domain on `dexgram0`, an IP address from `getent`
-and a successful response such as `HTTP 200` from `curl`. These checks test
-DNS and web access. They do not verify the VPN exit country.
+If `curl` is missing, use a browser for the HTTPS check. These tests
+confirm DNS and web access. They do not verify the exit country.
 
-- **`Name or service not known`** indicates a name lookup failure.
-  Follow [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos).
-- **`ping` shows an IP address but gets no replies.** The name resolved.
-  [TrustTunnel's ICMP forwarding](https://github.com/TrustTunnel/TrustTunnel/blob/master/CONFIGURATION.md#icmp-settings)
-  is optional on the VPN server, and the destination can also ignore echo
-  requests. HTTPS can work normally in either case. Keep the kill switch on.
+- **Connected but names do not resolve.** The kill switch blocks direct DNS
+  queries to LAN routers. Review the [DNS setup](docs/firewall.md#dns)
+  and the resolver steps for your distribution.
+- **`ping` resolves a name but gets no replies.** The server or destination
+  may block ICMP. [TrustTunnel's ICMP forwarding](https://github.com/TrustTunnel/TrustTunnel/blob/master/CONFIGURATION.md#icmp-settings)
+  is optional. HTTPS can still work.
 
-To stop the service, run `sudo systemctl stop dexgram-vpn`. If a failed
-connection left Internet access blocked, see [recovery](docs/firewall.md#recover-after-a-failure).
+### 4. Start at boot and update
 
-### Switch countries or servers
+Enable startup only after a successful connection. After reboot, check
+`sudo dexgram-vpn status` and repeat the DNS and HTTPS checks.
 
-After `login --system`, use `connect` to start the service or change its
-destination. For example, to switch to Austria and check the connection, run
+**Debian and Ubuntu** use systemd to enable the service.
 
 ```sh
+sudo systemctl enable dexgram-vpn.service
+```
+
+For updates, verify and install the new `.deb` with APT. An active VPN
+keeps running until you restart it with `sudo systemctl restart dexgram-vpn`.
+See [upgrade and removal](docs/debian.md#upgrade-or-remove).
+
+**NixOS** uses `autoStart = true;` in `services.dexgram-vpn`. Apply changes
+with `sudo nixos-rebuild switch`. If you pinned a revision, update `rev`
+before rebuilding. The stable release import follows GitHub on rebuild,
+subject to [Nix's one-hour default cache](https://nix.dev/manual/nix/stable/language/builtins.html#builtins-fetchTarball).
+To check immediately, run `sudo nixos-rebuild switch --option tarball-ttl 0`.
+
+## Switch countries or servers
+
+With a system profile, `sudo dexgram-vpn connect` starts the service or
+shows the current connection. This example lists servers in Austria,
+switches to one of them and checks the connection.
+
+```sh
+sudo dexgram-vpn list AT
 sudo dexgram-vpn connect AT
 sudo dexgram-vpn status
 ```
 
-`connect --country AT` is equivalent. To pick an exact server, run
-`sudo dexgram-vpn list AT` and replace `SERVER_DOMAIN` below with a domain
-from the list.
+`sudo dexgram-vpn connect --country AT` is equivalent. To pick a city,
+use its exact name from `list`. To pin a server, replace `SERVER_DOMAIN`
+with its listed domain. Choose one command.
 
 ```sh
+sudo dexgram-vpn connect AT --city "Vienna"
 sudo dexgram-vpn connect --server SERVER_DOMAIN
 ```
 
-While the service is running, `list` shows the servers and loads from its
-last connection. `connect` checks your destination against the same list,
-so changing servers works even if the current tunnel cannot reach the API.
-The new connection still needs to reach DexGram to sign in and fetch the
-latest servers and loads.
-
-The service saves the new selection for the next boot. Each destination
-replaces the previous country, city and server filters together. Running
-`sudo dexgram-vpn connect` without a destination keeps the saved selection.
-You can omit `sudo` in a root shell. No new login or NixOS rebuild is
-needed to change servers once this version is installed.
-
-### 4. Start at boot and update
-
-Once the VPN works, change `autoStart = false;` to `autoStart = true;` and
-run `sudo nixos-rebuild switch` again. After reboot, check the connection
-with `sudo dexgram-vpn status`.
-
-To upgrade a pinned installation, replace `rev` with a newer commit from
-step 1 and rebuild. If `dexgram-vpn connect --help` lacks `--system`,
-check which revision you pinned.
-For logs, custom DNS, SOCKS mode or a manual profile, see the [service guide](docs/systemd.md).
-
-### Follow stable releases on NixOS
-
-Wait until a [published, stable release](https://github.com/dexgram/vpn-linux-cli/releases)
-contains `dexgram-vpn-nixos.tar.gz`. GitHub excludes drafts and prereleases
-from [the latest release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release).
-In your existing `imports` list, replace the entire DexGram entry from
-step 1 with the following expression.
-
-```nix
-# DexGram VPN
-(let
-  dexgram = builtins.fetchTarball
-    "https://github.com/dexgram/vpn-linux-cli/releases/latest/download/dexgram-vpn-nixos.tar.gz";
-in "${dexgram}/nixos-module.nix")
-```
-
-If `dexgram` is already defined in your top-level `let`, replace its
-`builtins.fetchGit` definition there and use
-`"${dexgram}/nixos-module.nix"` in `imports`. The tarball function returns
-a path directly, so drop `.outPath`. Keep `services.resolved.enable` and
-the existing `services.dexgram-vpn` settings.
-
-This follows the [latest release asset](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
-when Nix evaluates the system configuration. There is no background updater.
-Run `sudo nixos-rebuild switch` as usual. Nix normally
-[caches fetched archives for one hour](https://nix.dev/manual/nix/stable/language/builtins.html#builtins-fetchTarball).
-To check immediately after publication, run
-`sudo nixos-rebuild switch --option tarball-ttl 0`.
-
-The moving URL has no pinned hash. You trust each future release to
-provide code for your system configuration, and the same configuration
-can build different versions. For a reproducible installation or a rollback,
-use a reviewed revision from step 1. No archive needs to be unpacked in
-`/etc/nixos`.
-
-## Try the CLI from a local checkout
-
-From the repository root on NixOS, [build the local source](https://nix.dev/manual/nix/stable/command-ref/nix-build.html)
-and try a foreground connection. This also works for changes you have yet
-to publish. The `result` link points to the local build.
-
-```sh
-nix-build
-./result/bin/dexgram-vpn list FR
-./result/bin/dexgram-vpn check FR
-./result/bin/dexgram-vpn connect FR
-```
-
-Enter your 16-digit account number at the hidden prompt. Spaces and hyphens
-are accepted. To save it between commands, see [Save your account](#save-your-account).
-
-`check` waits for TrustTunnel to confirm the connection, requests `/health`
-through the proxy and exits. `connect` keeps the proxy running in the foreground.
-Configure your application to use **`socks5h://127.0.0.1:1080`** so it sends
-DNS lookups through the proxy. Other applications keep their usual network
-settings. Other users on the same machine can also reach the local proxy.
-
-Press **Ctrl+C** to disconnect, or run these commands from another terminal
-as the same Linux user.
-
-```sh
-./result/bin/dexgram-vpn status
-./result/bin/dexgram-vpn disconnect
-```
-
-To try the client in a temporary development shell, run
-`nix-shell --run 'cargo run --locked -- check FR'`. Both Nix expressions
-provide [TrustTunnel Client 1.3.0](https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0)
-using [upstream archive checksums](https://github.com/TrustTunnel/TrustTunnelNix/blob/3a2c2fe9d276cf008793972c555cc36a456ff496/pkgs/trusttunnel-client.nix).
+The client chooses the least loaded eligible server matching your filters.
+The running service checks the destination against its cached server list
+before restarting, then fetches fresh loads. The new selection replaces
+the old filters and persists across reboots. You can
+[switch destinations](docs/systemd.md#change-the-destination) without
+running `login` again.
 
 ## Save your account
 
-`login` verifies the account without registering a VPN device. The examples
-below use the installed CLI. For a local build, use `./result/bin/dexgram-vpn`
-in place of `dexgram-vpn`.
+`login` verifies your account without registering a device. Choose the
+profile that matches how you plan to connect.
 
-| Command | Profile | Where the account number is stored |
+| Command | Configuration file | Account storage |
 | --- | --- | --- |
 | `dexgram-vpn login` | `~/.config/dexgram-vpn/config.toml` | Linux keyring. The file holds a reference. |
 | `dexgram-vpn login --file` | `~/.config/dexgram-vpn/config.toml` | Plain text, readable only by your user |
 | `sudo dexgram-vpn login --system` | `/etc/dexgram-vpn/config.toml` | Plain text, readable only by root |
 
-The keyring requires `secret-tool` and an unlocked Secret Service session.
-On NixOS, run `nix-build --arg withKeyring true` to include `secret-tool`.
-Keep that option on subsequent builds if the tool is missing from `PATH`.
-A keyring failure stops the command. Use `login --file` for personal use
-without a keyring. The system service only needs `login --system`.
+The account number grants access to your account. Profiles use mode `0600`
+in private directories (`0700`). An absolute `XDG_CONFIG_HOME` replaces
+`~/.config`. The CLI prints the effective path on login.
 
-**Your account number grants access to your account.** Both profiles use
-mode `0600` inside a private directory (mode `0700`). An absolute
-`XDG_CONFIG_HOME` replaces `~/.config` for personal profiles. The CLI
-prints the effective path when you sign in.
+- Personal keyring login needs `secret-tool` and an unlocked Secret Service
+  session. Debian and Ubuntu provide `secret-tool` in `libsecret-tools`.
+  On NixOS, add `pkgs.libsecret` to your system packages or use
+  `nix-build --arg withKeyring true` for a local build.
+- `list` and `connect` use the personal profile as a regular user. As root,
+  they use the system profile when present. Add `--system` to require it
+  or `--personal` to use your own profile under `sudo`.
+- `check` uses the personal account. For one invocation of `list`, `check`
+  or `connect`, `--account-stdin` reads the number from a pipe. Keep the
+  number out of command-line arguments and shell history.
+- `dexgram-vpn logout` removes the personal login and its keyring entry.
+  It leaves the active connection, system profile and device ID intact.
 
-- `list` and `connect` use the personal account when run as your usual user.
-  As root, they use the system profile when it exists. Add `--personal` to
-  use the personal profile under `sudo`, or `--system` to require the service
-  profile. Put these options after the command, as in `sudo dexgram-vpn connect --system AT`.
-- `check` uses your personal account. For a single invocation of `list`,
-  `check` or `connect`, `--account-stdin` reads a number from a pipe and
-  bypasses both saved profiles. Never put the number in command-line arguments.
-- `logout` removes the personal profile and its keyring entry. The current
-  connection, device ID and system service stay intact.
-- Profiles contain no backend URL. The built-in API needs no extra field.
-  Profiles for a custom test API store an `api_id` fingerprint. A saved
-  account is only sent to its original API. Older profiles are migrated
-  automatically when read with the matching API.
+## Use a local SOCKS5 proxy
 
-## Choose a server
-
-These examples use a personal profile and assume `dexgram-vpn` is on `PATH`.
-After `nix-build` you can run `export PATH="$PWD/result/bin:$PATH"` in your shell.
+Run as your regular user and keep the terminal open.
 
 ```sh
-dexgram-vpn list
+dexgram-vpn connect FR
+```
+
+Configure your application to use **`socks5h://127.0.0.1:1080`** so
+hostname lookups also go through the proxy. Other applications keep their
+usual network settings. Other local users can also access the proxy.
+
+If you started the proxy with a saved account, run `dexgram-vpn connect AT`
+in another terminal as the same user to switch for this session. Stop with
+Ctrl+C or `dexgram-vpn disconnect`.
+
+### Choose a server
+
+```sh
 dexgram-vpn list --country FR
 dexgram-vpn connect FR --city Paris --port 1081
-dexgram-vpn check --server SERVER_DOMAIN --ipv4-only
 ```
 
-Replace `SERVER_DOMAIN` with a domain from `list`. Filters are combined.
-The client selects the least loaded matching server available to your plan.
-`--ipv4-only` limits the addresses used to reach the server. The VPN exit
-can still use IPv6.
+Use `--ipv4-only` to reach a server over IPv4. The exit can still use IPv6.
+If the initial gateway probe fails, `check` and SOCKS5 `connect` can try
+one other matching server in the same country. Pinning a server with
+`--server` disables this fallback. TUN does not use it.
 
-If you started the proxy with a saved account, leave the original terminal
-open. Run `dexgram-vpn connect AT` in a second terminal as the same user.
-The first process checks its in-memory server list, then reconnects using the same
-port and network settings. Check progress with `dexgram-vpn status`. Personal
-switches only affect the current session. If the first process predates this
-feature, stop it and start it once with the updated CLI.
+## Kill switch and recovery
 
-If the initial gateway probe fails, `check` and SOCKS5 `connect` can try one
-different host in the same country, subject to all filters and the same plan.
-Both attempts share one device registration. A pinned `--server`, TUN mode,
-a rejected certificate or credentials, or an already established session
-disable this fallback.
+Protected TUN uses nftables before API authentication. Private LAN traffic
+is allowed by default. A clean disconnect restores direct access unless
+[lockdown](docs/firewall.md#lockdown) is enabled. SOCKS5 and `check`
+never install firewall rules.
 
-## Route system traffic
-
-**Use a local console.** TUN mode changes routes, DNS and firewall rules.
-It can disconnect SSH and block container traffic. Test the proxy first.
-The default TUN setup requires root, `/dev/net/tun`, `ip` and `nft` with
-JSON support. The Nix build supplies the tools. The first command checks the
-firewall without applying rules. Stop the system service before testing a
-foreground TUN connection with `--personal`.
+To run TUN in the foreground with a personal account, stop the system
+service first. Use a local console. Add `--block-lan` to restrict LAN access.
 
 ```sh
-sudo ./result/bin/dexgram-vpn firewall check
-sudo ./result/bin/dexgram-vpn connect --personal FR --tun
+sudo dexgram-vpn firewall check &&
+sudo dexgram-vpn connect --personal FR --tun
 ```
 
-The system kill switch starts before API authentication. It blocks direct
-Internet access across failures and route changes. Private LAN access is
-allowed by default. Add `--block-lan` to restrict it. The SOCKS5 proxy and
-`check` never install system rules.
-
-Use the following commands in another terminal.
+Stop the foreground tunnel with Ctrl+C or `sudo dexgram-vpn disconnect`.
+If Internet access stays blocked, inspect the connection and firewall.
 
 ```sh
-sudo ./result/bin/dexgram-vpn status
-sudo ./result/bin/dexgram-vpn firewall status
-sudo ./result/bin/dexgram-vpn disconnect
+sudo dexgram-vpn status
+sudo dexgram-vpn firewall status
+sudo dexgram-vpn lockdown-mode get
 ```
 
-A clean disconnect releases the firewall unless lockdown is on. **After a
-failed connection, Internet access can stay blocked.** Reconnect or run
-`sudo ./result/bin/dexgram-vpn firewall release` when no TUN is running.
-Use `lockdown-mode set on` to keep blocking even after disconnect.
-See the [firewall and DNS guide](docs/firewall.md) for exceptions, boot
-protection, DNS selection, lockdown recovery and isolated tests.
-
-For unattended use, follow the [systemd and NixOS guide](docs/systemd.md).
-The service reads `/etc/dexgram-vpn/config.toml` without a prompt or keyring.
+Reconnect to resume protected traffic. To deliberately restore direct
+Internet access, stop the service and any foreground tunnel first. With
+lockdown off and `dexgram0` gone, run `sudo dexgram-vpn firewall release`.
+Review [recovery after a failure](docs/firewall.md#recover-after-a-failure)
+before changing lockdown or removing the package.
 
 ## Device identity and privacy
 
-- The CLI reuses a UUID v4 in `~/.local/state/dexgram-vpn/device-id`. An
-  absolute `XDG_STATE_HOME` replaces `~/.local/state`. Keep this file when
-  upgrading. Removing it creates a new device on the next VPN connection.
-- The service keeps its ID in `/var/lib/dexgram-vpn/device-id`. If it is
-  missing, `sudo dexgram-vpn login --system` copies an existing ID from the
-  calling user. If neither ID exists, the first service connection creates one.
-- Under `sudo`, a separate process reads the personal profile and device ID
-  as the original user. If you customized the XDG directories, use
-  `sudo --preserve-env=XDG_CONFIG_HOME,XDG_STATE_HOME`. A direct root login
-  has its own personal profile.
+- Keep `~/.local/state/dexgram-vpn/device-id` for personal connections and
+  `/var/lib/dexgram-vpn/device-id` for the service. Deleting the UUID can
+  register another device. An absolute `XDG_STATE_HOME` replaces `~/.local/state`.
+- `sudo dexgram-vpn login --system` can [reuse your personal device ID](docs/systemd.md#2-reuse-an-existing-device)
+  if there is no system ID yet. Under `sudo` a helper reads personal files
+  as the original user. A direct root login has its own personal profile.
 - `list` and `login` never request VPN credentials. `check`, `connect` and
-  `service` register or update the device through `/v1/vpn/token`. The client
-  closes its API session before starting the engine. It does not rotate or
-  revoke shared VPN credentials.
-- The API session token and VPN credentials stay in memory. The engine reads
-  its generated configuration through a sealed Linux memory file. It uses
-  HTTP/2 with server certificate verification.
-- `status`, `disconnect`, the service's server list and foreground destination
-  changes use a local Unix socket with peer UID checks. A change request
-  sends only location filters and whether TUN is required. The running
-  process reads the saved account. Server lists stay in memory.
-  Status shows the most recent local connection state. For a protected
-  TUN it also warns when `/etc/resolv.conf` lists only LAN nameservers.
-  It does not probe the network or verify DNS answers or the exit country.
+  `service` register or update the device. The client closes its API session
+  before starting TrustTunnel. The session token and VPN credentials stay
+  in memory. TrustTunnel reads its configuration from a sealed memory file
+  and connects over HTTP/2 with server certificate verification.
+- Profiles omit the backend URL. A [custom test API](docs/troubleshooting.md#test-api-behavior-locally)
+  uses an `api_id` fingerprint so saved credentials stay tied to their origin.
+- Local control commands use a Unix socket with user ID checks. `status`
+  reports local state and can warn about LAN-only DNS. It does not probe
+  connectivity or confirm the exit country.
 
 ## Build and test
 
-To [build a Debian package](docs/releasing.md#test-a-local-debian-build)
-from your current checkout, run `./scripts/build-deb`. On NixOS it uses
-rootless Podman to run the Debian tools. The package and checksum land in
-`target/dist/`. The [release guide](docs/releasing.md) also covers building
-from a commit and creating a GitHub draft.
+### Try the CLI from a local checkout
 
-Building the CLI requires Rust and Cargo 1.85 or newer, a C compiler and a
-linker. The offline tests use fake credentials, a simulated keyring and local
-processes. Cargo needs the locked dependencies in its cache for offline builds.
+For a Rust build, install Rust and Cargo 1.85 or newer, a C compiler and
+a linker. The helper downloads [TrustTunnel Client 1.3.0](https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0),
+verifies the archive checksum and extracts the engine and license under
+`target/libexec/dexgram-vpn/`.
+
+```sh
+cargo build --locked --release
+./scripts/fetch-engine
+./target/release/dexgram-vpn check FR
+```
+
+You can also supply `trusttunnel_client` on `PATH` or with `--client PATH`.
+On NixOS, `nix-build` provides both executables. Run
+`./result/bin/dexgram-vpn check FR` or use
+`nix-shell --run 'cargo run --locked -- check FR'`.
+
+### Run the tests
 
 ```sh
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
-cargo build --locked --release
 ```
 
-To run the tunnel from a source build, provide `trusttunnel_client` on `PATH`
-or via `--client PATH`. The client also looks under `/opt/trusttunnel_client/`
-and `~/.local/opt/trusttunnel_client/`. Alternatively, the helper script
-downloads the official archive, verifies its SHA-256 checksum and installs the
-engine and its license in `target/libexec/dexgram-vpn/`.
+After fetching the engine, run `cargo test --locked -- --include-ignored`
+to include the engine and local socket tests. Set `TRUSTTUNNEL_TEST_CLIENT`
+to use another engine. See the [firewall test checklist](docs/firewall.md#verify-the-target-host)
+for isolated kernel tests and checks on a real machine.
 
-```sh
-./scripts/fetch-engine
-./target/release/dexgram-vpn check FR
-```
+### Build a Debian package
 
-The optional tests need the official engine and permission to use loopback
-TCP and Unix sockets. They require neither a live account nor a TUN interface.
+Run `./scripts/build-deb` to package the current checkout. It builds
+natively on Debian and uses rootless Podman on NixOS. The `.deb` and
+checksum appear in `target/dist/`. The [release guide](docs/releasing.md)
+covers building from a commit and creating a GitHub draft. RPM packaging
+is planned.
 
-```sh
-nix-shell --run 'cargo test --locked -- --include-ignored'
-```
+## Troubleshooting
 
-Outside Nix, after running `./scripts/fetch-engine`, use
-`cargo test --locked -- --include-ignored`. Set `TRUSTTUNNEL_TEST_CLIENT` to
-test a different engine binary.
-
-See [Troubleshooting](docs/troubleshooting.md) for connection diagnostics and
-local API testing.
+See [common errors](docs/troubleshooting.md) for login, connectivity and
+DNS problems. The [systemd guide](docs/systemd.md) covers service profiles,
+logs, custom DNS and startup errors such as `78/CONFIG`. Keep account
+numbers, profiles and raw logs private.
 
 ## License
 
