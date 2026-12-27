@@ -23,7 +23,11 @@ cli=$root/usr/bin/dexgram-vpn
 upstream=${version%%[-~]*}
 [[ $("$cli" --version) == "dexgram-vpn $upstream" ]]
 [[ $("$cli-exclude" --version) == "dexgram-vpn-exclude $upstream" ]]
+[[ ! -u $cli-exclude && ! -g $cli-exclude ]]
+dpkg-deb -f "$deb" Suggests | grep -F 'dbus-user-session' >/dev/null
+dpkg-deb -f "$deb" Suggests | grep -F 'libpam-systemd' >/dev/null
 "$cli-exclude" --help | grep -F -- '--check' >/dev/null
+"$cli-exclude" --help | grep -F 'without sudo' >/dev/null
 "$cli" connect --help | grep -F -- '--system' >/dev/null
 units=$root/usr/lib/systemd/system
 grep -Fx 'ExecStart=/usr/bin/dexgram-vpn service' "$units/dexgram-vpn.service" >/dev/null

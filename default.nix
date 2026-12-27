@@ -28,6 +28,7 @@ pkgs.rustPlatform.buildRustPackage {
   DEXGRAM_IP = "${pkgs.iproute2}/bin/ip";
   DEXGRAM_SYSTEMCTL = "${pkgs.systemd}/bin/systemctl";
   DEXGRAM_SYSTEMD_RUN = "${pkgs.systemd}/bin/systemd-run";
+  DEXGRAM_LOGINCTL = "${pkgs.systemd}/bin/loginctl";
   nativeBuildInputs = [ pkgs.makeWrapper ];
   postInstall = ''
     test -x "$out/bin/dexgram-vpn-exclude"

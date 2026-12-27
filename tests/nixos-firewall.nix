@@ -141,6 +141,22 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = {
     imports = [ ../nixos-module.nix ];
+    # A real local logind session with its own user manager, no admin group
+    # and no authorization agent. Keep it alive across the server switch.
+    users.users.alice = {
+      isNormalUser = true;
+      uid = 1000;
+    };
+    security.pam.services.dexgram-test-login.startSession = true;
+    systemd.services.dexgram-test-login = {
+      environment.XDG_SESSION_CLASS = "user";
+      environment.XDG_SESSION_TYPE = "tty";
+      serviceConfig = {
+        User = "alice";
+        PAMName = "dexgram-test-login";
+        ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      };
+    };
     services.resolved.enable = true;
     services.dexgram-vpn = {
       enable = true;
@@ -224,12 +240,26 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test -z \"$(ip -4 rule show pref 30799)\"")
     machine.succeed("ip -6 rule del pref 30799 fwmark 123 table main")
     machine.succeed("dexgram-vpn-exclude --check")
-    machine.succeed("dexgram-vpn-exclude sh -c 'exec setpriv --reuid=65534 --regid=65534 --clear-groups " + probe + "excluded'")
+    # A socket with a different owner in the root slice stays protected.
+    machine.succeed("dexgram-vpn-exclude setpriv --reuid=65534 --regid=65534 --clear-groups " + probe + "blocked")
     machine.succeed("status=0; dexgram-vpn-exclude sh -c 'exit 47' || status=$?; test $status = 47")
+    machine.succeed("systemctl start dexgram-test-login")
+    machine.wait_for_unit("user@1000.service")
+    machine.wait_until_succeeds("loginctl show-user 1000 -p State --value | grep -Fx active")
+    alice = (
+        "setpriv --reuid=1000 --regid=users --clear-groups --no-new-privs "
+        "env HOME=/home/alice XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+        "systemd-run --user --no-ask-password --quiet --pipe --wait --collect --expand-environment=no -- "
+    )
+    exclude = alice + "${client}/bin/dexgram-vpn-exclude "
+    machine.succeed(exclude + "--check </dev/null")
+    machine.succeed(exclude + "sh -c 'test $(id -u) = 1000 && exec " + probe + "excluded'")
     # Keep one excluded process alive during concurrent traffic and switches.
-    machine.succeed("dexgram-vpn-exclude sh -c 'echo $$ >/run/excluded.pid; exec sleep 120' >/tmp/exclude.log 2>&1 &")
-    machine.wait_until_succeeds("test -s /run/excluded.pid")
+    pid = "/run/user/1000/excluded.pid"
+    machine.succeed(exclude + "sh -c 'echo $$ >" + pid + "; exec sleep 120' </dev/null >/tmp/exclude.log 2>&1 &")
+    machine.wait_until_succeeds("test -s " + pid)
     machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
+    machine.succeed(alice + probe + "blocked")
     machine.succeed(probe + "blocked")
     machine.succeed(probe + "marked")
     # A second terminal controls the existing session without its custom API
@@ -241,8 +271,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed("dexgram-vpn connect AT")
     machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
     machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
-    machine.succeed("dexgram-vpn-exclude " + probe + "excluded")
-    machine.succeed("kill $(cat /run/excluded.pid)")
+    machine.succeed(exclude + probe + "excluded")
+    machine.succeed("kill $(cat " + pid + ")")
     machine.wait_until_succeeds("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
     machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")

@@ -31,9 +31,22 @@ without them.
 Packages built from the 0.1.1 test branch also install
 `/usr/bin/dexgram-vpn-exclude`. The published 0.1.0 package predates this
 feature. After upgrading, restart the VPN service to load the matching
-supervisor. From a regular user session with a protected TUN connected,
-run `dexgram-vpn-exclude --check`. The system manager may require a polkit
-authentication agent. See [application exclusions](https://github.com/dexgram/vpn-linux-cli/blob/0.1.1/docs/firewall.md#application-exclusions)
+supervisor. From a local user session with a protected TUN connected, run
+the following commands without `sudo`.
+
+```sh
+systemctl --user status
+dexgram-vpn-exclude --check
+```
+
+The launcher uses `systemd-run --user --scope` and requires systemd 254
+or newer. Debian 13 and Ubuntu 24.04 LTS are test targets. On a minimal
+installation, check that `libpam-systemd` and `dbus-user-session` are
+installed and `systemd-logind` is running. Log out and back in after
+installing session support. An account with only a remote SSH session
+cannot request an exclusion. No system-wide polkit rule is needed.
+
+See [application exclusions](https://github.com/dexgram/vpn-linux-cli/blob/0.1.1/docs/firewall.md#application-exclusions)
 for the network requirements and privacy implications.
 
 ### Only for a package with `~external` in its name

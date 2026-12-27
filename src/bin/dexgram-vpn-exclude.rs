@@ -1,4 +1,4 @@
-//! Join a system slice in the caller's session, then replace the launcher.
+//! Join a scope in the caller's session, then replace the launcher.
 //! Neither the VPN service nor a root shell ever executes the application.
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
@@ -16,7 +16,7 @@ use rustix::process::{getegid, geteuid, getgid, getuid};
     version,
     about = "Run a new application outside the DexGram VPN tunnel",
     after_help = "Example: dexgram-vpn-exclude curl -4 https://api.ipify.org\n\
-                  Run as your normal user. systemd may request authorization.\n\
+                  Run from your local desktop or terminal without sudo.\n\
                   This exposes your direct IP to the application and its children.\n\
                   Requires a connected TUN with the system kill switch. System DNS stays protected."
 )]
@@ -25,7 +25,7 @@ struct Args {
     #[arg(long, conflicts_with = "command")]
     check: bool,
 
-    // Prevent retries if the system manager did not place us in the slice.
+    // Prevent retries if the manager did not place us in the slice.
     #[arg(long, hide = true)]
     in_scope: bool,
 
@@ -47,12 +47,14 @@ fn systemd_run() -> Result<&'static Path> {
         .context("Cannot find systemd-run. Install systemd or use the Nix package.")
 }
 
-fn scope(program: &Path, launcher: &Path, args: &Args) -> Command {
+fn scope(program: &Path, launcher: &Path, args: &Args, uid: u32) -> Command {
     // --scope keeps the caller's UID, groups, terminal, environment and cwd.
-    // The system manager authorizes the scope. It receives no app command.
+    // Never fall back to the system manager for an ordinary user.
     let mut command = Command::new(program);
     command
         .args([
+            if uid == 0 { "--system" } else { "--user" },
+            "--no-ask-password",
             "--scope",
             "--quiet",
             "--collect",
@@ -83,7 +85,13 @@ fn run(args: Args) -> Result<ExitCode> {
             !args.in_scope,
             "systemd did not create the DexGram exclusion scope."
         );
-        let error = scope(systemd_run()?, &std::env::current_exe()?, &args).exec();
+        let error = scope(
+            systemd_run()?,
+            &std::env::current_exe()?,
+            &args,
+            getuid().as_raw(),
+        )
+        .exec();
         return Err(error).context("Cannot start the systemd scope.");
     }
     if args.check {
@@ -134,13 +142,33 @@ mod tests {
         input.push(OsString::from_vec(vec![0xff]));
         let args = Args::try_parse_from(&input).unwrap();
         assert_eq!(args.command, input[1..]);
-        let scope = scope(Path::new("/systemd-run"), Path::new("/launch"), &args);
+        let scope = scope(Path::new("/systemd-run"), Path::new("/launch"), &args, 1000);
         let second =
             Args::try_parse_from(scope.get_args().skip_while(|arg| *arg != "/launch")).unwrap();
         assert!(second.in_scope && !second.check);
         assert_eq!(second.command, input[1..]);
         assert!(scope.get_args().any(|arg| arg == "--expand-environment=no"));
-        assert!(!scope.get_args().any(|arg| arg == "--user"));
+        assert!(scope.get_args().any(|arg| arg == "--user"));
+        assert!(scope.get_args().any(|arg| arg == "--no-ask-password"));
+        assert!(!scope.get_args().any(|arg| arg == "--system"));
+    }
+
+    #[test]
+    fn check_uses_the_same_unprivileged_scope_as_a_real_launch() {
+        let check = Args::try_parse_from(["launch", "--check"]).unwrap();
+        for uid in [0, 1000, 1024, 65534] {
+            let cmd = scope(Path::new("/systemd-run"), Path::new("/launch"), &check, uid);
+            assert_eq!(cmd.get_args().any(|a| a == "--user"), uid != 0);
+            assert_eq!(cmd.get_args().any(|a| a == "--system"), uid == 0);
+            for flag in [
+                "--no-ask-password",
+                "--scope",
+                "--slice=dexgramexclude.slice",
+                "--check",
+            ] {
+                assert!(cmd.get_args().any(|a| a == flag));
+            }
+        }
     }
 
     #[test]

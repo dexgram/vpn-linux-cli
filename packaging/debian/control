@@ -9,7 +9,7 @@ Package: dexgram-vpn
 Architecture: amd64 arm64
 Depends: ${shlibs:Depends}, ca-certificates, iproute2, nftables, systemd
 Recommends: libsecret-tools
-Suggests: systemd-resolved, polkitd
+Suggests: systemd-resolved, dbus-user-session, libpam-systemd
 Description: command-line client for DexGram VPN
  Connect through a local SOCKS5 proxy or a system-wide TUN interface.
  The systemd service supports a persistent device identity, per-application

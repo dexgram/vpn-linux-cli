@@ -147,24 +147,31 @@ Internet access while the rest of the machine stays protected. This works
 with the service or a protected foreground TUN. SOCKS5 is already opt-in
 per application. An unprotected TUN cannot grant exclusions.
 
-Use the launcher as your normal user. It requests a
-[systemd scope](https://man7.org/linux/man-pages/man1/systemd-run.1.html)
-in the system slice `dexgramexclude.slice`. The system manager authorizes
-the scope and may prompt through polkit. The program keeps your identity,
-terminal, environment and working directory. Do not use `sudo` to start a
-desktop application. If authorization fails, check your session's polkit
-agent. Avoid granting unrestricted systemd unit management.
+Run the launcher from a local login as your normal user, without `sudo`.
+It uses [systemd-run](https://man7.org/linux/man-pages/man1/systemd-run.1.html)
+with `--user --scope --no-ask-password`. The program keeps your identity,
+terminal, environment and working directory. If the user manager is
+unavailable, the launcher exits. It never requests system unit management
+for an ordinary user. A direct root login has its own separate system slice.
 
-The supervisor checks the caller's kernel cgroup membership and confirms
-the rules over a separate local socket. It never accepts a program name,
-arguments, or a target PID. If setup fails, the launcher exits before
-starting the program. `dexgram-vpn-exclude --check` exercises the same
-setup with local route lookups. Test actual traffic separately.
+The supervisor gets the UID and PID from the kernel over a separate local
+socket. It checks the peer's cgroup and uses `loginctl` to verify that the
+account has an active local login. An SSH-only account or a lingering user
+manager does not qualify. The check applies to the account at launch and
+reconnect. Any process of that account can request an exclusion while the
+account is eligible. The supervisor never accepts a program name, arguments
+or target PID from the launcher. `dexgram-vpn-exclude --check` exercises
+the same setup with local route lookups. Test actual traffic separately.
 
 - Use systemd 254 or later, cgroup v2, iproute2 and nftables with
   [socket cgroupv2 matching](https://netfilter.org/projects/nftables/manpage.html),
-  conntrack and masquerading. Reserve the top-level `dexgramexclude.slice`
-  for this launcher. Every program in this slice shares the exception.
+  conntrack and masquerading. A regular user also needs systemd-logind
+  and a working user bus. Check `systemctl --user status` in the same shell.
+- Reserve `dexgramexclude.slice` in your user manager for this launcher.
+  All programs with the same UID in this slice share the exception. The
+  firewall checks both the socket owner and its cgroup under
+  `user.slice/user-UID.slice/user@UID.service/dexgramexclude.slice`.
+  Other processes of that user keep the VPN policy.
 - Public TCP and UDP flows use packet and connection mark `0x44475801`.
   IPv4 and IPv6 policy rules at priority `30799` consult the main table
   before [TrustTunnel's rules](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/os_tunnel_linux.cpp).
@@ -183,6 +190,8 @@ setup with local route lookups. Test actual traffic separately.
   instance or a separate service can make connections in a different scope.
 - A reported tunnel outage or restart withdraws the exception. On a
   successful reconnect, DexGram tries to restore it for surviving scopes.
+  The root-only file `/run/dexgram-vpn/exclusions` records UIDs and kernel
+  cgroup IDs. A new slice with the same name needs a fresh launch request.
   Connections can break during a switch. Lockdown blocks direct Internet
   access while the VPN is down, including for previously excluded programs.
   A deliberate disconnect with lockdown off restores ordinary host routing.
@@ -243,8 +252,10 @@ overwrites `/etc/resolv.conf` or opens a direct DNS exception as a fallback.
 On a NixOS machine with KVM, run the disposable VM test. It exercises the
 real CLI with a local API fixture and a test engine that creates a TUN device.
 It switches countries and servers and verifies that the device ID stays
-the same. A separate simulated uplink tests per-application TCP and UDP,
-both IP families, DNS, policy conflicts and cleanup. The VM also checks
+the same. An ordinary local user launches two programs with the same UID.
+Only the excluded program should reach the simulated uplink. The test
+checks TCP and UDP, both IP families, DNS, policy conflicts and cleanup.
+The VM also checks
 kernel packet filtering, firewall changes, a reboot
 with lockdown, local sockets and the official engine configuration.
 It never uses your account or the host's network configuration.

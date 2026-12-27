@@ -71,6 +71,8 @@ sha256sum --check dexgram-vpn_0.1.1-1_amd64.deb.sha256 &&
 sudo apt install ./dexgram-vpn_0.1.1-1_amd64.deb
 ```
 
+If you already installed another test build with the same version, run
+`sudo apt install --reinstall ./dexgram-vpn_0.1.1-1_amd64.deb` instead.
 If upgrading a running service, restart it from a local console with
 `sudo systemctl restart dexgram-vpn`. This interrupts the connection.
 
@@ -340,22 +342,32 @@ running `login` again.
 > VPN service before testing. Excluded applications expose your
 > **direct IP address** to the sites they contact.
 
-With a protected TUN connected, run `dexgram-vpn-exclude` as your normal
-user. systemd may ask you to authorize the application scope. The first
-command checks the local rules and routes without starting an application.
+With a protected TUN connected, run `dexgram-vpn-exclude` from your local
+desktop session **without sudo**. It uses your own systemd user manager
+and does not ask for an administrator password. `--check` verifies the
+local rules and routes without starting an application.
 
 ```sh
 dexgram-vpn --version
 dexgram-vpn-exclude --version
 dexgram-vpn-exclude --check
+dexgram-vpn-exclude brave
 dexgram-vpn-exclude firefox --no-remote -P
 ```
 
-Close existing instances first or choose a separate browser profile. The
-exclusion applies to new TCP and UDP sockets opened by the program and
-children that stay in its scope. Other applications keep using the VPN.
+Close existing browser instances first, including background processes.
+An existing instance can open a new window inside the VPN. Launchers such
+as Snap or Flatpak can also move the program to another scope. The exclusion
+applies to new TCP and UDP sockets opened by the program and children that
+stay in the dedicated slice. Other applications keep using the VPN.
 Close the excluded processes to end the exception. Start the application
 normally to use the VPN again.
+
+This feature requires a local login, a running user manager and systemd
+254 or newer. Check `systemctl --user status` from the same terminal. On
+Debian and Ubuntu see the [session requirements](docs/debian.md#excluding-an-application).
+If a previous build asks for permission to manage system units, cancel
+the prompt and update both the launcher and the running VPN service.
 
 To compare IPv4 addresses, these optional requests share both exit addresses
 with the same external IP checker. The second request should show your

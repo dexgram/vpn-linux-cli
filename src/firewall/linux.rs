@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use super::exclude;
+use super::exclude::{Slices, slice_path};
 use super::policy::{OWNER, Phase, Policy, TABLE};
 
 pub(crate) trait Runner {
@@ -76,6 +76,7 @@ impl Runner for Nft {
 pub(super) struct Snapshot {
     pub label: String,
     entries: Vec<Value>,
+    pub slices: Slices,
 }
 
 impl Snapshot {
@@ -98,15 +99,28 @@ impl Snapshot {
 
 // Some nft versions render a cgroup by path until systemd removes it,
 // then by inode number. Compare the same kernel ID in both cases.
-fn resolve_slice(entries: &mut [Value], id: u64) {
+fn resolve_slices(entries: &mut [Value], slices: &Slices) {
+    if slices.is_empty() {
+        return;
+    }
+    let paths = slices
+        .iter()
+        .map(|(&uid, &id)| (slice_path(uid), id))
+        .collect::<std::collections::BTreeMap<_, _>>();
     for expr in entries
         .iter_mut()
         .filter_map(|entry| entry.get_mut("rule")?.get_mut("expr")?.as_array_mut())
         .flatten()
     {
-        if expr["match"]["left"]["socket"]["key"] == "cgroupv2"
-            && expr["match"]["right"] == exclude::SLICE
-        {
+        if expr["match"]["left"]["socket"]["key"] != "cgroupv2" {
+            continue;
+        }
+        let value = &expr["match"]["right"];
+        let id = value
+            .as_str()
+            .and_then(|path| paths.get(path).copied())
+            .or_else(|| value.as_u64());
+        if let Some(id) = id {
             expr["match"]["right"] = Value::String(id.to_string());
         }
     }
@@ -127,15 +141,11 @@ pub(super) struct Firewall<R>(pub R);
 
 impl<R: Runner> Firewall<R> {
     fn table(&self) -> Result<Snapshot> {
-        let slice = exclude::slice_id();
-        let mut entries = entries(
+        let entries = entries(
             &self
                 .0
                 .run(&["-j", "-n", "list", "table", "inet", "dexgram_vpn"], None)?,
         )?;
-        if let Some(id) = slice {
-            resolve_slice(&mut entries, id);
-        }
         let chains = || entries.iter().filter_map(|v| v.get("chain"));
         let phase = chains()
             .filter_map(|chain| chain["name"].as_str())
@@ -151,6 +161,7 @@ impl<R: Runner> Firewall<R> {
         Ok(Snapshot {
             label: phase,
             entries,
+            slices: Slices::new(),
         })
     }
 
@@ -179,7 +190,7 @@ impl<R: Runner> Firewall<R> {
         self.0
             .run(&["-f", "-"], Some(&batch))
             .context("Cannot apply the DexGram firewall policy.")?;
-        let current = self.table()?;
+        let mut current = self.table()?;
         ensure!(
             current.label == policy.phase.label(),
             "Unexpected firewall state after applying rules."
@@ -190,13 +201,15 @@ impl<R: Runner> Firewall<R> {
                 "Missing default-drop firewall chain."
             );
         }
-        if matches!(policy.phase, Phase::Excluding(_)) {
+        if let Phase::Excluding(_, slices) = policy.phase {
             ensure!(
                 current.has_hook("split_route", "route", "output", "accept")
                     && current.has_hook("split_reply", "filter", "prerouting", "accept")
                     && current.has_hook("split_nat", "nat", "postrouting", "accept"),
                 "Missing application exclusion hooks."
             );
+            resolve_slices(&mut current.entries, slices);
+            current.slices.clone_from(slices);
         }
         let rules = current
             .entries
@@ -211,8 +224,10 @@ impl<R: Runner> Firewall<R> {
     }
 
     pub fn verify(&self, expected: &Snapshot) -> Result<()> {
+        let mut current = self.table()?;
+        resolve_slices(&mut current.entries, &expected.slices);
         ensure!(
-            &self.table()? == expected,
+            current.label == expected.label && current.entries == expected.entries,
             "The DexGram firewall policy was changed externally."
         );
         Ok(())
@@ -240,16 +255,22 @@ mod tests {
 
     #[test]
     fn only_normalize_the_known_cgroup_comparison() {
+        let user = slice_path(1000);
+        let other = slice_path(1001);
         let mut rules = [json!({"rule":{"expr":[
-            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":exclude::SLICE}},
-            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":"other.slice"}},
-            {"match":{"left":{"meta":{"key":"oifname"}},"right":exclude::SLICE}}
+            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":user}},
+            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":other}},
+            {"match":{"left":{"meta":{"key":"oifname"}},"right":user}},
+            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":slice_path(0)}},
+            {"match":{"left":{"socket":{"key":"cgroupv2"}},"right":42}}
         ]}})];
-        resolve_slice(&mut rules, 42);
+        resolve_slices(&mut rules, &Slices::from([(0, 40), (1000, 42)]));
         let expr = &rules[0]["rule"]["expr"];
         assert_eq!(expr[0]["match"]["right"], "42");
-        assert_eq!(expr[1]["match"]["right"], "other.slice");
-        assert_eq!(expr[2]["match"]["right"], exclude::SLICE);
+        assert_eq!(expr[1]["match"]["right"], other);
+        assert_eq!(expr[2]["match"]["right"], user);
+        assert_eq!(expr[3]["match"]["right"], "40");
+        assert_eq!(expr[4]["match"]["right"], "42");
     }
 
     const LIST: &[&str] = &["-j", "list", "tables"];
@@ -317,6 +338,37 @@ mod tests {
             allow_lan: false,
             peers: &[],
         }
+    }
+
+    #[test]
+    fn cgroup_removal_preserves_integrity_but_a_different_id_or_uid_does_not() {
+        let read = |uid: u32, right: Value| {
+            let mut table = rules("dexgram_v1_connected");
+            table["nftables"][6]["rule"]["expr"] = json!([
+                {"match":{"left":{"meta":{"key":"skuid"}},"right":uid}},
+                {"match":{"left":{"socket":{"key":"cgroupv2","level":4}},"right":right}}
+            ]);
+            Step(READ, None, Some(table))
+        };
+        let nft = script(vec![
+            read(1000, json!(slice_path(1000))),
+            read(1000, json!(slice_path(1000))),
+            read(1000, json!(42)),
+            read(1000, json!("42")),
+            read(1000, json!(43)),
+            read(1000, json!(slice_path(1001))),
+            read(1001, json!(42)),
+        ]);
+        let mut expected = nft.table().unwrap();
+        expected.slices.insert(1000, 42);
+        resolve_slices(&mut expected.entries, &expected.slices);
+        for _ in 0..3 {
+            nft.verify(&expected).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(nft.verify(&expected).is_err());
+        }
+        assert!(nft.0.0.borrow().is_empty());
     }
 
     #[test]

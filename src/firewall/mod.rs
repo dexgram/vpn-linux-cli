@@ -5,6 +5,7 @@ mod interface;
 #[cfg(test)]
 mod lifecycle;
 mod linux;
+mod login;
 #[cfg(all(test, feature = "netns-test"))]
 mod netns;
 mod policy;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::StopRequested;
+use crate::{StopRequested, private::PrivateDir};
 pub(crate) use interface::preflight as check_interface;
 use linux::{Firewall, Nft, Runner, Snapshot};
 pub(crate) use policy::INTERFACE;
@@ -203,6 +204,8 @@ pub(crate) struct Protection<R = Nft> {
     checked: Instant,
     server: Vec<SocketAddr>,
     exclusions: Option<exclude::Exclusions>,
+    // Drop the routing rules before releasing the runtime directory lock.
+    lease: PrivateDir,
 }
 
 impl<R: Runner> Protection<R> {
@@ -321,6 +324,7 @@ fn tun_session<R: Runner>(
         server: Vec::new(),
         exclusions: None,
         checked: Instant::now(),
+        lease,
     };
     let result = start(Some(&mut protection));
     // Remove every handshake and interface exception even on a failed
@@ -340,11 +344,9 @@ fn tun_session<R: Runner>(
             .apply(settings.blocked())
             .context("Cannot confirm the blocking policy. Check the system firewall.")?;
     }
-    // Remove our routing policy before another supervisor can take the lease.
-    drop(protection);
-    // Drop the session lease while the state directory is still locked.
+    // Remove routing rules and drop the lease while the state is still locked.
     // A concurrent lockdown command must see the final, idle state.
-    drop(lease);
+    drop(protection);
     preference.context("Internet blocked. Cannot confirm the lockdown preference.")?;
     if release {
         result

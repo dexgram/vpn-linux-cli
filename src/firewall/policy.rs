@@ -1,6 +1,10 @@
 //! Render a single nft transaction from typed values. Never interpolate a
 //! host name, account, process argument or configuration string into a rule.
-use super::{exclude::SLICE, interface::Link, routing::MARK};
+use super::{
+    exclude::{Slices, slice_path},
+    interface::Link,
+    routing::MARK,
+};
 use std::fmt::Write;
 use std::net::SocketAddr;
 
@@ -15,7 +19,7 @@ pub(super) enum Phase<'a> {
     Api,
     Connecting,
     Connected(&'a Link),
-    Excluding(&'a Link),
+    Excluding(&'a Link, &'a Slices),
 }
 
 impl Phase<'_> {
@@ -25,7 +29,7 @@ impl Phase<'_> {
             Self::Bootstrap => "bootstrap",
             Self::Api => "api",
             Self::Connecting => "connecting",
-            Self::Connected(_) | Self::Excluding(_) => "connected",
+            Self::Connected(_) | Self::Excluding(..) => "connected",
         }
     }
 }
@@ -52,8 +56,8 @@ impl Policy<'_> {
             )
             .unwrap();
         }
-        if matches!(self.phase, Phase::Excluding(_)) {
-            exclusion_rules(&mut batch);
+        if let Phase::Excluding(_, slices) = self.phase {
+            exclusion_rules(&mut batch, slices);
         }
         let mut rule =
             |chain: &str, expr: &str| writeln!(batch, "add rule {TABLE} {chain} {expr}").unwrap();
@@ -96,7 +100,7 @@ impl Policy<'_> {
 
         // Require both the device index and the name. Never let a physical
         // interface impersonate the tunnel through the LAN exceptions.
-        if let Phase::Connected(link) | Phase::Excluding(link) = self.phase {
+        if let Phase::Connected(link) | Phase::Excluding(link, _) = self.phase {
             rule(
                 "output",
                 &format!("meta oif {} oifname \"{INTERFACE}\" accept", link.index),
@@ -155,11 +159,11 @@ impl Policy<'_> {
     }
 }
 
-// Only a systemd-authorized scope can create sockets under this top-level
-// slice. A route hook triggers a second lookup after setting the packet mark.
+// Match both the socket owner and that user's dedicated slice. A route
+// hook triggers a second lookup after setting the packet mark.
 // The initial lookup may already have selected a TUN source address, so
 // masquerade those flows and accept only their conntracked replies.
-fn exclusion_rules(batch: &mut String) {
+fn exclusion_rules(batch: &mut String, slices: &Slices) {
     for (name, hook) in [
         ("split_route", "route hook output priority -160"),
         ("split_reply", "filter hook prerouting priority -160"),
@@ -182,13 +186,22 @@ fn exclusion_rules(batch: &mut String) {
     rule("split_route", "ip6 daddr != 2000::/3 return");
     rule("split_route", "tcp dport { 53, 853 } return");
     rule("split_route", "udp dport { 53, 853 } return");
-    let socket = format!("socket cgroupv2 level 1 \"{SLICE}\"");
-    rule(
-        "split_route",
-        &format!(
-            "meta l4proto {{ tcp, udp }} ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
-        ),
-    );
+    let direct =
+        format!("meta mark {MARK} ct mark {MARK} ct direction original oifname != \"{INTERFACE}\"");
+    for &uid in slices.keys() {
+        let path = slice_path(uid);
+        let level = path.split('/').count();
+        let socket = format!("meta skuid {uid} socket cgroupv2 level {level} \"{path}\"");
+        rule(
+            "split_route",
+            &format!(
+                "meta l4proto {{ tcp, udp }} ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
+            ),
+        );
+        // Recheck the socket after rerouting. A packet or connection mark
+        // alone must never grant access to the physical network.
+        rule("output", &format!("{direct} {socket} accept"));
+    }
     // Restore the mark before host reverse path filtering, including on NixOS.
     rule(
         "split_reply",
@@ -196,12 +209,7 @@ fn exclusion_rules(batch: &mut String) {
             "iifname != \"{INTERFACE}\" ct direction reply ct mark {MARK} meta mark set {MARK}"
         ),
     );
-    let direct =
-        format!("meta mark {MARK} ct mark {MARK} ct direction original oifname != \"{INTERFACE}\"");
     rule("split_nat", &format!("{direct} masquerade"));
-    // Recheck the socket after rerouting. A packet or connection mark alone
-    // must never grant another application access to the physical network.
-    rule("output", &format!("{direct} {socket} accept"));
     rule("output", &format!("meta mark {MARK} drop"));
     rule(
         "input",
@@ -214,6 +222,7 @@ fn exclusion_rules(batch: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::firewall::exclude::SLICE;
 
     #[test]
     fn only_a_connected_opt_in_can_exclude_a_socket() {
@@ -241,12 +250,22 @@ mod tests {
                 assert!(!rules.contains(value));
             }
         }
-        let rules = batch(Phase::Excluding(&link));
+        let slices = Slices::from([(0, 40), (1000, 42), (1001, 77)]);
+        let rules = batch(Phase::Excluding(&link, &slices));
         assert_eq!(rules.matches("policy drop").count(), 3);
         assert_eq!(rules.matches("policy accept").count(), 3);
         assert!(!rules.contains("forward accept"));
-        let socket = format!("socket cgroupv2 level 1 \"{SLICE}\"");
-        assert_eq!(rules.matches(&socket).count(), 2);
+        let socket = format!(
+            "meta skuid 1000 socket cgroupv2 level 4 \"user.slice/user-1000.slice/user@1000.service/{SLICE}\""
+        );
+        let other = socket.replace("1000", "1001");
+        let root = format!("meta skuid 0 socket cgroupv2 level 1 \"{SLICE}\"");
+        for expected in [&socket, &other, &root] {
+            assert_eq!(rules.matches(expected).count(), 2);
+        }
+        assert_eq!(rules.matches("socket cgroupv2").count(), 6);
+        assert_eq!(rules.matches("masquerade").count(), 1);
+        assert!(!rules.contains("meta skuid 1002"));
         assert!(rules.contains(&format!(
             "ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
         )));
