@@ -1,0 +1,34 @@
+[package]
+name = "dexgram-vpn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Linux command-line client for DexGram VPN using TrustTunnel"
+license = "Apache-2.0"
+readme = "README.md"
+publish = false
+include = [
+    "/src/**/*.rs", "/tests/**/*.rs", "/Cargo.lock", "/README.md", "/LICENSE",
+    "/docs/*.md", "/*.nix", "/scripts/fetch-engine", "/examples/config.toml.example",
+    "/systemd/dexgram-vpn.service",
+]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "rustls-tls", "socks"] }
+ring = "0.17"
+rpassword = "7.2"
+rustix = { version = "0.38.37", features = ["fs", "process", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = { version = "0.3", default-features = false }
+toml = "0.8"
+zeroize = "1.8"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"

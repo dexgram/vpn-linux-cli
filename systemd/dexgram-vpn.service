@@ -1,0 +1,31 @@
+[Unit]
+Description=DexGram VPN client
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/dexgram-vpn service
+User=root
+StateDirectory=dexgram-vpn
+StateDirectoryMode=0700
+UMask=0077
+StandardInput=null
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=30s
+TimeoutStartSec=4min
+TimeoutStopSec=90s
+# Let the supervisor stop TrustTunnel and wait for route and DNS cleanup.
+KillMode=mixed
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=yes
+
+[Install]
+WantedBy=multi-user.target

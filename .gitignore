@@ -1,0 +1,43 @@
+# Rust build output and local binaries. Keep Cargo.lock under version control.
+/target/
+/dexgram-vpn
+/trusttunnel_client
+/trusttunnel_client-v*.tar.gz
+*.rs.bk
+*.profraw
+*.profdata
+
+# Nix build links and local development environments
+/result
+/result-*
+/.direnv/
+/.envrc.local
+
+# Local VPN profiles, account credentials and device identity
+config.toml
+config.toml.*
+config.*.toml
+.config.toml.*.tmp
+!/.cargo/config.toml
+!/examples/config.toml.example
+device-id
+device-id.*
+.device-id.*.tmp
+credentials.json
+/.cargo/credentials
+/.cargo/credentials.toml
+.env
+.env.*
+!.env.example
+
+# Logs, crash dumps and editor files
+*.log
+/core
+/core.*
+/.idea/
+/.vscode/
+.nvimlog
+*.swp
+*.swo
+*~
+.DS_Store

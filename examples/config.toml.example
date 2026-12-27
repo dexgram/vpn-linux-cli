@@ -1,0 +1,15 @@
+# /etc/dexgram-vpn/config.toml
+# Keep this file private (root, 0600) inside a root-only directory (0700).
+# Replace the placeholder with your 16-digit account number, including leading zeros.
+account_id = "REPLACE_WITH_16_DIGITS"
+
+# "tun" changes routes and DNS for the whole machine.
+# "socks" exposes a local SOCKS5 proxy on 127.0.0.1 instead.
+mode = "tun"
+# port = 1080                # SOCKS mode only
+
+# All filters are optional and must match the same server.
+country = "FR"
+# city = "Paris"
+# server = "vpn.example.org" # Exact domain from dexgram-vpn list
+# ipv4_only = true           # Reach the VPN server over IPv4 only

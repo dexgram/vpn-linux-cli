@@ -1,0 +1,48 @@
+# Troubleshooting
+
+Start with `dexgram-vpn check FR`. It uses a temporary SOCKS5 proxy on a
+free loopback port and does not require root.
+
+## Read the connection stages
+
+1. **Connecting** means the client selected a server from the catalog.
+2. **TrustTunnel confirmed the connection** means the engine reached the
+   endpoint. A listening SOCKS port alone does not confirm this.
+3. **Check passed** means DexGram returned the expected response to
+   `GET /health` through SOCKS5. The check does not verify the exit country.
+
+## Identify the failing step
+
+| Symptom | What to check |
+| --- | --- |
+| No matching servers | Run `dexgram-vpn list` and check the filters and your subscription. |
+| Engine missing | Use `nix-build`, `nix-shell`, `./scripts/fetch-engine` or `--client PATH`. The TrustTunnel endpoint package is for servers. |
+| Probe failed on port 443 | Inspect the IPv4 and IPv6 results printed by `check`. Try `dexgram-vpn check --server SERVER_DOMAIN --ipv4-only`. |
+| SOCKS5 port unavailable | Check whether another process is listening. Use `connect --port 1081` or another free port. |
+| SOCKS5 code 04 or 05 | The proxy could not reach DexGram or the destination refused the connection. |
+| Certificate rejected | Check the system clock and network. Keep certificate verification enabled. |
+| Authentication rejected or 407 | Check the account and subscription. Share only the error code with support. |
+| Service inactive or failed | Run `sudo dexgram-vpn service --check-config` and see the [service guide](systemd.md). |
+| Disconnected while the service is running | Use `sudo dexgram-vpn status`. Personal and root connections use different control sockets. |
+
+The initial [TrustTunnel probe](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/ping.cpp#L244-L258)
+opens TCP and [waits for the first TLS response](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/tcp_socket.cpp#L1183-L1199).
+A failure here can occur before VPN authentication. If all addresses fail
+before gateway selection, `check` stops the engine and tries a direct TCP
+connection to port 443 on each address. These checks time out after 2.5 seconds
+per address and send no credentials or application data.
+
+The engine has 40 seconds per server to confirm the connection. If the
+local proxy listener is still starting, the CLI briefly retries `/health`
+without repeating authentication or device registration. Engine logs can
+contain secrets. Keep raw logs, account numbers and configuration files private.
+
+## Test API behavior locally
+
+The personal CLI accepts a custom HTTPS origin through `DEXGRAM_BACKEND_URL`.
+The only permitted HTTP host is `127.0.0.1`. Use fictitious accounts for
+local tests. The system service rejects custom API origins.
+
+The API client uses rustls and rejects redirects. If `DEXGRAM_PIN_PRIMARY` or
+`DEXGRAM_PIN_BACKUP` is set, the CLI stops because it cannot enforce those
+legacy certificate pins.

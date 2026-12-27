@@ -1,0 +1,134 @@
+//! Private CLI files. All file operations are relative to the verified
+//! directory descriptor.
+use std::fs::{DirBuilder, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, ensure};
+use rustix::fs::{
+    AtFlags, FlockOperation, Mode, OFlags, RenameFlags, flock, open, openat, renameat_with,
+    unlinkat,
+};
+use rustix::io::Errno;
+use rustix::process::geteuid;
+use zeroize::Zeroizing;
+
+const NO_LINK: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);
+
+pub(crate) struct PrivateDir(File);
+
+impl PrivateDir {
+    pub fn open(base: &Path, create: bool) -> Result<Option<Self>> {
+        let path = base.join("dexgram-vpn");
+        Self::open_path(&path, create)
+    }
+
+    pub fn open_path(path: &Path, create: bool) -> Result<Option<Self>> {
+        if create {
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path)
+                .context("Cannot create the private dexgram-vpn directory.")?;
+        }
+        let dir = match open(
+            path,
+            NO_LINK | OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .context("Cannot open the dexgram-vpn directory without following a symlink.");
+            }
+        };
+        let info = dir.metadata()?;
+        ensure!(
+            info.uid() == geteuid().as_raw() && info.mode() & 0o077 == 0,
+            "The directory must be private (mode 700) and owned by the current user."
+        );
+        Ok(Some(Self(dir)))
+    }
+
+    pub fn lock(&self) -> Result<()> {
+        flock(&self.0, FlockOperation::LockExclusive).context("Cannot lock the directory.")
+    }
+
+    pub fn read(&self, name: &str, limit: u64) -> Result<Option<Zeroizing<String>>> {
+        let file = match openat(
+            &self.0,
+            name,
+            NO_LINK | OFlags::RDONLY | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot read {name} without following a symlink."));
+            }
+        };
+        let info = file.metadata()?;
+        ensure!(
+            info.is_file()
+                && info.nlink() == 1
+                && info.uid() == geteuid().as_raw()
+                && info.mode() & 0o077 == 0,
+            "{name} must be a private regular file (mode 600) owned by the current user."
+        );
+        // Also honor the lock used by the original Python client when writing a UUID.
+        flock(&file, FlockOperation::LockShared).with_context(|| format!("Cannot lock {name}."))?;
+        let mut text = Zeroizing::new(String::new());
+        file.take(limit + 1)
+            .read_to_string(&mut text)
+            .with_context(|| format!("Cannot read {name}."))?;
+        ensure!(text.len() as u64 <= limit, "{name} is too long.");
+        Ok(Some(text))
+    }
+
+    /// Publish atomically. Without replacement, return false if another
+    /// instance already installed its file.
+    pub fn publish(&self, name: &str, data: &[u8], replace: bool) -> Result<bool> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let temp = format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut file = File::from(openat(
+            &self.0,
+            temp.as_str(),
+            NO_LINK | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let result = (|| -> Result<bool> {
+            file.write_all(data)?;
+            file.sync_all()?;
+            let flags = if replace {
+                RenameFlags::empty()
+            } else {
+                RenameFlags::NOREPLACE
+            };
+            match renameat_with(&self.0, temp.as_str(), &self.0, name, flags) {
+                Ok(()) => Ok(true),
+                Err(Errno::EXIST) if !replace => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        })();
+        if matches!(result, Ok(true)) {
+            self.0.sync_all()?;
+        } else {
+            let _ = unlinkat(&self.0, temp.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        unlinkat(&self.0, name, AtFlags::empty())?;
+        self.0.sync_all()?;
+        Ok(())
+    }
+}

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Fetch the official client for local testing or packaging.
+set -eu
+cd "$(dirname "$0")/.."
+version=1.3.0
+arch=$(uname -m)
+case "$arch" in
+    x86_64) sha=99e764bb2c080f7a60c441b51ad75fa7ec00e6c8a80afe36030af37201ba32f7 ;;
+    aarch64) sha=837ec64520d546cdf8e7a327614589f64dc6c4f30e408e3788de7bfaef05b52b ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+name=trusttunnel_client-v$version-linux-$arch
+url=https://github.com/TrustTunnel/TrustTunnelClient/releases/download/v$version/$name.tar.gz
+dir=target/libexec/dexgram-vpn
+mkdir -p "$dir"
+tmp=$(mktemp -d "$dir/.fetch.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 1' INT TERM HUP
+
+if [ ! -f "$dir/$name.tar.gz" ]; then
+    curl -q --proto '=https' --proto-redir '=https' --fail --location --show-error \
+        --retry 2 -o "$tmp/download" "$url"
+    if ! printf '%s  %s\n' "$sha" "$tmp/download" | sha256sum --check --status; then
+        echo "The download does not match the official checksum. Installation aborted." >&2
+        exit 1
+    fi
+    mv "$tmp/download" "$dir/$name.tar.gz"
+fi
+if ! printf '%s  %s\n' "$sha" "$dir/$name.tar.gz" | sha256sum --check --status; then
+    echo "Invalid checksum for $dir/$name.tar.gz. Check the downloaded archive." >&2
+    exit 1
+fi
+tar -xzf "$dir/$name.tar.gz" -C "$tmp" --no-same-owner --no-same-permissions \
+    "$name/trusttunnel_client" "$name/LICENSE"
+install -m 755 "$tmp/$name/trusttunnel_client" "$tmp/client"
+install -m 644 "$tmp/$name/LICENSE" "$dir/LICENSE"
+mv -f "$tmp/client" "$dir/trusttunnel_client"
+printf 'Verified TrustTunnel %s at %s/trusttunnel_client\n' "$version" "$dir"

@@ -1,0 +1,181 @@
+# dexgram-vpn
+
+A Rust command-line client for DexGram VPN on Linux. Use a
+local SOCKS5 proxy, route traffic through a TUN interface, or keep the VPN
+running as a [systemd service](docs/systemd.md). The official
+[TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient) runs
+the tunnel.
+
+**Tested on NixOS.** Debian, Ubuntu and Red Hat Enterprise Linux support and
+packages will follow. The new systemd integration still needs a live NixOS
+test.
+
+## Quick start on NixOS
+
+You need a DexGram account with an active VPN subscription. Run these commands
+from the repository root. No flakes or system changes are required.
+
+```sh
+nix-build
+./result/bin/dexgram-vpn list FR
+./result/bin/dexgram-vpn check FR
+./result/bin/dexgram-vpn connect FR
+```
+
+Enter your 16-digit account number at the hidden prompt. Spaces and hyphens
+are accepted. To save it between commands, see [Save your account](#save-your-account).
+
+`check` waits for TrustTunnel to confirm the connection, requests `/health`
+through the proxy and exits. `connect` keeps the proxy running in the foreground.
+Configure your application to use **`socks5h://127.0.0.1:1080`** so it sends
+DNS lookups through the proxy. Other applications keep their usual network
+settings. Other users on the same machine can also reach the local proxy.
+
+Press **Ctrl+C** to disconnect, or run these commands from another terminal
+as the same Linux user.
+
+```sh
+./result/bin/dexgram-vpn status
+./result/bin/dexgram-vpn disconnect
+```
+
+To try the client in a temporary development shell, run
+`nix-shell --run 'cargo run --locked -- check FR'`. Both Nix expressions
+provide [TrustTunnel Client 1.3.0](https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0)
+using [upstream archive checksums](https://github.com/TrustTunnel/TrustTunnelNix/blob/3a2c2fe9d276cf008793972c555cc36a456ff496/pkgs/trusttunnel-client.nix).
+
+## Save your account
+
+`login` verifies the account before saving it. Verification does not register a
+VPN device. Choose one storage method.
+
+| Storage | Command | Requirements |
+| --- | --- | --- |
+| Linux keyring | `./result/bin/dexgram-vpn login` | `secret-tool` and an unlocked Secret Service session |
+| Private file | `./result/bin/dexgram-vpn login --file` | No additional tools |
+
+On NixOS, run `nix-build --arg withKeyring true` to include `secret-tool`.
+Keep that option on subsequent builds if the tool is missing from `PATH`.
+A keyring failure stops the command without falling back to plain text.
+
+**Your account number grants access to your account.** With `--file`, the
+number is stored in plain text. Keep the file out of Git, shared logs and
+the Nix store. The personal profile lives in `~/.config/dexgram-vpn/config.toml`
+(mode `0600`) inside a private directory (mode `0700`). An absolute
+`XDG_CONFIG_HOME` replaces `~/.config`.
+
+- `list`, `check` and `connect` reuse the saved account. With `--account-stdin`
+  they read a number from a pipe for one invocation. Never put the number in
+  command-line arguments.
+- `logout` removes the personal profile and its keyring entry. The current
+  connection, device ID and system service stay intact.
+- Profiles contain no backend URL. The built-in API needs no extra field.
+  Profiles for a custom test API store an `api_id` fingerprint. A saved
+  account is only sent to its original API. Older profiles are migrated
+  automatically when read with the matching API.
+
+## Choose a server
+
+The remaining examples assume `dexgram-vpn` is on `PATH`. After `nix-build`
+you can run `export PATH="$PWD/result/bin:$PATH"` in your shell.
+
+```sh
+dexgram-vpn list
+dexgram-vpn list --country FR
+dexgram-vpn connect FR --city Paris --port 1081
+dexgram-vpn check --server SERVER_DOMAIN --ipv4-only
+```
+
+Replace `SERVER_DOMAIN` with a domain from `list`. Filters are combined.
+The client selects the least loaded matching server available to your plan.
+`--ipv4-only` limits the addresses used to reach the server. The VPN exit
+can still use IPv6.
+
+If the initial gateway probe fails, `check` and SOCKS5 `connect` can try one
+different host in the same country, subject to all filters and the same plan.
+Both attempts share one device registration. A pinned `--server`, TUN mode,
+a rejected certificate or credentials, or an already established session
+disable this fallback.
+
+## Route system traffic
+
+**TUN mode changes system routes and DNS and can interrupt SSH.** Test the proxy
+first and use a local console. The engine requires root, `/dev/net/tun` and
+the `ip` command. Use a trusted build.
+
+```sh
+sudo ./result/bin/dexgram-vpn connect FR --tun
+```
+
+Use `sudo ./result/bin/dexgram-vpn status` or
+`sudo ./result/bin/dexgram-vpn disconnect` in another terminal. TUN readiness
+means the engine reported a connection. Check routing and DNS independently
+if you rely on the VPN for all traffic.
+
+For unattended use, follow the [systemd and NixOS guide](docs/systemd.md).
+The service reads `/etc/dexgram-vpn/config.toml` and keeps a separate,
+persistent device ID. It never prompts for a number or opens a desktop keyring.
+
+## Device identity and privacy
+
+- The CLI reuses a UUID v4 in `~/.local/state/dexgram-vpn/device-id`. An
+  absolute `XDG_STATE_HOME` replaces `~/.local/state`. Keep this file when
+  upgrading. Removing it creates a new device on the next VPN connection.
+- Under `sudo`, a separate process reads the personal profile and device ID
+  as the original user. If you customized the XDG directories, use
+  `sudo --preserve-env=XDG_CONFIG_HOME,XDG_STATE_HOME`. A direct root login
+  has its own personal profile.
+- `list` and `login` never request VPN credentials. `check`, `connect` and
+  `service` register or update the device through `/v1/vpn/token`. The client
+  closes its API session before starting the engine. It does not rotate or
+  revoke shared VPN credentials.
+- The API session token and VPN credentials stay in memory. The engine reads
+  its generated configuration through a sealed Linux memory file. It uses
+  HTTP/2 with server certificate verification.
+- `status` and `disconnect` use a local Unix socket with peer UID checks.
+  Status is the most recent local connection state. It does not probe the
+  network or verify the exit country.
+
+## Build and test
+
+Building the CLI requires Rust and Cargo 1.85 or newer, a C compiler and a
+linker. The offline tests use fake credentials, a simulated keyring and local
+processes. Cargo needs the locked dependencies in its cache for offline builds.
+
+```sh
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+```
+
+To run the tunnel from a source build, provide `trusttunnel_client` on `PATH`
+or via `--client PATH`. The client also looks under `/opt/trusttunnel_client/`
+and `~/.local/opt/trusttunnel_client/`. Alternatively, the helper script
+downloads the official archive, verifies its SHA-256 checksum and installs the
+engine and its license in `target/libexec/dexgram-vpn/`.
+
+```sh
+./scripts/fetch-engine
+./target/release/dexgram-vpn check FR
+```
+
+The optional tests need the official engine and permission to use loopback
+TCP and Unix sockets. They require neither a live account nor a TUN interface.
+
+```sh
+nix-shell --run 'cargo test --locked -- --include-ignored'
+```
+
+Outside Nix, after running `./scripts/fetch-engine`, use
+`cargo test --locked -- --include-ignored`. Set `TRUSTTUNNEL_TEST_CLIENT` to
+test a different engine binary.
+
+See [Troubleshooting](docs/troubleshooting.md) for connection diagnostics and
+local API testing.
+
+## License
+
+[Apache License 2.0](LICENSE), the same license as
+[TrustTunnel Client](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/LICENSE).
+The official engine is a separate executable distributed under its own license.

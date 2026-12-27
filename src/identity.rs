@@ -1,0 +1,163 @@
+//! Under sudo, access state with the original user's privileges.
+//! The root process never traverses the user's home directory.
+use std::env;
+use std::ffi::OsStr;
+use std::fs::{File, Permissions};
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, ensure};
+use dexgram_vpn::{Account, DeviceFingerprint};
+use rustix::fs::{FileType, MemfdFlags, fstat, memfd_create};
+use rustix::process::geteuid;
+use zeroize::Zeroizing;
+
+fn sudo_caller(euid: u32, uid: Option<&OsStr>, gid: Option<&OsStr>) -> Result<Option<(u32, u32)>> {
+    if euid != 0 || (uid.is_none() && gid.is_none()) {
+        return Ok(None);
+    }
+    let parse_id = |value: Option<&OsStr>| {
+        value
+            .and_then(OsStr::to_str)
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n != u32::MAX)
+            .context("Missing or invalid sudo identity. Check SUDO_UID and SUDO_GID.")
+    };
+    let uid = parse_id(uid)?;
+    let gid = parse_id(gid)?;
+    Ok((uid != 0).then_some((uid, gid)))
+}
+
+fn as_caller() -> Result<Option<Command>> {
+    let caller = sudo_caller(
+        geteuid().as_raw(),
+        env::var_os("SUDO_UID").as_deref(),
+        env::var_os("SUDO_GID").as_deref(),
+    )?;
+    let Some((uid, gid)) = caller else {
+        return Ok(None);
+    };
+    // The child looks up its own UID's home directory even under sudo -H.
+    let mut child = Command::new("/proc/self/exe");
+    child.uid(uid).gid(gid).env_clear().current_dir("/");
+    for name in ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "PATH"] {
+        if let Some(value) = env::var_os(name) {
+            child.env(name, value);
+        }
+    }
+    child
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/run/user/{uid}/bus"),
+        );
+    Ok(Some(child))
+}
+
+/// Personal login and logout run unprivileged even under sudo.
+pub fn manage_as_caller() -> Result<()> {
+    if let Some(mut child) = as_caller()? {
+        for name in [
+            "DEXGRAM_BACKEND_URL",
+            "DEXGRAM_PIN_PRIMARY",
+            "DEXGRAM_PIN_BACKUP",
+        ] {
+            if let Some(value) = env::var_os(name) {
+                child.env(name, value);
+            }
+        }
+        let error = child.args(env::args_os().skip(1)).exec();
+        return Err(error).context("Cannot manage the account as the original sudo user.");
+    }
+    Ok(())
+}
+
+pub fn for_caller() -> Result<DeviceFingerprint> {
+    let Some(mut child) = as_caller()? else {
+        return DeviceFingerprint::load();
+    };
+    child
+        .arg("internal-device-id")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let output = child
+        .output()
+        .context("Cannot load the device ID as the original sudo user.")?;
+    ensure!(
+        output.status.success(),
+        "Device ID unavailable for the original sudo user."
+    );
+    let id = std::str::from_utf8(&output.stdout).context("Invalid local device ID response.")?;
+    DeviceFingerprint::parse(id)
+}
+
+pub fn send_to_parent() -> Result<()> {
+    let stdout = io::stdout();
+    ensure!(
+        !geteuid().is_root() && FileType::from_raw_mode(fstat(&stdout)?.st_mode) == FileType::Fifo,
+        "This internal command can only read the device ID under sudo."
+    );
+    let id = DeviceFingerprint::load()?;
+    stdout.lock().write_all(id.as_str().as_bytes())?;
+    Ok(())
+}
+
+/// The unprivileged process reads its own profile. The account travels
+/// through a private anonymous file descriptor, never through arguments or the environment.
+pub fn saved_account(origin: &str) -> Result<Option<Account>> {
+    let Some(mut child) = as_caller()? else {
+        return Account::remembered(origin);
+    };
+    let mut transfer = File::from(memfd_create("dexgram-account", MemfdFlags::CLOEXEC)?);
+    transfer.set_permissions(Permissions::from_mode(0o600))?;
+    let status = child
+        .args(["internal-account", origin])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(transfer.try_clone()?))
+        .status()
+        .context("Cannot read the original sudo user's account.")?;
+    ensure!(
+        status.success(),
+        "Cannot load the saved account of the original sudo user."
+    );
+    transfer.rewind()?;
+    let mut raw = Zeroizing::new(String::new());
+    transfer.take(17).read_to_string(&mut raw)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    ensure!(raw.len() == 16, "Invalid local account response.");
+    Ok(Some(Account::parse(&raw)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_and_direct_root_load_their_own_device() {
+        assert_eq!(
+            sudo_caller(1000, Some("0".as_ref()), Some("0".as_ref())).unwrap(),
+            None
+        );
+        assert_eq!(sudo_caller(0, None, None).unwrap(), None);
+        assert_eq!(
+            sudo_caller(0, Some("0".as_ref()), Some("0".as_ref())).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn sudo_uses_the_callers_uid_and_gid_or_stops_if_ambiguous() {
+        let uid = Some(OsStr::new("1000"));
+        let gid = Some(OsStr::new("100"));
+        assert_eq!(sudo_caller(0, uid, gid).unwrap(), Some((1000, 100)));
+        assert!(sudo_caller(0, None, gid).is_err());
+        assert!(sudo_caller(0, uid, None).is_err());
+        assert!(sudo_caller(0, Some("4294967295".as_ref()), gid).is_err());
+        assert!(sudo_caller(0, Some("bad".as_ref()), gid).is_err());
+    }
+}
