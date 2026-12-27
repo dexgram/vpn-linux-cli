@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use dexgram_vpn::{Account, Server};
+use dexgram_vpn::{Account, Server, ServiceConfig};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -17,7 +17,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub action: Action,
 
-    /// Read a personal account from a pipe (login, list, check or connect).
+    /// Read the account number from a pipe (login, list, check or connect).
     #[arg(long, global = true)]
     pub account_stdin: bool,
 }
@@ -26,16 +26,33 @@ pub struct Cli {
 pub enum Action {
     /// Reserved for the unprivileged process started under sudo.
     #[command(hide = true)]
-    InternalDeviceId,
+    InternalDeviceId {
+        #[arg(long)]
+        existing_only: bool,
+    },
     #[command(hide = true)]
     InternalAccount { origin: String },
-    /// Verify and save the account in the Linux keyring (secret-tool).
+    /// Verify your account and save a personal or system profile.
+    ///
+    /// By default, the Linux keyring stores the number. The personal profile
+    /// in ~/.config/dexgram-vpn/config.toml holds a reference to it.
+    /// An absolute XDG_CONFIG_HOME replaces ~/.config.
+    ///
+    /// For the system service, run sudo dexgram-vpn login --system.
     Login {
-        /// Store the number in plain text in a private config.toml file (mode 600).
+        /// Skip the keyring and save the number in ~/.config/dexgram-vpn/config.toml (plain text, mode 600).
         #[arg(long)]
         file: bool,
+
+        /// Save the number in plain text in /etc/dexgram-vpn/config.toml (root only).
+        #[arg(long, conflicts_with = "file")]
+        system: bool,
+
+        /// Select a country for the service, e.g. FR. New profiles default to automatic selection.
+        #[arg(long, requires = "system", value_parser = country_code, value_name = "CODE")]
+        country: Option<String>,
     },
-    /// Forget the saved account and keep the device ID and active VPN connection.
+    /// Forget the personal account and keep the system profile and device ID.
     Logout,
     /// Show the connection status for the current Linux user.
     Status,
@@ -54,11 +71,7 @@ pub enum Action {
     /// Run a persistent, non-interactive connection using the system profile.
     Service {
         /// Private service configuration file.
-        #[arg(
-            long,
-            value_name = "FILE",
-            default_value = "/etc/dexgram-vpn/config.toml"
-        )]
+        #[arg(long, value_name = "FILE", default_value = ServiceConfig::PATH)]
         config: PathBuf,
 
         /// Validate permissions and settings offline, then exit.
@@ -225,6 +238,8 @@ mod tests {
             "login",
             "login --file",
             "login --file --account-stdin",
+            "login --system",
+            "login --system --country fr --account-stdin",
             "logout",
             "list",
             "status",
@@ -253,6 +268,10 @@ mod tests {
         for args in [
             "login 0123456789012345",
             "login --account-id 0123456789012345",
+            "login --file --system",
+            "login --country FR",
+            "login --system --country France",
+            "login --system --account-id 0123456789012345",
             "connect --file",
             "check --tun",
             "service --tun",

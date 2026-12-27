@@ -11,7 +11,7 @@ fn system_policy() -> Result<Option<KillSwitch>> {
         geteuid().is_root(),
         "System firewall management requires root privileges."
     );
-    let path = Path::new("/etc/dexgram-vpn/config.toml");
+    let path = Path::new(ServiceConfig::PATH);
     if !path.try_exists()? {
         return Ok(None);
     }

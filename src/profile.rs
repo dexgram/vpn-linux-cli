@@ -219,7 +219,12 @@ fn save(
     };
     let text = profile.serialize_private()?;
     if let Profile::Keyring { key, .. } = &profile {
-        secret_command(tool, "store", key, Some(account))?;
+        secret_command(tool, "store", key, Some(account)).map_err(|_| {
+            anyhow::anyhow!(
+                "{TOOL_ERROR}\nUse 'dexgram-vpn login --file' for a private plain-text file \
+                 or 'sudo dexgram-vpn login --system' for the service."
+            )
+        })?;
     }
     let published = dir.publish(CONFIG, text.as_bytes(), old.is_some());
     if !matches!(published, Ok(true)) {
@@ -276,6 +281,11 @@ impl Client {
 }
 
 impl Account {
+    /// Path of the personal profile, including any XDG override.
+    pub fn profile_path() -> Result<PathBuf> {
+        Ok(base_dir()?.join("dexgram-vpn").join(CONFIG))
+    }
+
     /// The profile cannot change the authentication endpoint.
     pub fn remembered(origin: &str) -> Result<Option<Self>> {
         load(&base_dir()?, origin, &|| Command::new("secret-tool"))
@@ -311,7 +321,7 @@ impl Account {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::device::tests::StateDir;
     use serde_json::{Value, json};
@@ -324,7 +334,7 @@ mod tests {
     const BAD: &str = "1000000000000000";
 
     #[derive(Default)]
-    struct Mock(RefCell<Vec<String>>);
+    pub(crate) struct Mock(pub(crate) RefCell<Vec<String>>);
 
     impl Transport for Mock {
         fn send(
@@ -533,6 +543,8 @@ esac
         })
         .unwrap_err();
         assert!(!format!("{error:#}").contains(ID));
+        assert!(error.to_string().contains("login --file"));
+        assert!(error.to_string().contains("login --system"));
         assert!(!config(&state).exists());
         let tool = fake_tool(&state);
         save(base, ORIGIN, &account, Storage::Keyring, &tool).unwrap();

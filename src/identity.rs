@@ -75,14 +75,32 @@ pub fn manage_as_caller() -> Result<()> {
 }
 
 pub fn for_caller() -> Result<DeviceFingerprint> {
-    let Some(mut child) = as_caller()? else {
+    let Some(child) = as_caller()? else {
         return DeviceFingerprint::load();
     };
+    read_caller_device(child, false)?.context("Missing device ID for the original sudo user.")
+}
+
+/// Never open a user's state directory as root or create personal files for a service.
+pub fn existing_for_caller() -> Result<Option<DeviceFingerprint>> {
+    let Some(child) = as_caller()? else {
+        return Ok(None);
+    };
+    read_caller_device(child, true)
+}
+
+fn read_caller_device(
+    mut child: Command,
+    existing_only: bool,
+) -> Result<Option<DeviceFingerprint>> {
     child
         .arg("internal-device-id")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    if existing_only {
+        child.arg("--existing-only");
+    }
     let output = child
         .output()
         .context("Cannot load the device ID as the original sudo user.")?;
@@ -90,17 +108,27 @@ pub fn for_caller() -> Result<DeviceFingerprint> {
         output.status.success(),
         "Device ID unavailable for the original sudo user."
     );
+    if existing_only && output.stdout.is_empty() {
+        return Ok(None);
+    }
     let id = std::str::from_utf8(&output.stdout).context("Invalid local device ID response.")?;
-    DeviceFingerprint::parse(id)
+    DeviceFingerprint::parse(id).map(Some)
 }
 
-pub fn send_to_parent() -> Result<()> {
+pub fn send_to_parent(existing_only: bool) -> Result<()> {
     let stdout = io::stdout();
     ensure!(
         !geteuid().is_root() && FileType::from_raw_mode(fstat(&stdout)?.st_mode) == FileType::Fifo,
         "This internal command can only read the device ID under sudo."
     );
-    let id = DeviceFingerprint::load()?;
+    let id = if existing_only {
+        let Some(id) = DeviceFingerprint::existing()? else {
+            return Ok(());
+        };
+        id
+    } else {
+        DeviceFingerprint::load()?
+    };
     stdout.lock().write_all(id.as_str().as_bytes())?;
     Ok(())
 }

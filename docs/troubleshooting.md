@@ -15,6 +15,9 @@ free loopback port and does not require root.
 
 | Symptom | What to check |
 | --- | --- |
+| Linux keyring unavailable | Personal `login` requires `secret-tool` and an unlocked Secret Service session. Use `dexgram-vpn login --file` to store the number in `~/.config/dexgram-vpn/config.toml` in plain text, or `sudo dexgram-vpn login --system` for the system service. |
+| Service configuration directory or file missing (`78/CONFIG`) | Run `sudo dexgram-vpn login --system` to create `/etc/dexgram-vpn/config.toml`, then [check and restart the service](systemd.md#3-install-on-nixos). |
+| Unknown option `--system` on NixOS | Check `dexgram-vpn login --help`. [Update the pinned revision and rebuild](../README.md#4-start-at-boot-and-update) if your installed CLI predates system login. |
 | No matching servers | Run `dexgram-vpn list` and check the filters and your subscription. |
 | Engine missing | Use `nix-build`, `nix-shell`, `./scripts/fetch-engine` or `--client PATH`. The TrustTunnel endpoint package is for servers. |
 | Probe failed on port 443 | Inspect the IPv4 and IPv6 results printed by `check`. Try `dexgram-vpn check --server SERVER_DOMAIN --ipv4-only`. |
@@ -46,7 +49,7 @@ contain secrets. Keep raw logs, account numbers and configuration files private.
 
 The personal CLI accepts a custom HTTPS origin through `DEXGRAM_BACKEND_URL`.
 The only permitted HTTP host is `127.0.0.1`. Use fictitious accounts for
-local tests. The system service rejects custom API origins.
+local tests. Both `login --system` and the system service reject custom API origins.
 
 The API client uses rustls and rejects redirects. If `DEXGRAM_PIN_PRIMARY` or
 `DEXGRAM_PIN_BACKUP` is set, the CLI stops because it cannot enforce those

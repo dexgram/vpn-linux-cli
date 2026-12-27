@@ -34,14 +34,50 @@ impl DeviceFingerprint {
         &self.0
     }
 
-    /// Reuse the original Python client's UUID or create it once.
-    pub fn load() -> Result<Self> {
+    fn personal_base() -> Result<PathBuf> {
         // The Rust 1.85 deprecation concerns Windows. On Linux, home_dir
         // looks up the user database when HOME is unset.
         #[allow(deprecated)]
         let home = env::home_dir();
-        let base = state_home(env::var_os("XDG_STATE_HOME").map(PathBuf::from), home)?;
-        Self::load_from(&base)
+        state_home(env::var_os("XDG_STATE_HOME").map(PathBuf::from), home)
+    }
+
+    /// Reuse the original Python client's UUID or create it once.
+    pub fn load() -> Result<Self> {
+        Self::load_from(&Self::personal_base()?)
+    }
+
+    /// Look up the caller's ID without creating a personal profile at system login.
+    pub fn existing() -> Result<Option<Self>> {
+        let Some(dir) = PrivateDir::open(&Self::personal_base()?, false)? else {
+            return Ok(None);
+        };
+        Self::read(&dir)
+    }
+
+    fn read(dir: &PrivateDir) -> Result<Option<Self>> {
+        dir.read(DEVICE, 37)?
+            .map(|raw| Self::parse(&raw))
+            .transpose()
+    }
+
+    /// A valid system ID always wins, including if the service starts concurrently.
+    pub(crate) fn import_if_absent(
+        base: &Path,
+        caller: impl FnOnce() -> Result<Option<Self>>,
+    ) -> Result<()> {
+        let dir = PrivateDir::open(base, true)?.context("System state directory unavailable.")?;
+        if Self::read(&dir)?.is_some() {
+            return Ok(());
+        }
+        let Some(id) = caller()? else {
+            return Ok(());
+        };
+        let value = format!("{}\n", id.as_str());
+        if !dir.publish(DEVICE, value.as_bytes(), false)? {
+            Self::read(&dir)?.context("Cannot read the system device ID.")?;
+        }
+        Ok(())
     }
 
     /// Keep a single machine identity independent of HOME, XDG and sudo.
@@ -53,8 +89,8 @@ impl DeviceFingerprint {
         let dir = PrivateDir::open(base, true)
             .context("Cannot open the state directory.")?
             .context("State directory unavailable.")?;
-        if let Some(saved) = dir.read(DEVICE, 37)? {
-            return Self::parse(&saved);
+        if let Some(saved) = Self::read(&dir)? {
+            return Ok(saved);
         }
         let new_id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
             .context("Cannot generate the local device ID.")?;
@@ -62,10 +98,7 @@ impl DeviceFingerprint {
         dir.publish(DEVICE, new_id.as_bytes(), false)
             .context("Cannot save device-id.")?;
         // Another instance may have published its UUID first.
-        let saved = dir
-            .read(DEVICE, 37)?
-            .context("Cannot read back device-id.")?;
-        Self::parse(&saved)
+        Self::read(&dir)?.context("Cannot read back device-id.")
     }
 }
 
@@ -179,7 +212,14 @@ pub(crate) mod tests {
         // other tests running in parallel.
         const CHILD: &str = "DEXGRAM_TEST_IDENTITY_CHILD";
         if env::var_os(CHILD).is_some() {
+            let existed = Path::new("dexgram-vpn/device-id").exists();
+            let previous = DeviceFingerprint::existing().unwrap();
+            assert_eq!(previous.is_some(), existed);
+            assert_eq!(Path::new("dexgram-vpn/device-id").exists(), existed);
             let id = DeviceFingerprint::load().unwrap();
+            if let Some(saved) = previous {
+                assert_eq!(id.as_str(), saved.as_str());
+            }
             let saved = fs::read_to_string("dexgram-vpn/device-id").unwrap();
             assert_eq!(saved.trim_end(), id.as_str());
             return;

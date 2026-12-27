@@ -42,6 +42,46 @@ fn binary_name_and_commands() {
 }
 
 #[test]
+fn login_explains_storage_and_uses_the_effective_personal_path() {
+    let help = client().args(["login", "--help"]).output().unwrap();
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("~/.config/dexgram-vpn/config.toml"));
+    assert!(text.contains("sudo dexgram-vpn login --system"));
+    assert!(text.contains("/etc/dexgram-vpn/config.toml"));
+    for (flag, storage) in [(None, "keyring"), (Some("--file"), "plain text")] {
+        let out = client()
+            .env_remove("SUDO_UID")
+            .env_remove("SUDO_GID")
+            .env("XDG_CONFIG_HOME", "/example/profile")
+            .args(["login", "--account-stdin"])
+            .args(flag)
+            .output()
+            .unwrap();
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains("/example/profile/dexgram-vpn/config.toml"));
+        assert!(msg.contains(storage) && msg.contains("16 digits"));
+        assert!(!msg.contains("/etc/dexgram-vpn"));
+    }
+}
+
+#[test]
+fn system_login_checks_privileges_and_origin_before_requesting_a_number() {
+    let out = client()
+        .args(["login", "--system", "--country", "fr", "--account-stdin"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let message = String::from_utf8(out.stderr).unwrap();
+    if rustix::process::geteuid().is_root() {
+        assert!(message.contains("built-in API"));
+    } else {
+        assert!(message.contains("sudo dexgram-vpn login --system"));
+    }
+    assert!(!message.contains("16 digits") && !message.contains("keyring"));
+    assert!(!message.contains("api.example.invalid"));
+}
+
+#[test]
 fn sudo_helper_reads_only_the_user_state_and_never_uses_the_api() {
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
@@ -54,8 +94,20 @@ fn sudo_helper_reads_only_the_user_state_and_never_uses_the_api() {
         .env_clear()
         .env("DEXGRAM_BACKEND_URL", "intentionally-invalid")
         .env("XDG_STATE_HOME", &root);
-    let result = helper.output().unwrap();
     let device = root.join("dexgram-vpn/device-id");
+    let mut existing = client();
+    existing
+        .args(["internal-device-id", "--existing-only"])
+        .env_clear()
+        .env("XDG_STATE_HOME", &root);
+    let absent = existing.output().unwrap();
+    assert_eq!(
+        absent.status.success(),
+        !rustix::process::geteuid().is_root()
+    );
+    assert!(absent.stdout.is_empty());
+    assert!(!device.parent().unwrap().exists());
+    let result = helper.output().unwrap();
     if rustix::process::geteuid().is_root() {
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
@@ -69,6 +121,7 @@ fn sudo_helper_reads_only_the_user_state_and_never_uses_the_api() {
         let second = helper.output().unwrap();
         assert!(second.status.success());
         assert_eq!(result.stdout, second.stdout);
+        assert_eq!(result.stdout, existing.output().unwrap().stdout);
     }
     fs::remove_dir_all(&root).unwrap();
 }

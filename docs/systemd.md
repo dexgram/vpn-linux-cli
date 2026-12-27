@@ -2,8 +2,9 @@
 
 The service connects without a desktop session, terminal or keyring. It runs
 as root, reads `/etc/dexgram-vpn/config.toml` and keeps its device ID in
-`/var/lib/dexgram-vpn/device-id`. The personal profile managed by `login` and
-`logout` is independent.
+`/var/lib/dexgram-vpn/device-id`. For a first installation, follow the
+[NixOS instructions](../README.md#install-the-system-vpn-on-nixos) or the
+[source installation for other systemd hosts](#alternative-installation-on-a-conventional-systemd-host).
 
 **Use a local console for the first TUN connection.** It changes system routes
 and DNS and can disconnect SSH. A foreground TUN connection and the system
@@ -11,21 +12,35 @@ service share the root control socket. Stop the foreground connection first.
 
 ## 1. Create the private configuration
 
-Run the following from the source directory. The example is copied only if
-the destination is missing.
+After installing the CLI, run this from your normal account and enter the
+16-digit number at the hidden prompt.
 
 ```sh
-sudo install -d -m 0700 -o root -g root /etc/dexgram-vpn
-if ! sudo test -e /etc/dexgram-vpn/config.toml; then
-    sudo install -m 0600 -o root -g root examples/config.toml.example /etc/dexgram-vpn/config.toml
-fi
-sudoedit /etc/dexgram-vpn/config.toml
+sudo dexgram-vpn login --system
 ```
 
-Replace the placeholder with your own **16-digit account number**. Keep the
-quotes to preserve leading zeros. The file contains a plain-text credential.
-Keep it out of Git, `configuration.nix`, `environment.etc.*.text` and the Nix
-store. Do not copy your personal keyring profile into this file.
+The CLI checks your account with DexGram, closes the API session and saves
+the number in `/etc/dexgram-vpn/config.toml`. It creates a private directory
+(`0700`) and file (`0600`) owned by root. The running service, routes, DNS
+and firewall stay unchanged. New profiles use TUN, the system kill switch and
+automatic server selection. To select a country, add `--country FR`.
+
+Run the same command to change accounts. Existing settings and comments
+are preserved. The country changes only when you supply `--country`. If
+the profile pins a city or server, review those filters with `sudoedit`
+before switching countries. Restart the service to apply changes.
+
+`dexgram-vpn login` and `dexgram-vpn login --file` manage the personal
+profile in `~/.config/dexgram-vpn/config.toml`, even when invoked via `sudo`.
+They have a different file format. Only `login --system` sets up the service.
+
+### Customize the profile
+
+Use `sudoedit /etc/dexgram-vpn/config.toml` to adjust the settings below.
+The [example](../examples/config.toml.example) shows a French exit location.
+Keep the quotes around the account number to preserve leading zeros. The
+file contains a plain-text credential. Keep it out of Git, `configuration.nix`,
+`environment.etc.*.text` and the Nix store.
 
 ```toml
 account_id = "REPLACE_WITH_16_DIGITS"
@@ -63,15 +78,14 @@ Without filters the service chooses the least loaded eligible server. The
 service uses the built-in API. It rejects custom API destinations and unknown
 keys. No API URL, VPN password or session token belongs in this file.
 
-Check file permissions and syntax before starting the service. This command
-does not authenticate, register a device, start the engine or change the network.
+Check file permissions and syntax before starting the service.
+`service --check-config` runs offline without starting the VPN.
 The separate firewall check is only needed for a protected TUN. Skip it in
 SOCKS mode throughout this guide.
 
 ```sh
-nix-build
-sudo ./result/bin/dexgram-vpn service --check-config
-sudo ./result/bin/dexgram-vpn firewall check
+sudo dexgram-vpn service --check-config
+sudo dexgram-vpn firewall check
 ```
 
 The same command works with a different binary path. Add `--config FILE` to
@@ -79,58 +93,43 @@ validate an alternate private file. The file and its immediate parent must
 belong to the effective user. Use a regular file with mode `0600` and a
 directory with mode `0700`. Symlinks and hard-linked files are rejected.
 
-## 2. Choose the device identity
+## 2. Reuse an existing device
 
-By default, the service creates its own device ID once on its first VPN
-connection and reuses it across reboots. This can add one device to the
-DexGram dashboard.
+`login --system` keeps an existing `/var/lib/dexgram-vpn/device-id`. If
+that file is missing, `sudo` lets the CLI look for the calling user's
+`~/.local/state/dexgram-vpn/device-id` and copy it once. A helper reads the
+file with that user's privileges. For a custom state directory, run
+`sudo --preserve-env=XDG_STATE_HOME dexgram-vpn login --system`.
 
-To reuse your existing CLI device on the **same machine**, run this once as
-the original user before the first service connection. The commands leave
-an existing system ID untouched. Skip this step if you want separate devices.
-
-```sh
-device="${XDG_STATE_HOME:-$HOME/.local/state}/dexgram-vpn/device-id"
-sudo install -d -m 0700 -o root -g root /var/lib/dexgram-vpn
-if test -f "$device" && ! sudo test -e /var/lib/dexgram-vpn/device-id; then
-    sudo install -m 0600 -o root -g root "$device" /var/lib/dexgram-vpn/device-id
-fi
-```
+If neither ID exists, the first service connection creates a persistent
+system ID. A direct root login skips personal ID lookup. Signing in never
+registers a device or creates a personal ID.
 
 Keep the system device file when upgrading. The service refuses to overwrite
 an invalid or insecure device ID.
 
 ## 3. Install on NixOS
 
-The [NixOS module](../nixos-module.nix) installs the CLI, the pinned engine,
-the [early firewall unit](../systemd/dexgram-vpn-early.service) and the
-[connection unit](../systemd/dexgram-vpn.service). Keep the checkout in a
-trusted, stable location. With the source at `/etc/nixos/dexgram-vpn`, merge
-the following settings into `/etc/nixos/configuration.nix`. Add the module
-to your existing `imports` list if you already have one.
+Use the [pinned module in the README](../README.md#install-the-system-vpn-on-nixos).
+It installs the [early firewall unit](../systemd/dexgram-vpn-early.service)
+and the [connection unit](../systemd/dexgram-vpn.service).
 
-```nix
-{
-  imports = [ ./dexgram-vpn/nixos-module.nix ];
-
-  services.dexgram-vpn = {
-    enable = true;
-    autoStart = false;
-  };
-}
-```
+If the first start failed with `78/CONFIG` because the profile was missing,
+check `dexgram-vpn login --help`. If `--system` is available, sign in and
+restart the service without rebuilding.
 
 ```sh
-sudo nixos-rebuild switch
-sudo dexgram-vpn service --check-config
-sudo dexgram-vpn firewall check
-sudo systemctl start dexgram-vpn
+sudo dexgram-vpn login --system &&
+sudo dexgram-vpn service --check-config &&
+sudo dexgram-vpn firewall check &&
+sudo systemctl restart dexgram-vpn &&
 sudo dexgram-vpn status
 ```
 
-Once the connection works, set `services.dexgram-vpn.autoStart = true;`
-and run `sudo nixos-rebuild switch` again to start at boot. The default is
-`true`. The manual first start above gives you a chance to check the network.
+When testing a newer CLI from a trusted checkout, use `nix-build` and
+`sudo ./result/bin/dexgram-vpn login --system`. This writes the same service
+profile. The installed systemd unit continues to run the version selected
+in your NixOS configuration until you update the revision and rebuild.
 
 ## Alternative installation on a conventional systemd host
 
@@ -150,6 +149,7 @@ sudo install -Dm644 target/libexec/dexgram-vpn/LICENSE /usr/local/share/licenses
 sudo install -Dm644 systemd/dexgram-vpn.service /etc/systemd/system/dexgram-vpn.service
 sudo install -Dm644 systemd/dexgram-vpn-early.service /etc/systemd/system/dexgram-vpn-early.service
 sudo systemctl daemon-reload
+sudo /usr/local/bin/dexgram-vpn login --system
 sudo /usr/local/bin/dexgram-vpn service --check-config
 sudo /usr/local/bin/dexgram-vpn firewall check
 sudo systemctl start dexgram-vpn

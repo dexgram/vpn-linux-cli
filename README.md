@@ -6,14 +6,118 @@ running as a [systemd service](docs/systemd.md). The official
 [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient) runs
 the tunnel.
 
-**The original CLI has been tested on NixOS.** The new system firewall and
-systemd boot sequence still need live validation. Debian, Ubuntu and Red Hat
-Enterprise Linux testing and packages will follow.
+**NixOS is the first tested distribution.** The system firewall and boot
+sequence still need live validation. Debian, Ubuntu and Red Hat Enterprise
+Linux testing and packages will follow.
 
-## Quick start on NixOS
+- [Install the system VPN on NixOS](#install-the-system-vpn-on-nixos) to route the whole machine through the VPN.
+- [Try the CLI from a local checkout](#try-the-cli-from-a-local-checkout) to test a SOCKS5 proxy without changing system routes.
+- [Save your account](#save-your-account) to choose between a personal profile and the system service.
 
-You need a DexGram account with an active VPN subscription. Run these commands
-from the repository root. No flakes or system changes are required.
+## Install the system VPN on NixOS
+
+You need an active DexGram VPN subscription and an x86_64 or aarch64 Linux
+machine. The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel,
+the network tools and both systemd units. You can use a standard
+`/etc/nixos/configuration.nix` without flakes or a source checkout.
+
+Already installed and seeing `78/CONFIG` because the service profile is
+missing? [Check your CLI version and create the profile](docs/systemd.md#3-install-on-nixos).
+
+### 1. Import a specific revision
+
+Get the current commit on `main`. Copy the 40-character hash from the first
+column. You can also choose a commit you reviewed on [GitHub](https://github.com/dexgram/vpn-linux-cli/commits/main/).
+
+```sh
+nix-shell -p git --run 'git ls-remote https://github.com/dexgram/vpn-linux-cli.git refs/heads/main'
+```
+
+Run `sudoedit /etc/nixos/configuration.nix`. **Inside your existing `imports = [ ... ];`
+list**, add this entry and replace `PASTE_COMMIT_HERE` with the hash. Keep the
+other imports. Nix [fetches the pinned source](https://nix.dev/manual/nix/stable/language/builtins.html#builtins-fetchGit)
+into the Nix store.
+
+```nix
+# DexGram VPN
+(let
+  dexgram = builtins.fetchGit {
+    url = "https://github.com/dexgram/vpn-linux-cli.git";
+    ref = "main";
+    rev = "PASTE_COMMIT_HERE";
+  };
+in "${dexgram.outPath}/nixos-module.nix")
+```
+
+**Outside the list**, at the same level as `imports`, add the service
+settings. Start manually the first time so you can set up your account.
+
+```nix
+# DexGram VPN
+services.dexgram-vpn = {
+  enable = true;
+  autoStart = false;
+};
+```
+
+[Apply the configuration](https://nixos.org/manual/nixos/stable/#sec-changing-config)
+and verify that the installed CLI offers `--system`.
+
+```sh
+sudo nixos-rebuild switch
+dexgram-vpn login --help
+```
+
+### 2. Sign in once
+
+```sh
+sudo dexgram-vpn login --system --country FR
+```
+
+Enter your 16-digit account number at the hidden prompt. Replace `FR` with
+another country code or omit `--country FR` for automatic server selection
+on a new profile. The command creates `/etc/dexgram-vpn/config.toml` for
+root, with TUN mode and the system kill switch enabled. **Keep the account
+number out of `configuration.nix`, Git and the Nix store.**
+
+If you already use the CLI on this machine, run the command with `sudo` from
+your usual account to reuse your device ID. An existing system ID always
+takes priority. Later logins preserve the service settings unless you
+explicitly change the country.
+
+### 3. Check and start the VPN
+
+**Use a local terminal for the first connection.** Stop any other VPN first.
+TUN changes system routes and DNS and can interrupt SSH. The kill switch
+can block Internet access if the connection fails.
+
+```sh
+sudo dexgram-vpn service --check-config &&
+sudo dexgram-vpn firewall check &&
+sudo systemctl restart dexgram-vpn &&
+sudo dexgram-vpn status
+```
+
+Look for `Connected to` and `system kill switch on`. Check
+`resolvectl status dexgram0` for [DNS setup](docs/firewall.md#dns).
+To stop the service, run `sudo systemctl stop dexgram-vpn`. If a failed
+connection left Internet access blocked, see [recovery](docs/firewall.md#recover-after-a-failure).
+
+### 4. Start at boot and update
+
+Once the VPN works, change `autoStart = false;` to `autoStart = true;` and
+run `sudo nixos-rebuild switch` again. After reboot, check the connection
+with `sudo dexgram-vpn status`.
+
+To upgrade, replace `rev` with a newer commit from step 1 and rebuild. If
+`dexgram-vpn login --help` lacks `--system`, check which revision you pinned.
+For logs, custom DNS, SOCKS mode or a manual profile, see the [service guide](docs/systemd.md).
+
+## Try the CLI from a local checkout
+
+From the repository root on NixOS, [build the local source](https://nix.dev/manual/nix/stable/command-ref/nix-build.html)
+and try a foreground connection. This also works for changes you have yet
+to publish. The `result` link points to the local build.
 
 ```sh
 nix-build
@@ -46,25 +150,28 @@ using [upstream archive checksums](https://github.com/TrustTunnel/TrustTunnelNix
 
 ## Save your account
 
-`login` verifies the account before saving it. Verification does not register a
-VPN device. Choose one storage method.
+`login` verifies the account without registering a VPN device. The examples
+below use the installed CLI. For a local build, use `./result/bin/dexgram-vpn`
+in place of `dexgram-vpn`.
 
-| Storage | Command | Requirements |
+| Command | Profile | Where the account number is stored |
 | --- | --- | --- |
-| Linux keyring | `./result/bin/dexgram-vpn login` | `secret-tool` and an unlocked Secret Service session |
-| Private file | `./result/bin/dexgram-vpn login --file` | No additional tools |
+| `dexgram-vpn login` | `~/.config/dexgram-vpn/config.toml` | Linux keyring. The file holds a reference. |
+| `dexgram-vpn login --file` | `~/.config/dexgram-vpn/config.toml` | Plain text, readable only by your user |
+| `sudo dexgram-vpn login --system` | `/etc/dexgram-vpn/config.toml` | Plain text, readable only by root |
 
+The keyring requires `secret-tool` and an unlocked Secret Service session.
 On NixOS, run `nix-build --arg withKeyring true` to include `secret-tool`.
 Keep that option on subsequent builds if the tool is missing from `PATH`.
-A keyring failure stops the command without falling back to plain text.
+A keyring failure stops the command. Use `login --file` for personal use
+without a keyring. The system service only needs `login --system`.
 
-**Your account number grants access to your account.** With `--file`, the
-number is stored in plain text. Keep the file out of Git, shared logs and
-the Nix store. The personal profile lives in `~/.config/dexgram-vpn/config.toml`
-(mode `0600`) inside a private directory (mode `0700`). An absolute
-`XDG_CONFIG_HOME` replaces `~/.config`.
+**Your account number grants access to your account.** Both profiles use
+mode `0600` inside a private directory (mode `0700`). An absolute
+`XDG_CONFIG_HOME` replaces `~/.config` for personal profiles. The CLI
+prints the effective path when you sign in.
 
-- `list`, `check` and `connect` reuse the saved account. With `--account-stdin`
+- `list`, `check` and `connect` reuse the personal account. With `--account-stdin`
   they read a number from a pipe for one invocation. Never put the number in
   command-line arguments.
 - `logout` removes the personal profile and its keyring entry. The current
@@ -131,14 +238,16 @@ See the [firewall and DNS guide](docs/firewall.md) for exceptions, boot
 protection, DNS selection, lockdown recovery and isolated tests.
 
 For unattended use, follow the [systemd and NixOS guide](docs/systemd.md).
-The service reads `/etc/dexgram-vpn/config.toml` and keeps a separate,
-persistent device ID. It never prompts for a number or opens a desktop keyring.
+The service reads `/etc/dexgram-vpn/config.toml` without a prompt or keyring.
 
 ## Device identity and privacy
 
 - The CLI reuses a UUID v4 in `~/.local/state/dexgram-vpn/device-id`. An
   absolute `XDG_STATE_HOME` replaces `~/.local/state`. Keep this file when
   upgrading. Removing it creates a new device on the next VPN connection.
+- The service keeps its ID in `/var/lib/dexgram-vpn/device-id`. If it is
+  missing, `sudo dexgram-vpn login --system` copies an existing ID from the
+  calling user. If neither ID exists, the first service connection creates one.
 - Under `sudo`, a separate process reads the personal profile and device ID
   as the original user. If you customized the XDG directories, use
   `sudo --preserve-env=XDG_CONFIG_HOME,XDG_STATE_HOME`. A direct root login

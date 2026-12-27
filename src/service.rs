@@ -1,14 +1,30 @@
 //! Non-interactive system profile. Only connection settings belong here.
 //! The service uses the built-in API and never looks up a desktop keyring.
+use std::cmp::Reverse;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use rustix::process::geteuid;
 use serde::Deserialize;
-use zeroize::Zeroizing;
+use toml::Spanned;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::api::{Session, Transport};
 use crate::catalog::{valid_country, valid_domain};
 use crate::private::PrivateDir;
-use crate::{Account, DnsSettings, KillSwitch, Mode, Selection};
+use crate::{Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, Selection};
+
+const MAX_PROFILE: u64 = 8192;
+const DEFAULT_TUN: &str = r#"mode = "tun"
+
+[killswitch]
+enabled = true
+lockdown = false
+allow_lan = true
+
+[dns]
+upstreams = []
+"#;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,9 +36,9 @@ enum Listener {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    account_id: String,
+    account_id: Option<Spanned<String>>,
     mode: Listener,
-    country: Option<String>,
+    country: Option<Spanned<String>>,
     city: Option<String>,
     server: Option<String>,
     port: Option<u16>,
@@ -41,28 +57,21 @@ pub struct ServiceConfig {
     pub dns: DnsSettings,
 }
 
-impl ServiceConfig {
-    /// Read a private file owned by the effective user. No network or state changes.
-    pub fn load(path: &Path) -> Result<Self> {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("Invalid service file name.")?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let dir = PrivateDir::open_path(parent, false)?
-            .context("Service configuration directory missing.")?;
-        let text = dir
-            .read(name, 8192)?
-            .context("Service configuration file missing.")?;
-        Self::parse(&text)
+impl Client {
+    pub fn for_service() -> Result<Self> {
+        let client = Self::from_env()?;
+        ensure!(
+            client.is_default_origin(),
+            "The service only uses the built-in API. Unset DEXGRAM_BACKEND_URL."
+        );
+        Ok(client)
     }
+}
 
-    fn parse(text: &str) -> Result<Self> {
+impl Settings {
+    fn decode(text: &str) -> Result<Self> {
         // TOML diagnostics can include source lines, including the account number.
-        let settings: Settings = toml::from_str(text).map_err(|error| {
+        toml::from_str(text).map_err(|error| {
             let at = error
                 .span()
                 .map(|span| {
@@ -78,8 +87,72 @@ impl ServiceConfig {
             anyhow::anyhow!(
                 "Invalid service configuration{at}. Check account_id, mode and the supported keys."
             )
-        })?;
-        let number = Zeroizing::new(settings.account_id);
+        })
+    }
+}
+
+fn missing(path: &Path, kind: &str) -> String {
+    let mut message = format!("Service configuration {kind} missing.");
+    if path == Path::new(ServiceConfig::PATH) {
+        message.push_str(" Run 'sudo dexgram-vpn login --system' to create it.");
+    }
+    message
+}
+
+fn directory(path: &Path, create: bool) -> Result<(PrivateDir, &str)> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Invalid service file name.")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = PrivateDir::open_path(parent, create)?.with_context(|| missing(path, "directory"))?;
+    Ok((dir, name))
+}
+
+impl ServiceConfig {
+    pub const PATH: &str = "/etc/dexgram-vpn/config.toml";
+
+    /// Check privileges and the API destination before requesting the account.
+    pub fn login(
+        country: Option<&str>,
+        read_account: impl FnOnce() -> Result<Account>,
+        caller_device: impl FnOnce() -> Result<Option<DeviceFingerprint>>,
+    ) -> Result<()> {
+        ensure!(
+            geteuid().is_root(),
+            "Run 'sudo dexgram-vpn login --system' to configure the service."
+        );
+        let client = Client::for_service()?;
+        save_system(
+            &client,
+            Path::new(Self::PATH),
+            Path::new("/var/lib"),
+            read_account()?,
+            country,
+            caller_device,
+        )
+    }
+
+    /// Read a private file owned by the effective user. No network or state changes.
+    pub fn load(path: &Path) -> Result<Self> {
+        let (dir, name) = directory(path, false)?;
+        let text = dir
+            .read(name, MAX_PROFILE)?
+            .with_context(|| missing(path, "file"))?;
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let settings = Settings::decode(text)?;
+        let number = Zeroizing::new(
+            settings
+                .account_id
+                .context("Missing account_id.")?
+                .into_inner(),
+        );
         let account = Account::parse(&number)?;
         let mode = match settings.mode {
             Listener::Tun => {
@@ -96,7 +169,8 @@ impl ServiceConfig {
                 Mode::Socks(port)
             }
         };
-        if let Some(country) = &settings.country {
+        let country = settings.country.map(Spanned::into_inner);
+        if let Some(country) = &country {
             ensure!(valid_country(country), "country must contain two letters.");
         }
         if let Some(city) = &settings.city {
@@ -121,7 +195,7 @@ impl ServiceConfig {
             killswitch,
             dns,
             selection: Selection {
-                country: settings.country,
+                country,
                 city: settings.city,
                 server: settings.server,
             },
@@ -130,13 +204,237 @@ impl ServiceConfig {
     }
 }
 
+fn save_system(
+    api: &impl Transport,
+    path: &Path,
+    state: &Path,
+    account: Account,
+    country: Option<&str>,
+    caller_device: impl FnOnce() -> Result<Option<DeviceFingerprint>>,
+) -> Result<()> {
+    // Validate without requesting a VPN token or touching either profile.
+    drop(Session::login(api, &account.0)?);
+    let (dir, name) = directory(path, true)?;
+    dir.lock()?;
+    let current = dir.read(name, MAX_PROFILE)?;
+    let replace = current.is_some();
+    let mut text = current.unwrap_or_default();
+    update_profile(&mut text, &account, country).with_context(|| {
+        format!(
+            "Cannot configure {}. Check the service settings.",
+            path.display()
+        )
+    })?;
+    DeviceFingerprint::import_if_absent(state, caller_device)?;
+    ensure!(
+        dir.publish(name, text.as_bytes(), replace)?,
+        "Another process created the service profile. Try again."
+    );
+    Ok(())
+}
+
+fn update_profile(
+    text: &mut Zeroizing<String>,
+    account: &Account,
+    country: Option<&str>,
+) -> Result<()> {
+    if text.trim().is_empty() {
+        text.push_str(DEFAULT_TUN);
+    }
+    let mut fields = Settings::decode(text)?;
+    // Replace only the named TOML values. Keep comments, formatting and custom
+    // service settings intact, including a SOCKS listener or a lockdown policy.
+    let mut edits = Vec::new();
+    let mut set = |key: &str, previous: Option<&Spanned<String>>, value: &str| {
+        let (range, replacement) = match previous {
+            Some(field) => (field.span(), format!("\"{value}\"")),
+            None => (0..0, format!("{key} = \"{value}\"\n")),
+        };
+        edits.push((range, Zeroizing::new(replacement)));
+    };
+    if let Some(old) = &mut fields.account_id {
+        old.get_mut().zeroize();
+    }
+    if let Some(code) = country {
+        ensure!(
+            valid_country(code),
+            "The country code must contain two letters."
+        );
+        ensure!(
+            (fields.city.is_none() && fields.server.is_none())
+                || fields
+                    .country
+                    .as_ref()
+                    .is_some_and(|c| c.get_ref().eq_ignore_ascii_case(code)),
+            "This profile selects a city or server. Edit those filters before changing the country."
+        );
+        set(
+            "country",
+            fields.country.as_ref(),
+            &code.to_ascii_uppercase(),
+        );
+    }
+    set("account_id", fields.account_id.as_ref(), &account.0);
+    // Work backwards so earlier byte offsets remain valid after each edit.
+    edits.sort_by_key(|(range, _)| Reverse(range.start));
+    for (range, replacement) in edits {
+        text.replace_range(range, &replacement);
+    }
+    ensure!(
+        text.len() as u64 <= MAX_PROFILE,
+        "Service profile too large."
+    );
+    ServiceConfig::parse(text)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::DEFAULT_ORIGIN;
+    use crate::device::tests::StateDir;
+    use crate::profile::tests::Mock;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     const EXAMPLE: &str = include_str!("../examples/config.toml.example");
     const ACCOUNT: &str = "0123456789012345";
+
+    #[test]
+    fn system_login_verifies_once_and_creates_a_private_service_profile() {
+        let etc = StateDir::new();
+        let state = StateDir::new();
+        let dir = etc.base().join("dexgram-vpn");
+        let path = dir.join("config.toml");
+        let api = Mock::default();
+        let login = |number| {
+            save_system(
+                &api,
+                &path,
+                state.base(),
+                Account::parse(number)?,
+                None,
+                || Ok(None),
+            )
+        };
+        login(ACCOUNT).unwrap();
+        assert_eq!(*api.0.borrow(), ["/v1/auth/account-id", "/v1/auth/logout"]);
+        let config = ServiceConfig::load(&path).unwrap();
+        assert_eq!(*config.account.0, ACCOUNT);
+        assert!(config.mode == Mode::Tun && config.selection.country.is_none());
+        assert!(config.killswitch.enabled && !config.killswitch.lockdown);
+        assert!(config.dns.upstreams.is_empty());
+        assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("demo.fake.token") && !saved.contains("://"));
+        assert!(!state.file().exists());
+        assert!(login("1000000000000000").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn system_login_reuses_a_personal_uuid_once_and_never_replaces_the_machine_id() {
+        let etc = StateDir::new();
+        let state = StateDir::new();
+        let personal = StateDir::new();
+        let path = etc.base().join("dexgram-vpn/config.toml");
+        let api = Mock::default();
+        let account = || Account::parse(ACCOUNT).unwrap();
+        save_system(&api, &path, state.base(), account(), Some("fr"), || {
+            personal.load().map(Some)
+        })
+        .unwrap();
+        let id = fs::read(personal.file()).unwrap();
+        assert_eq!(fs::read(state.file()).unwrap(), id);
+        assert_eq!(fs::metadata(state.file()).unwrap().mode() & 0o777, 0o600);
+        let again = || {
+            save_system(&api, &path, state.base(), account(), None, || {
+                panic!("existing system ID must win")
+            })
+        };
+        again().unwrap();
+        assert_eq!(fs::read(state.file()).unwrap(), id);
+        assert_eq!(
+            ServiceConfig::load(&path)
+                .unwrap()
+                .selection
+                .country
+                .as_deref(),
+            Some("FR")
+        );
+        let before = fs::read(&path).unwrap();
+        fs::write(state.file(), "broken").unwrap();
+        assert!(again().is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(state.file()).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn login_changes_only_selected_toml_values() {
+        let number = Account::parse(ACCOUNT).unwrap();
+        let input = "# Café\ncountry = 'GB' # location\naccount_id = 'old' # user\nmode = 'socks'\nport = 4321\n";
+        let mut text = Zeroizing::new(input.to_owned());
+        update_profile(&mut text, &number, Some("fr")).unwrap();
+        assert_eq!(
+            *text,
+            input
+                .replace("'GB'", "\"FR\"")
+                .replace("'old'", &format!("\"{ACCOUNT}\""))
+        );
+        let mut text = Zeroizing::new(EXAMPLE.to_owned());
+        update_profile(&mut text, &number, Some("DE")).unwrap();
+        assert_eq!(
+            *text,
+            EXAMPLE
+                .replace("REPLACE_WITH_16_DIGITS", ACCOUNT)
+                .replace("\"FR\"", "\"DE\"")
+        );
+        let custom = "mode = 'tun'\ncity = 'Paris'\n[killswitch]\nlockdown = true\nallow_lan = false\n[dns]\nupstreams = ['tls://dns.example']\n";
+        let mut text = Zeroizing::new(custom.to_owned());
+        update_profile(&mut text, &number, None).unwrap();
+        assert_eq!(*text, format!("account_id = \"{ACCOUNT}\"\n{custom}"));
+        assert!(update_profile(&mut text, &number, Some("US")).is_err());
+    }
+
+    #[test]
+    fn system_login_rejects_bad_credentials_and_unsafe_existing_profiles_without_writes() {
+        let etc = StateDir::new();
+        let state = StateDir::new();
+        let path = etc.base().join("dexgram-vpn/config.toml");
+        let api = Mock::default();
+        let login = |number| {
+            save_system(
+                &api,
+                &path,
+                state.base(),
+                Account::parse(number)?,
+                None,
+                || panic!("no device lookup on failure"),
+            )
+        };
+        assert!(login("1000000000000000").is_err());
+        assert!(!path.parent().unwrap().exists());
+        let dir = PrivateDir::open(etc.base(), true).unwrap().unwrap();
+        let broken = format!("mode = 'tun'\naccount_id = '{ACCOUNT}\n");
+        dir.publish("config.toml", broken.as_bytes(), false)
+            .unwrap();
+        let error = login(ACCOUNT).unwrap_err();
+        assert!(!format!("{error:#}").contains(ACCOUNT));
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let valid = EXAMPLE.replace("REPLACE_WITH_16_DIGITS", ACCOUNT);
+        fs::write(&path, &valid).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(login(ACCOUNT).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let other = etc.base().join("original");
+        fs::rename(&path, &other).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(login(ACCOUNT).is_err());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(&other).unwrap(), valid);
+        assert!(!state.file().exists());
+    }
 
     #[test]
     fn published_template_needs_only_an_account_and_contains_no_api_url() {

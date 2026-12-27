@@ -94,24 +94,47 @@ fn run(args: Cli) -> Result<()> {
     )
     .context("Cannot disable core dumps.")?;
     let (opts, mode, run_mode, tun_settings) = match args.action {
-        Action::InternalDeviceId => return identity::send_to_parent(),
+        Action::InternalDeviceId { existing_only } => {
+            return identity::send_to_parent(existing_only);
+        }
         Action::Firewall { command } => return firewall_cli::manage(command),
         Action::LockdownMode { command } => return firewall_cli::lockdown(command),
         Action::InternalAccount { origin } => return Account::send_saved_to_parent(&origin),
-        Action::Login { file } => {
+        Action::Login {
+            system: true,
+            country,
+            ..
+        } => {
+            ServiceConfig::login(
+                country.as_deref(),
+                || {
+                    eprintln!(
+                        "The service will store your account number in plain text in {} (root only, mode 600).",
+                        ServiceConfig::PATH
+                    );
+                    cli::account_id(args.account_stdin)
+                },
+                identity::existing_for_caller,
+            )?;
+            println!("System profile saved to {}.", ServiceConfig::PATH);
+            println!("To connect or apply changes, run 'sudo systemctl restart dexgram-vpn'.");
+            return Ok(());
+        }
+        Action::Login { file, .. } => {
             identity::manage_as_caller()?;
             let client = interactive_client()?;
+            eprintln!("Personal profile: {}", Account::profile_path()?.display());
             let storage = if file {
-                eprintln!(
-                    "The account number will be saved in plain text in config.toml (mode 600)."
-                );
+                eprintln!("The profile will store your account number in plain text (mode 600).");
                 Storage::File
             } else {
-                eprintln!("The account number will be saved in the Linux keyring.");
+                eprintln!(
+                    "The Linux keyring will store your account number. The profile stores a reference."
+                );
                 Storage::Keyring
             };
             client.remember(cli::account_id(args.account_stdin)?, storage)?;
-            println!("DexGram account saved. Run dexgram-vpn logout to forget it.");
+            println!("Personal account saved. Run 'dexgram-vpn logout' to forget it.");
             return Ok(());
         }
         Action::Logout => {
@@ -152,11 +175,7 @@ fn run(args: Cli) -> Result<()> {
                 return Ok(());
             }
             ensure!(geteuid().is_root(), "The system service must run as root.");
-            let client = Client::from_env()?;
-            ensure!(
-                client.is_default_origin(),
-                "The service only uses the built-in API. Unset DEXGRAM_BACKEND_URL."
-            );
+            let client = Client::for_service()?;
             let mut tunnel = Prepared::new(None, settings.mode, settings.ipv4_only)?;
             if settings.mode == Mode::Tun {
                 tunnel = tunnel.with_tun_settings(settings.killswitch, settings.dns)?;
