@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+# Keep the CLI available for a deliberate disconnect and firewall cleanup.
+if [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    state=$(systemctl show --property=ActiveState --value dexgram-vpn.service)
+    case "$state" in
+        inactive|failed) ;;
+        *)
+            echo "Stop dexgram-vpn and check 'dexgram-vpn firewall status' before removing the package." >&2
+            exit 1
+            ;;
+    esac
+    # Lockdown or a failed connection can leave rules after the service stops.
+    # Never clear a user's kill switch as a side effect of package removal.
+    if /usr/sbin/nft list table inet dexgram_vpn >/dev/null 2>&1; then
+        echo "DexGram firewall rules are still active. Check 'dexgram-vpn firewall status' before removing the package." >&2
+        exit 1
+    fi
+    systemctl disable --no-reload dexgram-vpn.service dexgram-vpn-early.service || true
+fi
+
+exit 0

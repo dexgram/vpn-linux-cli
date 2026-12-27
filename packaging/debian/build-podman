@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Called by scripts/build-deb from the project root.
+set -euo pipefail
+umask 022
+mkdir -p target/dist
+src=$(mktemp -d "$PWD/target/.deb-podman.XXXXXXXX")
+trap 'rm -rf -- "$src"' EXIT
+
+# Include local edits and new sources, without mounting the checkout, the Git
+# database, user profiles, credentials or binaries compiled on the host.
+shopt -s globstar nullglob
+cp --parents -- Cargo.toml Cargo.lock README.md LICENSE src/**/*.rs tests/*.rs \
+    tests/deb.sh scripts/{build-deb,fetch-engine} examples/config.toml.example \
+    docs/debian.md packaging/debian/{changelog,control,prerm,reload-systemd} \
+    systemd/dexgram-vpn{,-early}.service "$src/"
+if [[ $# == 0 ]]; then
+    # The native builder rechecks the digest before using a cached archive.
+    for file in target/libexec/dexgram-vpn/trusttunnel_client-v*-linux-"$(uname -m)".tar.gz; do
+        cp --parents -- "$file" "$src/"
+    done
+fi
+
+echo "Building the working tree in Debian 13 with Podman."
+podman run --rm --volume "$src:/src:Z" --workdir /src \
+    docker.io/library/debian:13-slim bash -euc '
+        apt-get update
+        apt-get install -y --no-install-recommends \
+            build-essential dpkg-dev ca-certificates cargo curl rustc xz-utils
+        exec ./scripts/build-deb "$@"
+    ' bash "$@"
+
+packages=("$src"/target/dist/dexgram-vpn_*.deb)
+if [[ ${#packages[@]} != 1 || ! -f ${packages[0]} || -L ${packages[0]} ]]; then
+    echo "Expected exactly one Debian package from Podman." >&2
+    exit 1
+fi
+filename=${packages[0]##*/}
+(cd "$src/target/dist" && sha256sum --check "$filename.sha256")
+mv -f "${packages[0]}" "${packages[0]}.sha256" target/dist/
+echo "Built target/dist/$filename"

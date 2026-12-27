@@ -3,7 +3,8 @@
 The service connects without a desktop session, terminal or keyring. It runs
 as root, reads `/etc/dexgram-vpn/config.toml` and keeps its device ID in
 `/var/lib/dexgram-vpn/device-id`. For a first installation, follow the
-[NixOS instructions](../README.md#install-the-system-vpn-on-nixos) or the
+[NixOS instructions](../README.md#install-the-system-vpn-on-nixos),
+[Debian package guide](debian.md) or the
 [source installation for other systemd hosts](#alternative-installation-on-a-conventional-systemd-host).
 
 **Use a local console for the first TUN connection.** It changes system routes
@@ -109,7 +110,8 @@ an invalid or insecure device ID.
 
 ## 3. Install on NixOS
 
-Use the [pinned module in the README](../README.md#install-the-system-vpn-on-nixos).
+Use the [pinned module](../README.md#install-the-system-vpn-on-nixos)
+or [follow stable releases](../README.md#follow-stable-releases-on-nixos).
 It installs the [early firewall unit](../systemd/dexgram-vpn-early.service)
 and the [connection unit](../systemd/dexgram-vpn.service).
 
@@ -134,12 +136,13 @@ sudo dexgram-vpn status
 To test a newer CLI with an existing system profile, run `nix-build` in a
 trusted checkout, then `sudo ./result/bin/dexgram-vpn connect AT`. The
 installed unit still runs the version selected in your NixOS configuration
-until you update the revision and rebuild.
+until you rebuild with an updated revision or release.
 
 ## Alternative installation on a conventional systemd host
 
-These are source installation steps for testing. Distribution packages will
-follow. You need the Rust build tools, `iproute2`, `curl`, `tar` and
+These are source installation steps for testing. If you use the
+[Debian package](debian.md), skip this section. Otherwise, you need
+the Rust build tools, `iproute2`, `curl`, `tar` and
 `sha256sum`. Protected TUN also needs `nft` with JSON support, the Netfilter
 kernel modules and `/dev/net/tun`. TrustTunnel uses `resolvectl` for system
 DNS. Use a trusted checkout. Build and download as an ordinary user.

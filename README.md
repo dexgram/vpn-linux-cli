@@ -6,11 +6,14 @@ running as a [systemd service](docs/systemd.md). The official
 [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient) runs
 the tunnel.
 
-**NixOS is the first tested distribution.** The system firewall and boot
-sequence still need live validation. Debian, Ubuntu and Red Hat Enterprise
-Linux testing and packages will follow.
+**NixOS is the first distribution tested with a live VPN connection.**
+The Debian package is experimental. Live Debian and Ubuntu connections,
+firewall recovery and boot behaviour still need testing. RPM packaging
+is planned.
 
 - [Install the system VPN on NixOS](#install-the-system-vpn-on-nixos) to route the whole machine through the VPN.
+- [Follow stable NixOS releases](#follow-stable-releases-on-nixos) without editing a commit hash every time.
+- [Test the Debian package](docs/debian.md) on Debian 13 or Ubuntu 24.04.
 - [Switch countries or servers](#switch-countries-or-servers) using your saved system account.
 - [Try the CLI from a local checkout](#try-the-cli-from-a-local-checkout) to test a SOCKS5 proxy without changing system routes.
 - [Save your account](#save-your-account) to choose between a personal profile and the system service.
@@ -26,6 +29,10 @@ Already installed and seeing `78/CONFIG` because the service profile is
 missing? [Check your CLI version and create the profile](docs/systemd.md#3-install-on-nixos).
 
 ### 1. Import a specific revision
+
+For reproducible builds, pin a commit using the steps below. To track
+published versions, use the [release import](#follow-stable-releases-on-nixos)
+instead. Use only one import and keep the same service settings.
 
 Get the current commit on `main`. Copy the 40-character hash from the first
 column. You can also choose a commit you reviewed on [GitHub](https://github.com/dexgram/vpn-linux-cli/commits/main/).
@@ -178,9 +185,45 @@ Once the VPN works, change `autoStart = false;` to `autoStart = true;` and
 run `sudo nixos-rebuild switch` again. After reboot, check the connection
 with `sudo dexgram-vpn status`.
 
-To upgrade, replace `rev` with a newer commit from step 1 and rebuild. If
-`dexgram-vpn connect --help` lacks `--system`, check which revision you pinned.
+To upgrade a pinned installation, replace `rev` with a newer commit from
+step 1 and rebuild. If `dexgram-vpn connect --help` lacks `--system`,
+check which revision you pinned.
 For logs, custom DNS, SOCKS mode or a manual profile, see the [service guide](docs/systemd.md).
+
+### Follow stable releases on NixOS
+
+Wait until a [published, stable release](https://github.com/dexgram/vpn-linux-cli/releases)
+contains `dexgram-vpn-nixos.tar.gz`. GitHub excludes drafts and prereleases
+from [the latest release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release).
+In your existing `imports` list, replace the entire DexGram entry from
+step 1 with the following expression.
+
+```nix
+# DexGram VPN
+(let
+  dexgram = builtins.fetchTarball
+    "https://github.com/dexgram/vpn-linux-cli/releases/latest/download/dexgram-vpn-nixos.tar.gz";
+in "${dexgram}/nixos-module.nix")
+```
+
+If `dexgram` is already defined in your top-level `let`, replace its
+`builtins.fetchGit` definition there and use
+`"${dexgram}/nixos-module.nix"` in `imports`. The tarball function returns
+a path directly, so drop `.outPath`. Keep `services.resolved.enable` and
+the existing `services.dexgram-vpn` settings.
+
+This follows the [latest release asset](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
+when Nix evaluates the system configuration. There is no background updater.
+Run `sudo nixos-rebuild switch` as usual. Nix normally
+[caches fetched archives for one hour](https://nix.dev/manual/nix/stable/language/builtins.html#builtins-fetchTarball).
+To check immediately after publication, run
+`sudo nixos-rebuild switch --option tarball-ttl 0`.
+
+The moving URL has no pinned hash. You trust each future release to
+provide code for your system configuration, and the same configuration
+can build different versions. For a reproducible installation or a rollback,
+use a reviewed revision from step 1. No archive needs to be unpacked in
+`/etc/nixos`.
 
 ## Try the CLI from a local checkout
 
@@ -349,6 +392,12 @@ The service reads `/etc/dexgram-vpn/config.toml` without a prompt or keyring.
   It does not probe the network or verify DNS answers or the exit country.
 
 ## Build and test
+
+To [build a Debian package](docs/releasing.md#test-a-local-debian-build)
+from your current checkout, run `./scripts/build-deb`. On NixOS it uses
+rootless Podman to run the Debian tools. The package and checksum land in
+`target/dist/`. The [release guide](docs/releasing.md) also covers building
+from a commit and creating a GitHub draft.
 
 Building the CLI requires Rust and Cargo 1.85 or newer, a C compiler and a
 linker. The offline tests use fake credentials, a simulated keyring and local

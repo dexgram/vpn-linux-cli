@@ -1,0 +1,17 @@
+Source: dexgram-vpn
+Section: net
+Priority: optional
+Maintainer: DexGram VPN maintainers <dexgram@users.noreply.github.com>
+Homepage: https://github.com/dexgram/vpn-linux-cli
+Rules-Requires-Root: no
+
+Package: dexgram-vpn
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ca-certificates, iproute2, nftables, systemd
+Recommends: libsecret-tools
+Suggests: systemd-resolved
+Description: command-line client for DexGram VPN
+ Connect through a local SOCKS5 proxy or a system-wide TUN interface.
+ The systemd service supports a persistent device identity and a firewall
+ based on nftables. A DexGram VPN subscription is required.
+ ${engine:Description}
