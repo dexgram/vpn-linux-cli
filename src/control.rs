@@ -32,10 +32,10 @@ fn check_peer(stream: &UnixStream, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-pub fn request(disconnect: bool) -> Result<String> {
+pub fn request(disconnect: bool) -> Result<Option<String>> {
     let mut stream = match UnixStream::connect_addr(&address()?) {
         Ok(stream) => stream,
-        Err(e) if e.kind() == ErrorKind::ConnectionRefused => return Ok("Disconnected.".into()),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => return Ok(None),
         Err(e) => return Err(e).context("Cannot reach the local client"),
     };
     check_peer(&stream, Duration::from_secs(2))?;
@@ -46,7 +46,7 @@ pub fn request(disconnect: bool) -> Result<String> {
         !response.is_empty() && response.len() <= 2048 && !response.chars().any(char::is_control),
         "Invalid control response."
     );
-    Ok(response)
+    Ok(Some(response))
 }
 
 fn reply<'a>(action: u8, status: &'a str, stop: &AtomicBool) -> &'a str {
@@ -130,12 +130,15 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let control = Control::start(Arc::clone(&stop)).unwrap();
         control.update("Paris (FR)".to_owned());
-        assert_eq!(request(false).unwrap(), "Paris (FR)");
+        assert_eq!(request(false).unwrap().as_deref(), Some("Paris (FR)"));
         assert!(!stop.load(Ordering::Relaxed));
-        assert_eq!(request(true).unwrap(), "Disconnect requested.");
+        assert_eq!(
+            request(true).unwrap().as_deref(),
+            Some("Disconnect requested.")
+        );
         assert!(stop.load(Ordering::Relaxed));
         drop(control);
-        assert_eq!(request(false).unwrap(), "Disconnected.");
+        assert_eq!(request(false).unwrap(), None);
     }
 
     #[test]

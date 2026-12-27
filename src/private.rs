@@ -57,6 +57,14 @@ impl PrivateDir {
         flock(&self.0, FlockOperation::LockExclusive).context("Cannot lock the directory.")
     }
 
+    pub fn try_lock(&self) -> Result<bool> {
+        match flock(&self.0, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(true),
+            Err(Errno::AGAIN) => Ok(false),
+            Err(error) => Err(error).context("Cannot acquire the TUN session lock."),
+        }
+    }
+
     pub fn read(&self, name: &str, limit: u64) -> Result<Option<Zeroizing<String>>> {
         let file = match openat(
             &self.0,

@@ -1,8 +1,10 @@
 [Unit]
 Description=DexGram VPN client
 Wants=network-online.target
-After=network-online.target
-StartLimitIntervalSec=5min
+Requires=dexgram-vpn-early.service
+After=network-online.target dexgram-vpn-early.service
+# Allow automatic retries every 30 seconds throughout a long outage.
+StartLimitIntervalSec=2min
 StartLimitBurst=5
 
 [Service]
@@ -15,12 +17,14 @@ StateDirectoryMode=0700
 UMask=0077
 StandardInput=null
 Restart=on-failure
-RestartPreventExitStatus=78
+RestartPreventExitStatus=77 78
 RestartSec=30s
 TimeoutStartSec=4min
 TimeoutStopSec=90s
 # Let the supervisor stop TrustTunnel and wait for route and DNS cleanup.
 KillMode=mixed
+# A restart must not reopen the network while the new process starts.
+RestartKillSignal=SIGUSR1
 LimitCORE=0
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -2,7 +2,7 @@ use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use dexgram_vpn::{Account, Server};
 use zeroize::Zeroizing;
 
@@ -41,6 +41,16 @@ pub enum Action {
     Status,
     /// Stop the current Linux user's connection.
     Disconnect,
+    /// Control persistent system-wide blocking outside a TUN session (root).
+    LockdownMode {
+        #[command(subcommand)]
+        command: Lockdown,
+    },
+    /// Inspect, test or release the system kill switch (root).
+    Firewall {
+        #[command(subcommand)]
+        command: Firewall,
+    },
     /// Run a persistent, non-interactive connection using the system profile.
     Service {
         /// Private service configuration file.
@@ -68,7 +78,48 @@ pub enum Action {
         /// Use a system-wide TUN interface. This changes routes and DNS.
         #[arg(long, conflicts_with = "port")]
         tun: bool,
+
+        /// Disable the system kill switch for this TUN session. Can expose your IP.
+        #[arg(long, requires = "tun", conflicts_with = "block_lan")]
+        no_killswitch: bool,
+
+        /// Block private and link-local destinations outside the tunnel.
+        #[arg(long, requires = "tun")]
+        block_lan: bool,
+
+        /// TrustTunnel DNS upstream (IP:port, tls://host or https://host/path). Repeatable.
+        #[arg(long, requires = "tun", value_name = "UPSTREAM")]
+        dns: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum Firewall {
+    /// Show the last policy installed in the kernel.
+    Status,
+    /// Check nftables support without changing the rules.
+    Check,
+    /// Remove stale rules after a failed TUN if lockdown is off.
+    Release,
+    /// Install boot protection before network setup.
+    #[command(hide = true)]
+    EarlyBoot,
+}
+
+#[derive(Subcommand)]
+pub enum Lockdown {
+    /// Show the effective machine-wide preference.
+    Get,
+    /// Override the system profile and apply immediately when idle.
+    Set { value: Switch },
+    /// Remove the override and use the system profile again.
+    Reset,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Args, Default)]
@@ -184,6 +235,15 @@ mod tests {
             "servers fr",
             "check FR",
             "connect --country FR --tun",
+            "connect FR --tun --block-lan --dns 1.1.1.1:53 --dns tls://dns.example",
+            "connect FR --tun --no-killswitch",
+            "firewall check",
+            "firewall status",
+            "firewall release",
+            "lockdown-mode get",
+            "lockdown-mode set on",
+            "lockdown-mode set off",
+            "lockdown-mode reset",
             "connect --city Paris --port 1081 --ipv4-only",
             "list --server vpn.example.org",
         ] {
@@ -199,6 +259,12 @@ mod tests {
             "service --account-id 1234",
             "connect FR --country IT",
             "connect --tun --port 8080",
+            "connect --no-killswitch",
+            "connect --block-lan",
+            "connect --dns 1.1.1.1:53",
+            "connect --tun --no-killswitch --block-lan",
+            "lockdown-mode set maybe",
+            "firewall flush",
             "check --port 0",
             "list abc",
             "connect --account-id 1234",

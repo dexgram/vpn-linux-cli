@@ -17,7 +17,8 @@ use rustix::process::{Pid, Signal, geteuid, kill_process};
 use crate::api::Access;
 use crate::config::{Mode, memory_file};
 use crate::diagnostic::Diagnostic;
-use crate::{Event, check_stop};
+use crate::firewall::Protection;
+use crate::{DnsSettings, Event, KillSwitch, check_stop};
 
 const CLIENT: &str = "trusttunnel_client";
 const POLL: Duration = Duration::from_millis(100);
@@ -58,8 +59,11 @@ fn find_client(explicit: Option<&Path>) -> Result<PathBuf> {
 pub struct Prepared {
     client: PathBuf,
     mode: Mode,
-    ipv4_only: bool,
+    pub(crate) ipv4_only: bool,
     port_guard: Option<TcpListener>,
+    killswitch: KillSwitch,
+    dns: DnsSettings,
+    preserve: Arc<AtomicBool>,
 }
 
 impl Prepared {
@@ -76,6 +80,7 @@ impl Prepared {
                     "TUN is unavailable on this machine. Check /dev/net/tun."
                 );
                 ensure!(geteuid().is_root(), "TUN mode requires root privileges.");
+                crate::firewall::check_interface()?;
                 (Mode::Tun, None)
             }
             Mode::Socks(port) | Mode::Check(port) => {
@@ -96,7 +101,35 @@ impl Prepared {
             mode,
             ipv4_only,
             port_guard,
+            killswitch: KillSwitch::default(),
+            dns: DnsSettings::default(),
+            preserve: Arc::default(),
         })
+    }
+
+    pub fn with_tun_settings(mut self, killswitch: KillSwitch, dns: DnsSettings) -> Result<Self> {
+        ensure!(
+            self.mode == Mode::Tun,
+            "System protection and DNS settings require TUN mode."
+        );
+        killswitch.validate()?;
+        dns.validate()?;
+        self.killswitch = killswitch;
+        self.dns = dns;
+        Ok(self)
+    }
+
+    pub fn protection(&self) -> Option<KillSwitch> {
+        (self.mode == Mode::Tun).then_some(self.killswitch)
+    }
+
+    pub fn uses_custom_dns(&self) -> bool {
+        !self.dns.upstreams.is_empty()
+    }
+
+    /// Set this flag before requesting a restart or aborting startup.
+    pub fn preserve_on_stop(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.preserve)
     }
 
     pub(crate) fn run(
@@ -105,19 +138,21 @@ impl Prepared {
         stop: &AtomicBool,
         probe: impl FnOnce(u16) -> Result<()>,
         mut notify: impl FnMut(Event<'_>),
+        mut protection: Option<&mut Protection>,
     ) -> Result<()> {
         let mut child = self.open(
             access,
             stop,
+            protection.as_deref_mut(),
             &mut notify,
             |client, file| Running::start(Command::new(client), file),
             gateway_tcp,
         )?;
-        let result = child.supervise(self.mode, stop, probe, &mut notify);
+        let result = child.supervise(self.mode, stop, protection, probe, &mut notify);
         child.shutdown()?;
         // The engine may report the reason just after the probe fails.
         // Both log readers have now finished processing its output.
-        if result.is_err() && !stop.load(Ordering::Relaxed) {
+        if result.is_err() && self.mode != Mode::Tun && !stop.load(Ordering::Relaxed) {
             if let Some(reason) = child.diagnostic.lock().unwrap().reason() {
                 bail!("TrustTunnel — {reason}.");
             }
@@ -134,18 +169,19 @@ impl Prepared {
         &mut self,
         mut access: Access,
         stop: &AtomicBool,
+        mut protection: Option<&mut Protection>,
         mut notify: impl FnMut(Event<'_>),
         mut start: impl FnMut(&Path, File) -> Result<Running>,
         mut tcp: impl FnMut(SocketAddr) -> &'static str,
     ) -> Result<Running> {
         loop {
             check_stop(stop)?;
-            let file = memory_file(&access, self.mode, self.ipv4_only)?;
+            let file = memory_file(&access, self.mode, self.ipv4_only, &self.dns.upstreams)?;
             notify(Event::Connecting(&access.server));
             // Release the port reserved during authentication.
             drop(self.port_guard.take());
             let mut child = start(&self.client, file)?;
-            let Err(error) = child.wait_connected(stop) else {
+            let Err(error) = child.wait_connected(stop, protection.as_deref_mut()) else {
                 return Ok(child);
             };
             child.shutdown()?;
@@ -272,12 +308,19 @@ impl Running {
         Ok(())
     }
 
-    fn wait_connected(&mut self, stop: &AtomicBool) -> Result<()> {
+    fn wait_connected(
+        &mut self,
+        stop: &AtomicBool,
+        mut protection: Option<&mut Protection>,
+    ) -> Result<()> {
         let start = Instant::now();
         // The official client starts vpn_connect asynchronously.
         // vpn_listen can open the port before VPN_SS_CONNECTED.
         while !stop.load(Ordering::Relaxed) {
             self.ensure_running()?;
+            if let Some(guard) = protection.as_deref_mut() {
+                guard.verify()?;
+            }
             if self.diagnostic.lock().unwrap().connected {
                 break;
             }
@@ -294,6 +337,7 @@ impl Running {
         &mut self,
         mode: Mode,
         stop: &AtomicBool,
+        mut protection: Option<&mut Protection>,
         probe: impl FnOnce(u16) -> Result<()>,
         mut notify: impl FnMut(Event<'_>),
     ) -> Result<()> {
@@ -313,9 +357,40 @@ impl Running {
                 return Ok(());
             }
         }
+        if let Some(guard) = protection.as_deref_mut() {
+            guard.link(true, stop)?;
+        }
+        check_stop(stop)?;
+        self.ensure_running()?;
         notify(Event::Connected(mode));
+        let mut connected = true;
+        let mut warned = false;
         while !stop.load(Ordering::Relaxed) {
             self.ensure_running()?;
+            if let Some(guard) = protection.as_deref_mut() {
+                guard.verify()?;
+            }
+            if mode == Mode::Tun {
+                let (online, dns_issue) = {
+                    let state = self.diagnostic.lock().unwrap();
+                    (state.connected, state.dns_issue)
+                };
+                if dns_issue && online && !warned {
+                    notify(Event::DnsWarning);
+                    warned = true;
+                }
+                if online != connected {
+                    if let Some(guard) = protection.as_deref_mut() {
+                        guard.link(online, stop)?;
+                    }
+                    notify(if online {
+                        Event::Connected(mode)
+                    } else {
+                        Event::Recovering
+                    });
+                    connected = online;
+                }
+            }
             thread::sleep(POLL);
         }
         Ok(())
@@ -354,7 +429,7 @@ mod tests {
     use crate::api::test_access;
 
     fn launch(script: &str) -> Running {
-        let file = memory_file(&test_access(), Mode::Socks(19876), false).unwrap();
+        let file = memory_file(&test_access(), Mode::Socks(19876), false, &[]).unwrap();
         launch_with(script, file)
     }
 
@@ -370,6 +445,9 @@ mod tests {
             mode,
             ipv4_only: false,
             port_guard: None,
+            killswitch: KillSwitch::default(),
+            dns: DnsSettings::default(),
+            preserve: Arc::default(),
         }
     }
 
@@ -414,6 +492,7 @@ mod tests {
             .open(
                 two_servers(),
                 &stop,
+                None,
                 |event| match event {
                     Event::Connecting(s) => cities.push(s.city.clone()),
                     Event::Gateway { ipv6, result } => {
@@ -460,6 +539,7 @@ mod tests {
             .supervise(
                 Mode::Check(19876),
                 &stop,
+                None,
                 |_| Ok(()),
                 |event| {
                     assert!(matches!(event, Event::Verifying(19876)));
@@ -479,6 +559,7 @@ mod tests {
             .open(
                 two_servers(),
                 &stop,
+                None,
                 |event| match event {
                     Event::Connecting(s) => order.push(s.domain.clone()),
                     Event::Retrying(_) => order.push("retry".into()),
@@ -499,6 +580,7 @@ mod tests {
             .supervise(
                 mode,
                 &stop,
+                None,
                 |port| {
                     assert_eq!(port, 19876);
                     calls += 1;
@@ -531,6 +613,7 @@ mod tests {
             .open(
                 two_servers(),
                 &AtomicBool::new(false),
+                None,
                 |_| {},
                 |_, file| Ok(launch_with(FAILED_PING, file)),
                 |addr| {
@@ -561,6 +644,7 @@ mod tests {
                 .open(
                     two_servers(),
                     &AtomicBool::new(false),
+                    None,
                     |event| assert!(matches!(event, Event::Connecting(_))),
                     |_, file| {
                         attempts += 1;
@@ -582,6 +666,7 @@ mod tests {
             .open(
                 two_servers(),
                 &stop,
+                None,
                 |event| {
                     if matches!(event, Event::Gateway { .. }) {
                         stop.store(true, Ordering::Relaxed);
@@ -603,8 +688,12 @@ mod tests {
     fn official_client_parses_memory_file() {
         let path = env::var_os("TRUSTTUNNEL_TEST_CLIENT").map(PathBuf::from);
         let client = find_client(path.as_deref()).unwrap();
-        for mode in [Mode::Check(19876), Mode::Tun] {
-            let file = memory_file(&test_access(), mode, false).unwrap();
+        for (mode, dns) in [
+            (Mode::Check(19876), vec![]),
+            (Mode::Tun, vec![]),
+            (Mode::Tun, vec!["tls://dns.example".into()]),
+        ] {
+            let file = memory_file(&test_access(), mode, false, &dns).unwrap();
             let result = Command::new(&client)
                 .args(["--export-deeplink", "--config", "/proc/self/fd/0"])
                 .stdin(file)
@@ -621,13 +710,14 @@ mod tests {
     #[test]
     fn check_uses_the_expected_proxy_and_stops_the_process() {
         let mut child = launch(READY);
-        child.wait_connected(&AtomicBool::new(false)).unwrap();
+        child.wait_connected(&AtomicBool::new(false), None).unwrap();
         let mut called = false;
         let verifying = AtomicBool::new(false);
         child
             .supervise(
                 Mode::Check(19876),
                 &AtomicBool::new(false),
+                None,
                 |port| {
                     assert_eq!(port, 19876);
                     assert!(verifying.load(Ordering::Relaxed));
@@ -648,11 +738,12 @@ mod tests {
     #[test]
     fn connected_message_is_insufficient_when_proxy_fails() {
         let mut child = launch(READY);
-        child.wait_connected(&AtomicBool::new(false)).unwrap();
+        child.wait_connected(&AtomicBool::new(false), None).unwrap();
         let error = child
             .supervise(
                 Mode::Check(19876),
                 &AtomicBool::new(false),
+                None,
                 |_| bail!("probe failed"),
                 |event| assert!(matches!(event, Event::Verifying(19876))),
             )
@@ -687,7 +778,9 @@ mod tests {
             ("", "unexpected"),
         ] {
             let mut child = launch(&format!("echo '{line} private-password'; exit 0"));
-            let error = child.wait_connected(&AtomicBool::new(false)).unwrap_err();
+            let error = child
+                .wait_connected(&AtomicBool::new(false), None)
+                .unwrap_err();
             let msg = format!("{error:#}");
             assert!(msg.contains(reason), "{msg}");
             assert!(!msg.contains("private-password"));
@@ -715,6 +808,7 @@ mod tests {
             .open(
                 test_access(),
                 &stop,
+                None,
                 |event| assert!(matches!(event, Event::Connecting(_))),
                 |_, mut file| {
                     use std::io::Seek;
@@ -746,6 +840,7 @@ mod tests {
             .supervise(
                 config.mode,
                 &stop,
+                None,
                 |_| panic!("TUN must not run a SOCKS check"),
                 |event| {
                     assert!(matches!(event, Event::Connected(Mode::Tun)));
@@ -760,14 +855,59 @@ mod tests {
     }
 
     #[test]
+    fn tun_reports_dns_issues_and_recovers_without_a_second_probe() {
+        let mut child = launch(
+            "echo 'System DNS servers are not set' >&2; echo 'Successfully connected to endpoint' >&2; exec sleep 4",
+        );
+        let stop = AtomicBool::new(false);
+        child.wait_connected(&stop, None).unwrap();
+        let state = Arc::clone(&child.diagnostic);
+        let mut events = Vec::new();
+        child
+            .supervise(
+                Mode::Tun,
+                &stop,
+                None,
+                |_| panic!("unexpected proxy check"),
+                |event| match event {
+                    Event::Connected(Mode::Tun) => {
+                        if !events.is_empty() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        events.push("connected");
+                    }
+                    Event::DnsWarning => {
+                        events.push("dns");
+                        state
+                            .lock()
+                            .unwrap()
+                            .observe("Waiting recovery: network change");
+                    }
+                    Event::Recovering => {
+                        events.push("recovering");
+                        state
+                            .lock()
+                            .unwrap()
+                            .observe("Successfully connected to endpoint");
+                    }
+                    _ => panic!("unexpected TUN event"),
+                },
+            )
+            .unwrap();
+        child.shutdown().unwrap();
+        assert_eq!(events, ["connected", "dns", "recovering", "connected"]);
+    }
+
+    #[test]
     fn connect_ends_on_stop_signal() {
         let mut child = launch(READY);
-        child.wait_connected(&AtomicBool::new(false)).unwrap();
+        child.wait_connected(&AtomicBool::new(false), None).unwrap();
         let stop = AtomicBool::new(false);
         child
             .supervise(
                 Mode::Socks(19876),
                 &stop,
+                None,
                 |_| Ok(()),
                 |event| {
                     if matches!(event, Event::Connected(Mode::Socks(19876))) {

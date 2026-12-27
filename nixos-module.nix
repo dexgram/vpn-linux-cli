@@ -11,7 +11,7 @@ in
       type = lib.types.package;
       default = import ./default.nix { inherit pkgs; };
       defaultText = lib.literalExpression "import ./default.nix { inherit pkgs; }";
-      description = "DexGram VPN package including the systemd unit.";
+      description = "DexGram VPN package including the connection and early firewall units.";
     };
 
     autoStart = lib.mkOption {
@@ -22,6 +22,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    warnings = lib.optional
+      (config.networking.nftables.enable && (config.networking.nftables.flushRuleset or false))
+      "A full nftables ruleset flush removes the DexGram kill switch. Use table-scoped updates and verify firewall reloads.";
+
     # Never evaluate account credentials through Nix. The service reads the
     # private /etc/dexgram-vpn/config.toml file at runtime.
     environment.systemPackages = [ cfg.package ];

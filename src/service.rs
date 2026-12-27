@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::catalog::{valid_country, valid_domain};
 use crate::private::PrivateDir;
-use crate::{Account, Mode, Selection};
+use crate::{Account, DnsSettings, KillSwitch, Mode, Selection};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +28,8 @@ struct Settings {
     port: Option<u16>,
     #[serde(default)]
     ipv4_only: bool,
+    killswitch: Option<KillSwitch>,
+    dns: Option<DnsSettings>,
 }
 
 pub struct ServiceConfig {
@@ -35,6 +37,8 @@ pub struct ServiceConfig {
     pub selection: Selection,
     pub mode: Mode,
     pub ipv4_only: bool,
+    pub killswitch: KillSwitch,
+    pub dns: DnsSettings,
 }
 
 impl ServiceConfig {
@@ -83,6 +87,10 @@ impl ServiceConfig {
                 Mode::Tun
             }
             Listener::Socks => {
+                ensure!(
+                    settings.killswitch.is_none() && settings.dns.is_none(),
+                    "The killswitch and dns sections require TUN mode."
+                );
                 let port = settings.port.unwrap_or(1080);
                 ensure!(port != 0, "port must be between 1 and 65535.");
                 Mode::Socks(port)
@@ -103,9 +111,15 @@ impl ServiceConfig {
                 "server must be a domain from the catalog."
             );
         }
+        let killswitch = settings.killswitch.unwrap_or_default();
+        let dns = settings.dns.unwrap_or_default();
+        killswitch.validate()?;
+        dns.validate()?;
         Ok(Self {
             account,
             mode,
+            killswitch,
+            dns,
             selection: Selection {
                 country: settings.country,
                 city: settings.city,
@@ -152,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn existing_tun_profiles_enable_the_firewall_and_keep_native_dns() {
+        let base = format!("account_id = '{ACCOUNT}'\nmode = 'tun'\n");
+        let config = ServiceConfig::parse(&base).unwrap();
+        assert!(config.killswitch.enabled && config.killswitch.allow_lan);
+        assert!(!config.killswitch.lockdown);
+        assert!(config.dns.upstreams.is_empty());
+        let settings = "[killswitch]\nlockdown = true\nallow_lan = false\n[dns]\nupstreams = ['tls://dns.example','192.0.2.1:53']";
+        let config = ServiceConfig::parse(&format!("{base}{settings}")).unwrap();
+        assert!(config.killswitch.enabled && config.killswitch.lockdown);
+        assert!(!config.killswitch.allow_lan);
+        assert_eq!(config.dns.upstreams.len(), 2);
+    }
+
+    #[test]
     fn malformed_incompatible_or_unsafe_settings_fail_without_echoing_input() {
         for options in [
             "",
@@ -166,6 +194,13 @@ mod tests {
             "mode = 'tun'\nclient = '/tmp/other'",
             "mode = 'tun'\nipv4_only = 1",
             "mode = 'tun'\naccount_id = 'duplicate'",
+            "mode = 'tun'\n[killswitch]\nenabled = false\nlockdown = true",
+            "mode = 'tun'\n[killswitch]\nallow_lan = 'false'",
+            "mode = 'tun'\n[killswitch]\nextra = true",
+            "mode = 'socks'\n[killswitch]\nlockdown = true",
+            "mode = 'socks'\n[dns]\nupstreams = []",
+            "mode = 'tun'\n[dns]\nupstream = '192.0.2.1:53'",
+            "mode = 'tun'\n[dns]\nupstreams = ['https://user:other.invalid@dns.example/']",
         ] {
             let text = format!("account_id = '{ACCOUNT}'\n{options}");
             let err = ServiceConfig::parse(&text).err().unwrap();

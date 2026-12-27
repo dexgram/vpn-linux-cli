@@ -6,9 +6,9 @@ running as a [systemd service](docs/systemd.md). The official
 [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient) runs
 the tunnel.
 
-**Tested on NixOS.** Debian, Ubuntu and Red Hat Enterprise Linux support and
-packages will follow. The new systemd integration still needs a live NixOS
-test.
+**The original CLI has been tested on NixOS.** The new system firewall and
+systemd boot sequence still need live validation. Debian, Ubuntu and Red Hat
+Enterprise Linux testing and packages will follow.
 
 ## Quick start on NixOS
 
@@ -99,18 +99,36 @@ disable this fallback.
 
 ## Route system traffic
 
-**TUN mode changes system routes and DNS and can interrupt SSH.** Test the proxy
-first and use a local console. The engine requires root, `/dev/net/tun` and
-the `ip` command. Use a trusted build.
+**Use a local console.** TUN mode changes routes, DNS and firewall rules.
+It can disconnect SSH and block container traffic. Test the proxy first.
+The default TUN setup requires root, `/dev/net/tun`, `ip` and `nft` with
+JSON support. The Nix build supplies the tools. The first command checks the
+firewall without applying rules.
 
 ```sh
+sudo ./result/bin/dexgram-vpn firewall check
 sudo ./result/bin/dexgram-vpn connect FR --tun
 ```
 
-Use `sudo ./result/bin/dexgram-vpn status` or
-`sudo ./result/bin/dexgram-vpn disconnect` in another terminal. TUN readiness
-means the engine reported a connection. Check routing and DNS independently
-if you rely on the VPN for all traffic.
+The system kill switch starts before API authentication. It blocks direct
+Internet access across failures and route changes. Private LAN access is
+allowed by default. Add `--block-lan` to restrict it. The SOCKS5 proxy and
+`check` never install system rules.
+
+Use the following commands in another terminal.
+
+```sh
+sudo ./result/bin/dexgram-vpn status
+sudo ./result/bin/dexgram-vpn firewall status
+sudo ./result/bin/dexgram-vpn disconnect
+```
+
+A clean disconnect releases the firewall unless lockdown is on. **After a
+failed connection, Internet access can stay blocked.** Reconnect or run
+`sudo ./result/bin/dexgram-vpn firewall release` when no TUN is running.
+Use `lockdown-mode set on` to keep blocking even after disconnect.
+See the [firewall and DNS guide](docs/firewall.md) for exceptions, boot
+protection, DNS selection, lockdown recovery and isolated tests.
 
 For unattended use, follow the [systemd and NixOS guide](docs/systemd.md).
 The service reads `/etc/dexgram-vpn/config.toml` and keeps a separate,

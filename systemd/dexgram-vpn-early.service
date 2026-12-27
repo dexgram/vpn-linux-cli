@@ -1,0 +1,22 @@
+[Unit]
+Description=Apply DexGram VPN boot protection
+DefaultDependencies=no
+Wants=network-pre.target
+After=local-fs.target systemd-modules-load.service nftables.service firewall.service firewalld.service
+Before=network-pre.target dexgram-vpn.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/dexgram-vpn firewall early-boot
+RemainAfterExit=yes
+StateDirectory=dexgram-vpn
+StateDirectoryMode=0700
+UMask=0077
+StandardInput=null
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

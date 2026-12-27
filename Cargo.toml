@@ -10,8 +10,12 @@ publish = false
 include = [
     "/src/**/*.rs", "/tests/**/*.rs", "/Cargo.lock", "/README.md", "/LICENSE",
     "/docs/*.md", "/*.nix", "/scripts/fetch-engine", "/examples/config.toml.example",
-    "/systemd/dexgram-vpn.service",
+    "/systemd/*.service", "/tests/*.nix",
 ]
+
+[features]
+# Opt in to the isolated kernel packet test. No effect on the CLI.
+netns-test = []
 
 [dependencies]
 anyhow = "1"

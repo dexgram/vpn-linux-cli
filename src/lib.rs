@@ -7,6 +7,8 @@ mod catalog;
 mod config;
 mod device;
 mod diagnostic;
+mod dns;
+pub mod firewall;
 mod private;
 mod profile;
 mod service;
@@ -17,11 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Result, ensure};
 use zeroize::Zeroizing;
 
-pub use api::Backend as Client;
 use api::Session;
+pub use api::{AccountRejected, Backend as Client};
 pub use catalog::{Selection, Server};
 pub use config::Mode;
 pub use device::DeviceFingerprint;
+pub use dns::DnsSettings;
+pub use firewall::KillSwitch;
 pub use profile::Storage;
 pub use service::ServiceConfig;
 pub use tunnel::Prepared;
@@ -31,6 +35,8 @@ pub enum Event<'a> {
     Retrying(&'a str),
     Gateway { ipv6: bool, result: &'static str },
     Verifying(u16),
+    Recovering,
+    DnsWarning,
     Connected(Mode),
     Checked,
 }
@@ -106,15 +112,33 @@ impl Client {
         notify: impl FnMut(Event<'_>),
     ) -> Result<()> {
         check_stop(stop)?;
-        let session = Session::login(self, &account.0)?;
-        drop(account);
-        check_stop(stop)?;
-        let catalog = session.catalog(selection)?;
-        check_stop(stop)?;
-        let access = session.provision(catalog, device)?;
-        drop(session);
-        check_stop(stop)?;
-        prepared.run(access, stop, |port| self.check_proxy(port), notify)
+        let preserve = prepared.preserve_on_stop();
+        firewall::with_protection(prepared.protection(), stop, &preserve, |mut guard| {
+            let backend = guard
+                .as_deref_mut()
+                .map(|guard| self.protected(guard, prepared.ipv4_only))
+                .transpose()?;
+            check_stop(stop)?;
+            let session = Session::login(backend.as_ref().unwrap_or(self), &account.0)?;
+            drop(account);
+            check_stop(stop)?;
+            if let Some(guard) = guard.as_deref_mut() {
+                guard.verify()?;
+            }
+            let catalog = session.catalog(selection)?;
+            check_stop(stop)?;
+            if let Some(guard) = guard.as_deref_mut() {
+                guard.verify()?;
+            }
+            let access = session.provision(catalog, device)?;
+            drop(session);
+            drop(backend);
+            check_stop(stop)?;
+            if let Some(guard) = guard.as_deref_mut() {
+                guard.connecting(access.server.sockets(prepared.ipv4_only).collect())?;
+            }
+            prepared.run(access, stop, |port| self.check_proxy(port), notify, guard)
+        })
     }
 }
 

@@ -28,6 +28,8 @@ fn binary_name_and_commands() {
         "status",
         "disconnect",
         "service",
+        "lockdown-mode",
+        "firewall",
     ] {
         let output = client().args([action, "--help"]).output().unwrap();
         assert!(output.status.success());
@@ -225,6 +227,17 @@ fn service_check_is_private_offline_and_independent_of_personal_settings() {
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("built-in API"));
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), profile);
+    let protected = format!(
+        "{profile}[killswitch]\nallow_lan=false\nlockdown=true\n[dns]\nupstreams=['tls://dns.example']"
+    );
+    fs::write(&path, &protected).unwrap();
+    assert!(run(&check).status.success());
+    fs::write(
+        &path,
+        protected.replace("lockdown=true", "lockdown=true\nenabled=false"),
+    )
+    .unwrap();
+    assert_eq!(run(&check).status.code(), Some(78));
     fs::write(&path, "account_id = '0123456789012345").unwrap();
     let malformed = run(&check);
     assert_eq!(malformed.status.code(), Some(78));

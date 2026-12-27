@@ -5,6 +5,7 @@
 #[derive(Default)]
 pub(crate) struct Diagnostic {
     pub connected: bool,
+    pub dns_issue: bool,
     reached: bool,
     ping_failed: bool,
     failure: Option<&'static str>,
@@ -17,9 +18,16 @@ pub(crate) struct Diagnostic {
 impl Diagnostic {
     pub fn observe(&mut self, line: &str) {
         let lower = line.to_ascii_lowercase();
+        if lower.contains("system dns servers are not set")
+            || lower.contains("can't get the list of system dns servers set")
+            || lower.contains("can't enable dns leak protection settings")
+        {
+            self.dns_issue = true;
+        }
         if lower.contains("successfully connected to endpoint") {
             *self = Self {
                 connected: true,
+                dns_issue: self.dns_issue,
                 reached: true,
                 ..Self::default()
             };

@@ -1,5 +1,6 @@
 mod cli;
 mod control;
+mod firewall_cli;
 mod identity;
 mod systemd;
 
@@ -12,11 +13,12 @@ use std::sync::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
 use cli::{Action, Cli};
 use dexgram_vpn::{
-    Account, Client, DeviceFingerprint, Event, Mode, Prepared, Selection, ServiceConfig, Storage,
+    Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, Selection,
+    ServiceConfig, Storage,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,10 @@ fn report(event: Event<'_>, run_mode: RunMode) {
         Event::Verifying(port) => eprintln!(
             "TrustTunnel confirmed the connection. Checking /health over SOCKS5 on 127.0.0.1:{port}…"
         ),
+        Event::Recovering => eprintln!("TrustTunnel lost the connection. Waiting for recovery…"),
+        Event::DnsWarning => eprintln!(
+            "Warning — TrustTunnel could not confirm the system DNS settings. Check 'resolvectl status dexgram0'."
+        ),
         Event::Connected(mode) => {
             if let Mode::Socks(port) = mode {
                 println!("Proxy connected  socks5h://127.0.0.1:{port}");
@@ -87,8 +93,10 @@ fn run(args: Cli) -> Result<()> {
         },
     )
     .context("Cannot disable core dumps.")?;
-    let (opts, mode, run_mode) = match args.action {
+    let (opts, mode, run_mode, tun_settings) = match args.action {
         Action::InternalDeviceId => return identity::send_to_parent(),
+        Action::Firewall { command } => return firewall_cli::manage(command),
+        Action::LockdownMode { command } => return firewall_cli::lockdown(command),
         Action::InternalAccount { origin } => return Account::send_saved_to_parent(&origin),
         Action::Login { file } => {
             identity::manage_as_caller()?;
@@ -116,10 +124,17 @@ fn run(args: Cli) -> Result<()> {
             return Ok(());
         }
         Action::Status | Action::Disconnect => {
-            println!(
-                "{}",
-                control::request(matches!(args.action, Action::Disconnect))?
-            );
+            let disconnect = matches!(args.action, Action::Disconnect);
+            if let Some(message) = control::request(disconnect)? {
+                println!("{message}");
+            } else {
+                println!("Disconnected.");
+                if geteuid().is_root() {
+                    if let Ok(Some(label)) = dexgram_vpn::firewall::status() {
+                        println!("DexGram firewall rules remain installed (last policy: {label}).");
+                    }
+                }
+            }
             return Ok(());
         }
         Action::Service {
@@ -142,7 +157,10 @@ fn run(args: Cli) -> Result<()> {
                 client.is_default_origin(),
                 "The service only uses the built-in API. Unset DEXGRAM_BACKEND_URL."
             );
-            let tunnel = Prepared::new(None, settings.mode, settings.ipv4_only)?;
+            let mut tunnel = Prepared::new(None, settings.mode, settings.ipv4_only)?;
+            if settings.mode == Mode::Tun {
+                tunnel = tunnel.with_tun_settings(settings.killswitch, settings.dns)?;
+            }
             return connect(
                 client,
                 settings.account,
@@ -158,19 +176,27 @@ fn run(args: Cli) -> Result<()> {
         }
         Action::Check(opts) => {
             let mode = Mode::Check(opts.port.unwrap_or(0));
-            (opts, mode, RunMode::Check)
+            (opts, mode, RunMode::Check, None)
         }
-        Action::Connect { tunnel: opts, tun } => {
-            let mode = if tun {
-                Mode::Tun
+        Action::Connect {
+            tunnel: opts,
+            tun,
+            no_killswitch,
+            block_lan,
+            dns,
+        } => {
+            let (mode, settings) = if tun {
+                let policy = firewall_cli::interactive(no_killswitch, block_lan)?;
+                (Mode::Tun, Some((policy, DnsSettings { upstreams: dns })))
             } else {
-                Mode::Socks(opts.port.unwrap_or(1080))
+                (Mode::Socks(opts.port.unwrap_or(1080)), None)
             };
-            (opts, mode, RunMode::Interactive)
+            (opts, mode, RunMode::Interactive, settings)
         }
     };
-    let tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
-    if mode == Mode::Tun {
+    let mut tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
+    if let Some((killswitch, dns)) = tun_settings {
+        tunnel = tunnel.with_tun_settings(killswitch, dns)?;
         eprintln!("TUN mode will change system routes and DNS.");
     }
     let client = interactive_client()?;
@@ -186,14 +212,50 @@ fn connect(
     run_mode: RunMode,
 ) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
+    let preserve = tunnel.preserve_on_stop();
+    for signal in [SIGHUP, SIGUSR1] {
+        signal_hook::flag::register(signal, Arc::clone(&preserve))?;
+    }
+    for signal in [SIGINT, SIGTERM, SIGHUP, SIGUSR1] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
+    let protection = tunnel.protection();
+    if let Some(policy) = protection {
+        if policy.enabled {
+            eprintln!(
+                "Enabling system kill switch. On failure, reconnect or run 'sudo dexgram-vpn firewall release'."
+            );
+        } else {
+            eprintln!(
+                "Warning — the system kill switch is disabled. Your public IP and DNS traffic may be exposed."
+            );
+        }
     }
     let control = (run_mode != RunMode::Check)
         .then(|| control::Control::start(Arc::clone(&stop)))
         .transpose()?;
     let mut location = String::new();
     let mut readiness = Ok(());
+    let mut ready = false;
+    let mut dns_issue = false;
+    let dns = if tunnel.uses_custom_dns() {
+        "custom"
+    } else {
+        "TrustTunnel default"
+    };
+    let tun_status = |location: &str, issue: bool| {
+        let switch = if protection.is_some_and(|p| p.enabled) {
+            "on"
+        } else {
+            "off"
+        };
+        let warning = if issue {
+            " (system DNS setup unconfirmed)"
+        } else {
+            ""
+        };
+        format!("Connected to {location} · TUN · system kill switch {switch} · DNS {dns}{warning}")
+    };
     let device = if run_mode == RunMode::Service {
         DeviceFingerprint::load_system
     } else {
@@ -209,18 +271,26 @@ fn connect(
                 Event::Verifying(_) => {
                     channel.update(format!("Verifying traffic through {location}…"));
                 }
+                Event::Recovering => channel.update(format!("Reconnecting to {location}…")),
+                Event::DnsWarning => {
+                    dns_issue = true;
+                    channel.update(tun_status(&location, true));
+                }
                 Event::Connected(mode) => {
-                    let source = match mode {
-                        Mode::Socks(port) => format!("socks5h://127.0.0.1:{port}"),
-                        _ => "TUN".into(),
-                    };
-                    channel.update(format!("Connected to {location} · {source}"));
-                    if run_mode == RunMode::Service {
+                    channel.update(match mode {
+                        Mode::Socks(port) => {
+                            format!("Connected to {location} · socks5h://127.0.0.1:{port}")
+                        }
+                        _ => tun_status(&location, dns_issue),
+                    });
+                    if run_mode == RunMode::Service && !ready {
                         readiness = systemd::ready();
                         if readiness.is_err() {
+                            preserve.store(true, Ordering::Relaxed);
                             stop.store(true, Ordering::Relaxed);
                             return;
                         }
+                        ready = true;
                     }
                 }
                 Event::Checked | Event::Retrying(_) | Event::Gateway { .. } => {}
@@ -239,15 +309,18 @@ fn main() -> ExitCode {
         // A disconnect during startup must not trigger Restart=on-failure.
         Err(error) if service && error.is::<dexgram_vpn::StopRequested>() => ExitCode::SUCCESS,
         Err(error) => {
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+            if !service
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
             {
                 return ExitCode::SUCCESS;
             }
             eprintln!("Error — {error:#}");
             if error.is::<systemd::ConfigError>() {
                 ExitCode::from(78)
+            } else if service && error.is::<dexgram_vpn::AccountRejected>() {
+                ExitCode::from(77)
             } else {
                 ExitCode::FAILURE
             }

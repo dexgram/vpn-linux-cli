@@ -37,14 +37,22 @@ struct Endpoint<'a> {
     upstream_protocol: &'static str,
     skip_verification: bool,
     has_ipv6: bool,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    dns_upstreams: &'a [String],
 }
 
-fn settings(access: &Access, mode: Mode, ipv4_only: bool) -> Result<Zeroizing<String>> {
+fn settings(
+    access: &Access,
+    mode: Mode,
+    ipv4_only: bool,
+    dns: &[String],
+) -> Result<Zeroizing<String>> {
     let listener = match mode {
         Mode::Socks(port) | Mode::Check(port) => {
             json!({"socks": {"address": format!("127.0.0.1:{port}")}})
         }
         Mode::Tun => json!({"tun": {
+            "device_name": crate::firewall::INTERFACE,
             "included_routes": ["0.0.0.0/0", "2000::/3"],
             "excluded_routes": [
                 "0.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -72,6 +80,7 @@ fn settings(access: &Access, mode: Mode, ipv4_only: bool) -> Result<Zeroizing<St
             upstream_protocol: "http2",
             skip_verification: false,
             has_ipv6: true,
+            dns_upstreams: if mode == Mode::Tun { dns } else { &[] },
         },
         listener,
     };
@@ -80,7 +89,7 @@ fn settings(access: &Access, mode: Mode, ipv4_only: bool) -> Result<Zeroizing<St
         .map_err(|_| anyhow::anyhow!("Cannot generate the TrustTunnel configuration."))
 }
 
-pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool) -> Result<File> {
+pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool, dns: &[String]) -> Result<File> {
     let fd = memfd_create(
         "dexgram-vpn",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -88,7 +97,7 @@ pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool) -> Result<File>
     .context("The kernel must allow memfd_create for in-memory configuration.")?;
     let mut file = File::from(fd);
     file.set_permissions(Permissions::from_mode(0o600))?;
-    file.write_all(settings(access, mode, ipv4_only)?.as_bytes())?;
+    file.write_all(settings(access, mode, ipv4_only, dns)?.as_bytes())?;
     file.rewind()?;
     fcntl_add_seals(
         &file,
@@ -106,7 +115,7 @@ mod tests {
     #[test]
     fn socks_configuration_is_private_and_escaped() {
         let access = test_access();
-        let mut file = memory_file(&access, Mode::Socks(19876), false).unwrap();
+        let mut file = memory_file(&access, Mode::Socks(19876), false, &[]).unwrap();
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert!(file.write_all(b"mutation").is_err());
         let mut text = String::new();
@@ -128,6 +137,7 @@ mod tests {
             Some(access.credentials.password.as_str())
         );
         assert!(endpoint.get("hash").is_none());
+        assert!(endpoint.get("dns_upstreams").is_none());
         assert_eq!(
             doc["listener"]["socks"]["address"].as_str(),
             Some("127.0.0.1:19876")
@@ -137,7 +147,7 @@ mod tests {
 
     #[test]
     fn only_a_short_check_collects_detailed_engine_events() {
-        let text = settings(&test_access(), Mode::Check(19876), true).unwrap();
+        let text = settings(&test_access(), Mode::Check(19876), true, &[]).unwrap();
         let doc = text.parse::<toml::Table>().unwrap();
         assert_eq!(doc["loglevel"].as_str(), Some("debug"));
         assert_eq!(doc["endpoint"]["skip_verification"].as_bool(), Some(false));
@@ -146,10 +156,21 @@ mod tests {
 
     #[test]
     fn tun_and_ipv4_only_are_independent() {
-        let text = settings(&test_access(), Mode::Tun, true).unwrap();
+        let text = settings(
+            &test_access(),
+            Mode::Tun,
+            true,
+            &["tls://dns.example".into()],
+        )
+        .unwrap();
         let doc = text.parse::<toml::Table>().unwrap();
         assert!(doc["listener"].get("socks").is_none());
         let tun = &doc["listener"]["tun"];
+        assert_eq!(tun["device_name"].as_str(), Some("dexgram0"));
+        assert_eq!(
+            doc["endpoint"]["dns_upstreams"][0].as_str(),
+            Some("tls://dns.example")
+        );
         assert_eq!(tun["change_system_dns"].as_bool(), Some(true));
         assert_eq!(tun["included_routes"].as_array().unwrap().len(), 2);
         assert_eq!(doc["endpoint"]["addresses"].as_array().unwrap().len(), 1);

@@ -1,0 +1,230 @@
+//! Exercise the real session and preference locks with a simulated kernel.
+use std::cell::{Cell, RefCell};
+
+use serde_json::json;
+
+use super::*;
+use crate::device::tests::StateDir;
+
+struct Host {
+    persistent: StateDir,
+    runtime: StateDir,
+    rules: RefCell<Option<String>>,
+    reject: Cell<bool>,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            persistent: StateDir::new(),
+            runtime: StateDir::new(),
+            rules: RefCell::default(),
+            reject: Cell::new(false),
+        }
+    }
+
+    fn lock(&self) -> Result<State> {
+        State::open(self.persistent.base(), self.runtime.base())
+    }
+
+    fn session(
+        &self,
+        stop: &AtomicBool,
+        preserve: bool,
+        run: impl FnOnce(&mut Protection<&Host>) -> Result<()>,
+    ) -> Result<()> {
+        tun_session(
+            KillSwitch::default(),
+            stop,
+            &AtomicBool::new(preserve),
+            || self.lock(),
+            || Ok(Firewall(self)),
+            |guard| run(guard.unwrap()),
+        )
+    }
+
+    fn phase(&self) -> Option<String> {
+        Firewall(self).inspect().unwrap().map(|s| s.label)
+    }
+
+    fn set(&self, value: bool) {
+        update_lockdown(
+            self.lock().unwrap(),
+            Firewall(self),
+            KillSwitch::default(),
+            Some(value),
+        )
+        .unwrap();
+    }
+}
+
+impl Runner for &Host {
+    fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
+        let mut objects = Vec::new();
+        match args {
+            ["-f", "-"] => {
+                ensure!(!self.reject.replace(false), "simulated failure");
+                let batch = input.unwrap();
+                *self.rules.borrow_mut() =
+                    batch.contains("create table").then(|| batch.to_string());
+            }
+            ["-j", "list", "tables"] => {
+                if self.rules.borrow().is_some() {
+                    objects.push(json!({"table":{"name":"dexgram_vpn", "family":"inet"}}));
+                }
+            }
+            ["-j", "-n", "list", "table", "inet", "dexgram_vpn"] => {
+                let current = self.rules.borrow();
+                let batch = current.as_ref().context("missing table")?;
+                for line in batch.lines() {
+                    let words: Vec<_> = line.split_whitespace().collect();
+                    if line.starts_with("add chain") {
+                        let name = words[4];
+                        if words.len() == 5 {
+                            objects.push(json!({"chain":{"name":name}}));
+                        } else {
+                            objects.push(json!({"chain":{"name":name,"hook":name,"type":"filter","policy":"drop"}}));
+                        }
+                    } else if line.starts_with("add rule") {
+                        objects.push(json!({"rule":{"chain":words[4],"expr":line}}));
+                    }
+                }
+            }
+            _ => panic!("unexpected command"),
+        }
+        Ok(serde_json::to_vec(&json!({"nftables": objects}))?)
+    }
+}
+
+#[test]
+fn setup_fails_before_network_or_credentials_when_protection_is_unavailable() {
+    let host = Host::new();
+    host.reject.set(true);
+    let result = host.session(&AtomicBool::new(false), false, |_| {
+        panic!("unexpected login")
+    });
+    assert!(result.is_err());
+    assert!(host.phase().is_none());
+}
+
+#[test]
+fn exceptions_rotate_and_an_engine_error_returns_to_blocked() {
+    let host = Host::new();
+    let result = host.session(&AtomicBool::new(false), false, |guard| {
+        assert_eq!(host.phase().as_deref(), Some("blocked"));
+        guard.bootstrap(&["192.0.2.1:443".parse()?])?;
+        assert_eq!(host.phase().as_deref(), Some("bootstrap"));
+        guard.api(&["192.0.2.2:443".parse()?])?;
+        assert!(!host.rules.borrow().as_ref().unwrap().contains("192.0.2.1"));
+        guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+        assert!(!host.rules.borrow().as_ref().unwrap().contains("192.0.2.2"));
+        assert!(
+            host.session(&AtomicBool::new(false), false, |_| panic!(
+                "concurrent login"
+            ))
+            .is_err()
+        );
+        anyhow::bail!("engine failed")
+    });
+    assert!(format!("{:#}", result.unwrap_err()).contains("firewall release"));
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    assert!(!host.rules.borrow().as_ref().unwrap().contains("skuid"));
+}
+
+#[test]
+fn lockdown_changes_never_remove_live_rules_and_apply_on_clean_stop() {
+    let host = Host::new();
+    for enabled in [true, false] {
+        let stop = AtomicBool::new(false);
+        host.session(&stop, false, |guard| {
+            guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+            host.set(enabled);
+            assert_eq!(host.phase().as_deref(), Some("connecting"));
+            stop.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(host.phase().as_deref(), enabled.then_some("blocked"));
+    }
+    host.set(true);
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    host.set(false);
+    assert!(host.phase().is_none());
+}
+
+#[test]
+fn a_restart_or_external_flush_never_requests_a_clean_release() {
+    let host = Host::new();
+    let stop = AtomicBool::new(false);
+    host.session(&stop, true, |_| {
+        stop.store(true, Ordering::Relaxed);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    let result = host.session(&AtomicBool::new(false), false, |guard| {
+        host.rules.replace(None);
+        guard.checked -= Duration::from_secs(3);
+        guard.verify()
+    });
+    assert!(format!("{:#}", result.unwrap_err()).contains("integrity"));
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+}
+
+#[test]
+fn a_disabled_session_cannot_bypass_a_saved_lockdown() {
+    let host = Host::new();
+    host.set(true);
+    let stop = AtomicBool::new(false);
+    let result = tun_session(
+        KillSwitch {
+            enabled: false,
+            ..KillSwitch::default()
+        },
+        &stop,
+        &stop,
+        || host.lock(),
+        || Ok(Firewall(&host)),
+        |_| panic!("lockdown bypass"),
+    );
+    assert!(result.is_err());
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+}
+
+#[test]
+fn boot_blocks_before_a_tun_or_for_a_saved_lockdown_only() {
+    let host = Host::new();
+    let boot = |tun| restore_on_boot(host.lock().unwrap(), tun, || Ok(Firewall(&host)));
+    boot(None).unwrap();
+    assert!(host.phase().is_none());
+    boot(Some(KillSwitch::default())).unwrap();
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    host.set(false);
+    boot(None).unwrap();
+    assert!(host.phase().is_none());
+    host.set(true);
+    host.rules.replace(None); // reboot
+    boot(None).unwrap();
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+}
+
+#[test]
+fn corrupt_lockdown_keeps_boot_and_teardown_blocked_without_peers() {
+    let host = Host::new();
+    host.set(true);
+    let stop = AtomicBool::new(false);
+    let result = host.session(&stop, false, |guard| {
+        guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+        std::fs::write(host.persistent.base().join("dexgram-vpn/lockdown"), "bad")?;
+        stop.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    assert!(!host.rules.borrow().as_ref().unwrap().contains("skuid"));
+    host.rules.replace(None);
+    assert!(restore_on_boot(host.lock().unwrap(), None, || Ok(Firewall(&host))).is_err());
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    host.set(false);
+    assert!(host.phase().is_none());
+}

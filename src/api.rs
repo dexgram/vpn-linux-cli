@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::catalog::{Catalog, Credentials, Server};
+use crate::dns::bootstrap;
+use crate::firewall::Protection;
 use crate::{DeviceFingerprint, Selection};
 
 pub(crate) const DEFAULT_ORIGIN: &str = "https://prod-internalapi.dexgram.app";
@@ -51,13 +53,17 @@ fn parse_origin(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn http_client(proxy_port: Option<u16>) -> Result<Client> {
-    let mut builder = Client::builder()
+pub(crate) fn http_builder() -> reqwest::blocking::ClientBuilder {
+    Client::builder()
         .user_agent(concat!("dexgram-vpn/", env!("CARGO_PKG_VERSION")))
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
-        .no_proxy();
+        .no_proxy()
+}
+
+fn http_client(proxy_port: Option<u16>) -> Result<Client> {
+    let mut builder = http_builder();
     if let Some(port) = proxy_port {
         // This client has no session or direct route, even when NO_PROXY is set.
         builder = builder.proxy(Proxy::all(format!("socks5h://127.0.0.1:{port}"))?);
@@ -66,6 +72,23 @@ fn http_client(proxy_port: Option<u16>) -> Result<Client> {
 }
 
 impl Backend {
+    /// Only the root-owned, protected TUN path needs a pinned resolution.
+    /// Reuse it for login, provisioning and logout, keeping TLS verification.
+    pub(crate) fn protected(&self, guard: &mut Protection, ipv4_only: bool) -> Result<Self> {
+        let host = self.origin.host_str().context("Missing API hostname.")?;
+        let port = self
+            .origin
+            .port_or_known_default()
+            .context("Missing API port.")?;
+        let peers = bootstrap::resolve(guard, host, port, ipv4_only)?;
+        guard.api(&peers)?;
+        let client = http_builder().resolve_to_addrs(host, &peers).build()?;
+        Ok(Self {
+            origin: self.origin.clone(),
+            client,
+        })
+    }
+
     pub fn from_env() -> Result<Self> {
         for key in ["DEXGRAM_PIN_PRIMARY", "DEXGRAM_PIN_BACKUP"] {
             ensure!(
@@ -266,6 +289,19 @@ impl Transport for Backend {
     }
 }
 
+/// A persistent account or device problem. Retrying in a loop can trigger
+/// rate limits and cannot correct the supplied credentials.
+#[derive(Debug)]
+pub struct AccountRejected(String);
+
+impl fmt::Display for AccountRejected {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl Error for AccountRejected {}
+
 fn read_response(path: &str, status: u16, response: impl Read) -> Result<Zeroizing<Vec<u8>>> {
     if status != 200 {
         let reason = match status {
@@ -281,7 +317,11 @@ fn read_response(path: &str, status: u16, response: impl Read) -> Result<Zeroizi
             503 => "service unavailable",
             _ => "unexpected response",
         };
-        bail!("{path} — HTTP {status} — {reason}.");
+        let message = format!("{path} — HTTP {status} — {reason}.");
+        if (status == 401 && path == LOGIN) || matches!(status, 402 | 403 | 409 | 422) {
+            return Err(AccountRejected(message).into());
+        }
+        bail!(message);
     }
     let mut data = Zeroizing::new(Vec::new());
     response
@@ -360,7 +400,7 @@ impl<'a, T: Transport> Session<'a, T> {
         let vpn: VpnToken = decode(&data, TOKEN)?;
         ensure!(
             vpn.status.eq_ignore_ascii_case("active"),
-            "Inactive VPN credentials."
+            AccountRejected("Inactive VPN credentials.".into())
         );
         vpn.credentials.validate()?;
         let full = vpn.plan.is_some_and(|p| p.eq_ignore_ascii_case("full"));
@@ -613,6 +653,23 @@ mod tests {
         });
         assert!(reply.is_err());
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn service_retries_network_errors_but_not_account_rejections() {
+        for (path, status, permanent) in [
+            (LOGIN, 401, true),
+            (TOKEN, 401, false),
+            (TOKEN, 402, true),
+            (LOGIN, 429, false),
+            (SERVERS, 503, false),
+        ] {
+            let err = read_response(path, status, b"private".as_slice())
+                .unwrap_err()
+                .context("test");
+            assert_eq!(err.is::<AccountRejected>(), permanent);
+            assert!(!format!("{err:#}").contains("private"));
+        }
     }
 
     #[test]

@@ -13,3 +13,13 @@ country = "FR"
 # city = "Paris"
 # server = "vpn.example.org" # Exact domain from dexgram-vpn list
 # ipv4_only = true           # Reach the VPN server over IPv4 only
+
+# The following sections are optional and only valid in TUN mode.
+# Remove both sections when switching to SOCKS.
+[killswitch]
+enabled = true             # Require nftables before login
+lockdown = false           # Keep blocking after a deliberate disconnect
+allow_lan = true           # Allow private and link-local destinations, except DNS
+
+[dns]
+upstreams = []             # Empty uses TrustTunnel defaults

@@ -24,6 +24,11 @@ free loopback port and does not require root.
 | Authentication rejected or 407 | Check the account and subscription. Share only the error code with support. |
 | Service inactive or failed | Run `sudo dexgram-vpn service --check-config` and see the [service guide](systemd.md). |
 | Disconnected while the service is running | Use `sudo dexgram-vpn status`. Personal and root connections use different control sockets. |
+| TUN setup stops before authentication | Run `sudo dexgram-vpn firewall check`. Check nftables, JSON support, Netfilter permissions, `iproute2` and `/dev/net/tun`. |
+| Internet is blocked after an error | Check `sudo dexgram-vpn firewall status` and `sudo dexgram-vpn lockdown-mode get`. Follow [safe recovery](firewall.md#recover-after-a-failure). |
+| DNS works in SOCKS5 but fails in TUN | Check `resolvectl status dexgram0`. Direct queries to a router's DNS port are blocked even with LAN enabled. See [DNS setup](firewall.md#dns). |
+| DNS-over-HTTPS bootstrap failed | Check the physical network, system clock and HTTPS connectivity to the bootstrap resolver. A captive portal may require signing in before enabling protection. |
+| Firewall integrity check failed | Inspect firewall manager reloads and ruleset replacement. The client tried to restore blocking before stopping. Verify the table before reconnecting. |
 
 The initial [TrustTunnel probe](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/ping.cpp#L244-L258)
 opens TCP and [waits for the first TLS response](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/tcp_socket.cpp#L1183-L1199).
