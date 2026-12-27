@@ -10,11 +10,13 @@ Keep the recovery commands available offline.
 Run `nix-build` from the repository root. Replace `./result/bin/dexgram-vpn`
 with the installed binary on other systems. Nix supplies the client engine,
 `nft`, `ip` and `resolvectl`. You do not need to enable `nftables.service`
-or switch the system firewall manager.
+or switch the system firewall manager. These examples use a foreground
+session with your personal profile. Stop the system service first if it
+is running. To change the service location, see the [service guide](systemd.md#change-the-destination).
 
 ```sh
 sudo ./result/bin/dexgram-vpn firewall check
-sudo ./result/bin/dexgram-vpn connect FR --tun --block-lan
+sudo ./result/bin/dexgram-vpn connect --personal FR --tun --block-lan
 ```
 
 `firewall check` asks `nft` to validate a representative IPv4 and IPv6
@@ -44,7 +46,7 @@ still start. Prepare your account and install the client first.
 
 ```sh
 sudo ./result/bin/dexgram-vpn lockdown-mode set on
-sudo ./result/bin/dexgram-vpn connect FR --tun
+sudo ./result/bin/dexgram-vpn connect --personal FR --tun
 ```
 
 ```sh
@@ -160,7 +162,7 @@ or the `[dns]` section in the service profile. An empty list keeps the
 engine defaults. The bootstrap lookup is separate.
 
 ```sh
-sudo ./result/bin/dexgram-vpn connect FR --tun --dns https://dns.adguard-dns.com/dns-query
+sudo ./result/bin/dexgram-vpn connect --personal FR --tun --dns https://dns.adguard-dns.com/dns-query
 resolvectl status dexgram0
 resolvectl query example.org
 ```
@@ -174,9 +176,10 @@ overwrites `/etc/resolv.conf` or opens a direct DNS exception as a fallback.
 ## Verify the target host
 
 On a NixOS machine with KVM, run the disposable VM test. It exercises the
-real CLI with a local API fixture, a test engine that creates a TUN device,
-the kernel packet test, a modified firewall table and a reboot with lockdown.
-It also runs the optional socket and official engine configuration tests.
+real CLI with a local API fixture and a test engine that creates a TUN device.
+It switches countries and servers and verifies that the device ID stays
+the same. It also checks kernel packet filtering, firewall changes, a reboot
+with lockdown, local sockets and the official engine configuration.
 It never uses your account or the host's network configuration.
 
 ```sh

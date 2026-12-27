@@ -11,6 +11,7 @@ sequence still need live validation. Debian, Ubuntu and Red Hat Enterprise
 Linux testing and packages will follow.
 
 - [Install the system VPN on NixOS](#install-the-system-vpn-on-nixos) to route the whole machine through the VPN.
+- [Switch countries or servers](#switch-countries-or-servers) using your saved system account.
 - [Try the CLI from a local checkout](#try-the-cli-from-a-local-checkout) to test a SOCKS5 proxy without changing system routes.
 - [Save your account](#save-your-account) to choose between a personal profile and the system service.
 
@@ -65,7 +66,7 @@ and verify that the installed CLI offers `--system`.
 
 ```sh
 sudo nixos-rebuild switch
-dexgram-vpn login --help
+dexgram-vpn connect --help
 ```
 
 ### 2. Sign in once
@@ -94,14 +95,37 @@ can block Internet access if the connection fails.
 ```sh
 sudo dexgram-vpn service --check-config &&
 sudo dexgram-vpn firewall check &&
-sudo systemctl restart dexgram-vpn &&
-sudo dexgram-vpn status
+sudo dexgram-vpn connect
 ```
 
 Look for `Connected to` and `system kill switch on`. Check
 `resolvectl status dexgram0` for [DNS setup](docs/firewall.md#dns).
 To stop the service, run `sudo systemctl stop dexgram-vpn`. If a failed
 connection left Internet access blocked, see [recovery](docs/firewall.md#recover-after-a-failure).
+
+### Switch countries or servers
+
+After `login --system`, use `connect` to start the service or change its
+destination. For example, to switch to Austria and check the connection, run
+
+```sh
+sudo dexgram-vpn connect AT
+sudo dexgram-vpn status
+```
+
+`connect --country AT` is equivalent. To pick an exact server, run
+`sudo dexgram-vpn list AT` and replace `SERVER_DOMAIN` below with a domain
+from the list.
+
+```sh
+sudo dexgram-vpn connect --server SERVER_DOMAIN
+```
+
+The service saves the new selection for the next boot. Each destination
+replaces the previous country, city and server filters together. Running
+`sudo dexgram-vpn connect` without a destination keeps the saved selection.
+You can omit `sudo` in a root shell. No new login or NixOS rebuild is
+needed to change servers once this version is installed.
 
 ### 4. Start at boot and update
 
@@ -110,7 +134,7 @@ run `sudo nixos-rebuild switch` again. After reboot, check the connection
 with `sudo dexgram-vpn status`.
 
 To upgrade, replace `rev` with a newer commit from step 1 and rebuild. If
-`dexgram-vpn login --help` lacks `--system`, check which revision you pinned.
+`dexgram-vpn connect --help` lacks `--system`, check which revision you pinned.
 For logs, custom DNS, SOCKS mode or a manual profile, see the [service guide](docs/systemd.md).
 
 ## Try the CLI from a local checkout
@@ -171,9 +195,13 @@ mode `0600` inside a private directory (mode `0700`). An absolute
 `XDG_CONFIG_HOME` replaces `~/.config` for personal profiles. The CLI
 prints the effective path when you sign in.
 
-- `list`, `check` and `connect` reuse the personal account. With `--account-stdin`
-  they read a number from a pipe for one invocation. Never put the number in
-  command-line arguments.
+- `list` and `connect` use the personal account when run as your usual user.
+  As root, they use the system profile when it exists. Add `--personal` to
+  use the personal profile under `sudo`, or `--system` to require the service
+  profile. Put these options after the command, as in `sudo dexgram-vpn connect --system AT`.
+- `check` uses your personal account. For a single invocation of `list`,
+  `check` or `connect`, `--account-stdin` reads a number from a pipe and
+  bypasses both saved profiles. Never put the number in command-line arguments.
 - `logout` removes the personal profile and its keyring entry. The current
   connection, device ID and system service stay intact.
 - Profiles contain no backend URL. The built-in API needs no extra field.
@@ -183,8 +211,8 @@ prints the effective path when you sign in.
 
 ## Choose a server
 
-The remaining examples assume `dexgram-vpn` is on `PATH`. After `nix-build`
-you can run `export PATH="$PWD/result/bin:$PATH"` in your shell.
+These examples use a personal profile and assume `dexgram-vpn` is on `PATH`.
+After `nix-build` you can run `export PATH="$PWD/result/bin:$PATH"` in your shell.
 
 ```sh
 dexgram-vpn list
@@ -198,6 +226,13 @@ The client selects the least loaded matching server available to your plan.
 `--ipv4-only` limits the addresses used to reach the server. The VPN exit
 can still use IPv6.
 
+If you started the proxy with a saved account, leave the original terminal
+open. Run `dexgram-vpn connect AT` in a second terminal as the same user.
+The first process checks the destination, then reconnects using the same
+port and network settings. Check progress with `dexgram-vpn status`. Personal
+switches only affect the current session. If the first process predates this
+feature, stop it and start it once with the updated CLI.
+
 If the initial gateway probe fails, `check` and SOCKS5 `connect` can try one
 different host in the same country, subject to all filters and the same plan.
 Both attempts share one device registration. A pinned `--server`, TUN mode,
@@ -210,11 +245,12 @@ disable this fallback.
 It can disconnect SSH and block container traffic. Test the proxy first.
 The default TUN setup requires root, `/dev/net/tun`, `ip` and `nft` with
 JSON support. The Nix build supplies the tools. The first command checks the
-firewall without applying rules.
+firewall without applying rules. Stop the system service before testing a
+foreground TUN connection with `--personal`.
 
 ```sh
 sudo ./result/bin/dexgram-vpn firewall check
-sudo ./result/bin/dexgram-vpn connect FR --tun
+sudo ./result/bin/dexgram-vpn connect --personal FR --tun
 ```
 
 The system kill switch starts before API authentication. It blocks direct
@@ -259,7 +295,9 @@ The service reads `/etc/dexgram-vpn/config.toml` without a prompt or keyring.
 - The API session token and VPN credentials stay in memory. The engine reads
   its generated configuration through a sealed Linux memory file. It uses
   HTTP/2 with server certificate verification.
-- `status` and `disconnect` use a local Unix socket with peer UID checks.
+- `status`, `disconnect` and foreground destination changes use a local Unix
+  socket with peer UID checks. A change request sends only location filters
+  and whether TUN is required. The running process reads the saved account.
   Status is the most recent local connection state. It does not probe the
   network or verify the exit country.
 

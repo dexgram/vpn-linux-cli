@@ -230,7 +230,8 @@ impl<R: Runner> Protection<R> {
 }
 
 fn clean_stop(result: &Result<()>, stop: &AtomicBool, preserve: &AtomicBool) -> bool {
-    stop.load(Ordering::Relaxed)
+    // Observe the preserve flag published before a foreground handoff.
+    stop.load(Ordering::Acquire)
         && !preserve.load(Ordering::Relaxed)
         && (result.is_ok() || result.as_ref().is_err_and(|e| e.is::<StopRequested>()))
 }

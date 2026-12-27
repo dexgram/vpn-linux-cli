@@ -23,6 +23,7 @@ const TOKEN: &str = "/v1/vpn/token";
 const LOGOUT: &str = "/v1/auth/logout";
 const HEALTH: &str = "/health";
 
+#[derive(Clone)]
 pub struct Backend {
     origin: Url,
     client: Client,

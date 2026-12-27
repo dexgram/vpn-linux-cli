@@ -65,6 +65,44 @@ fn login_explains_storage_and_uses_the_effective_personal_path() {
 }
 
 #[test]
+fn connection_help_shows_how_to_reuse_a_profile() {
+    let output = client().args(["connect", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for hint in [
+        "sudo dexgram-vpn connect AT",
+        "/etc/dexgram-vpn/config.toml",
+        "--personal",
+        "--system",
+        "--server",
+        "keyring",
+    ] {
+        assert!(text.contains(hint), "Missing {hint} from connect --help");
+    }
+}
+
+#[test]
+fn service_commands_fail_before_prompting_without_privileges_or_a_profile() {
+    for args in [
+        vec!["connect", "--system", "AT"],
+        vec!["connect", "--system", "--server", "vpn.example.org"],
+        vec!["list", "--system", "AT"],
+        vec!["--account-stdin", "list", "--system"],
+    ] {
+        let output = client().args(args).output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("16 digits") && !error.contains("Hidden input"));
+        assert!(
+            error.contains("sudo")
+                || error.contains("built-in API")
+                || error.contains("--account-stdin")
+        );
+        assert!(!error.contains("api.example.invalid"));
+    }
+}
+
+#[test]
 fn system_login_checks_privileges_and_origin_before_requesting_a_number() {
     let out = client()
         .args(["login", "--system", "--country", "fr", "--account-stdin"])
@@ -210,7 +248,7 @@ fn private_profile_is_bound_to_the_api_and_stdin_is_an_explicit_override() {
         }
         out
     };
-    let other = run(&["list"]);
+    let other = run(&["list", "--personal"]);
     assert!(!other.status.success());
     assert!(String::from_utf8_lossy(&other.stderr).contains("different API"));
     for args in [

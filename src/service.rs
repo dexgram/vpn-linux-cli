@@ -10,7 +10,7 @@ use toml::Spanned;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{Session, Transport};
-use crate::catalog::{valid_country, valid_domain};
+use crate::catalog::valid_country;
 use crate::private::PrivateDir;
 use crate::{Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, Selection};
 
@@ -39,8 +39,8 @@ struct Settings {
     account_id: Option<Spanned<String>>,
     mode: Listener,
     country: Option<Spanned<String>>,
-    city: Option<String>,
-    server: Option<String>,
+    city: Option<Spanned<String>>,
+    server: Option<Spanned<String>>,
     port: Option<u16>,
     #[serde(default)]
     ipv4_only: bool,
@@ -145,6 +145,21 @@ impl ServiceConfig {
         Self::parse(&text)
     }
 
+    /// Keep a private, locked copy of the old profile until the service is ready.
+    /// The caller checks the destination while the current tunnel is still up.
+    pub fn apply_destination(
+        destination: &Selection,
+        check: impl FnOnce(Self) -> Result<()>,
+        activate: impl FnOnce() -> Result<()>,
+        recover: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            geteuid().is_root(),
+            "Changing the service requires root privileges."
+        );
+        apply_destination(Path::new(Self::PATH), destination, check, activate, recover)
+    }
+
     fn parse(text: &str) -> Result<Self> {
         let settings = Settings::decode(text)?;
         let number = Zeroizing::new(
@@ -169,22 +184,12 @@ impl ServiceConfig {
                 Mode::Socks(port)
             }
         };
-        let country = settings.country.map(Spanned::into_inner);
-        if let Some(country) = &country {
-            ensure!(valid_country(country), "country must contain two letters.");
-        }
-        if let Some(city) = &settings.city {
-            ensure!(
-                !city.trim().is_empty() && !city.chars().any(char::is_control),
-                "Invalid city name."
-            );
-        }
-        if let Some(server) = &settings.server {
-            ensure!(
-                valid_domain(server),
-                "server must be a domain from the catalog."
-            );
-        }
+        let selection = Selection {
+            country: settings.country.map(Spanned::into_inner),
+            city: settings.city.map(Spanned::into_inner),
+            server: settings.server.map(Spanned::into_inner),
+        };
+        selection.validate()?;
         let killswitch = settings.killswitch.unwrap_or_default();
         let dns = settings.dns.unwrap_or_default();
         killswitch.validate()?;
@@ -194,14 +199,94 @@ impl ServiceConfig {
             mode,
             killswitch,
             dns,
-            selection: Selection {
-                country,
-                city: settings.city,
-                server: settings.server,
-            },
+            selection,
             ipv4_only: settings.ipv4_only,
         })
     }
+}
+
+fn apply_destination(
+    path: &Path,
+    destination: &Selection,
+    check: impl FnOnce(ServiceConfig) -> Result<()>,
+    activate: impl FnOnce() -> Result<()>,
+    recover: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    destination.validate()?;
+    let (dir, name) = directory(path, false)?;
+    dir.lock()?;
+    let read = || {
+        dir.read(name, MAX_PROFILE)?
+            .with_context(|| missing(path, "file"))
+    };
+    let original = read()?;
+    let config = ServiceConfig::parse(&original)?;
+    let changed = !destination.is_empty() && config.selection != *destination;
+    check(config)?;
+    if !changed {
+        return activate();
+    }
+    let updated = replace_destination(&original, destination)?;
+    ensure!(
+        read()? == original,
+        "The service profile changed. Try again."
+    );
+    dir.publish(name, updated.as_bytes(), true)?;
+    if let Err(failure) = activate() {
+        // A manual edit during startup must not be overwritten on rollback.
+        ensure!(
+            read()? == updated,
+            "The connection failed and the profile changed. Check the service settings."
+        );
+        dir.publish(name, original.as_bytes(), true)
+            .context("Connection failed. Cannot restore the previous service profile.")?;
+        recover().context(
+            "Previous profile restored. Check 'sudo dexgram-vpn status' before retrying.",
+        )?;
+        return Err(failure.context("Connection failed. Restored the previous service profile."));
+    }
+    Ok(())
+}
+
+/// A new destination replaces all three filters together. Reuse TOML byte
+/// ranges to preserve credentials, comments, DNS and firewall settings.
+fn replace_destination(original: &str, destination: &Selection) -> Result<Zeroizing<String>> {
+    let mut fields = Settings::decode(original)?;
+    if let Some(old) = &mut fields.account_id {
+        old.get_mut().zeroize();
+    }
+    let mut text = Zeroizing::new(original.to_owned());
+    let mut ranges: Vec<_> = [fields.country, fields.city, fields.server]
+        .into_iter()
+        .flatten()
+        .map(|field| field.span())
+        .collect();
+    ranges.sort_by_key(|range| Reverse(range.start));
+    for range in ranges {
+        // TOML keys occupy one line. The value may be a multiline string.
+        let start = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
+        let line_end = text[range.end..]
+            .find('\n')
+            .map_or(text.len(), |n| range.end + n + 1);
+        let end = if text[range.end..line_end].trim().is_empty() {
+            line_end
+        } else {
+            range.end
+        };
+        text.replace_range(start..end, "");
+    }
+    let filters = toml::to_string(destination)
+        .map_err(|_| anyhow::anyhow!("Cannot save the requested destination."))?;
+    text.insert_str(0, &filters);
+    ensure!(
+        text.len() as u64 <= MAX_PROFILE,
+        "Service profile too large."
+    );
+    ensure!(
+        ServiceConfig::parse(&text)?.selection == *destination,
+        "Cannot verify the requested destination."
+    );
+    Ok(text)
 }
 
 fn save_system(
@@ -299,6 +384,153 @@ mod tests {
 
     const EXAMPLE: &str = include_str!("../examples/config.toml.example");
     const ACCOUNT: &str = "0123456789012345";
+
+    fn country(code: &str) -> Selection {
+        Selection {
+            country: Some(code.to_owned()),
+            ..Selection::default()
+        }
+    }
+
+    #[test]
+    fn switching_replaces_old_location_filters_and_preserves_every_other_setting() {
+        let etc = StateDir::new();
+        let path = etc.base().join("config.toml");
+        let common = format!(
+            "# My profile\naccount_id = '{ACCOUNT}' # keep\nmode = 'tun'\nipv4_only = true\n\
+             [killswitch]\nlockdown = true\nallow_lan = false\n[dns]\nupstreams = ['tls://dns.example']\n"
+        );
+        let old = format!("country = 'FR'\ncity = 'Paris'\nserver = 'old.example'\n{common}");
+        let dir = PrivateDir::open_path(etc.base(), false).unwrap().unwrap();
+        dir.publish("config.toml", old.as_bytes(), false).unwrap();
+        let server = Selection {
+            server: Some("vienna.test".into()),
+            ..Default::default()
+        };
+        let city = Selection {
+            city: Some("City \"A\" #1".into()),
+            ..country("AT")
+        };
+        for selection in [country("AT"), server, city] {
+            apply_destination(
+                &path,
+                &selection,
+                |current| {
+                    assert_eq!(*current.account.0, ACCOUNT);
+                    Ok(())
+                },
+                || {
+                    let active = ServiceConfig::load(&path)?;
+                    assert!(active.selection == selection);
+                    assert!(
+                        active.ipv4_only
+                            && active.killswitch.lockdown
+                            && !active.killswitch.allow_lan
+                    );
+                    assert!(fs::read_to_string(&path)?.ends_with(&common));
+                    Ok(())
+                },
+                || panic!("unexpected rollback"),
+            )
+            .unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        }
+        let before = fs::metadata(&path).unwrap().ino();
+        apply_destination(
+            &path,
+            &Selection::default(),
+            |_| Ok(()),
+            || Ok(()),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(before, fs::metadata(&path).unwrap().ino());
+    }
+
+    #[test]
+    fn invalid_destinations_leave_the_live_service_alone_and_activation_failure_rolls_back() {
+        use std::cell::Cell;
+        let etc = StateDir::new();
+        let path = etc.base().join("config.toml");
+        let original = EXAMPLE.replace("REPLACE_WITH_16_DIGITS", ACCOUNT);
+        let dir = PrivateDir::open_path(etc.base(), false).unwrap().unwrap();
+        dir.publish("config.toml", original.as_bytes(), false)
+            .unwrap();
+        let invalid = Selection {
+            server: Some("bad.test:443".into()),
+            ..Default::default()
+        };
+        assert!(
+            apply_destination(
+                &path,
+                &invalid,
+                |_| unreachable!(),
+                || unreachable!(),
+                || unreachable!()
+            )
+            .is_err()
+        );
+        assert!(
+            apply_destination(
+                &path,
+                &country("ZZ"),
+                |_| anyhow::bail!("no matching servers"),
+                || unreachable!(),
+                || unreachable!()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let recovered = Cell::new(false);
+        let error = apply_destination(
+            &path,
+            &country("AT"),
+            |_| Ok(()),
+            || {
+                assert!(ServiceConfig::load(&path)?.selection == country("AT"));
+                anyhow::bail!("startup failed")
+            },
+            || {
+                assert_eq!(fs::read_to_string(&path)?, original);
+                recovered.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(recovered.get());
+        assert!(!format!("{error:#}").contains(ACCOUNT));
+    }
+
+    #[test]
+    fn switch_respects_manual_edits_and_rejects_unsafe_files() {
+        let etc = StateDir::new();
+        let path = etc.base().join("config.toml");
+        let old = format!("mode = 'socks'\naccount_id = '{ACCOUNT}'\ncity = '''old\nname'''\n");
+        let valid = old.replace("old\nname", "Paris");
+        let dir = PrivateDir::open_path(etc.base(), false).unwrap().unwrap();
+        dir.publish("config.toml", old.as_bytes(), false).unwrap();
+        let switch = || {
+            apply_destination(
+                &path,
+                &country("AT"),
+                |_| Ok(()),
+                || {
+                    fs::write(&path, "# manual edit\n")?;
+                    anyhow::bail!("startup failed")
+                },
+                || unreachable!(),
+            )
+        };
+        assert!(switch().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        dir.publish("config.toml", valid.as_bytes(), true).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(switch().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(switch().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# manual edit\n");
+    }
 
     #[test]
     fn system_login_verifies_once_and_creates_a_private_service_profile() {

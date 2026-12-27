@@ -1,13 +1,141 @@
-//! Send a readiness notification without a runtime dependency on libsystemd.
+//! Manage the installed service and report readiness without linking libsystemd.
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fmt;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use dexgram_vpn::{Client, Mode, Selection, ServiceConfig};
+
+const UNIT: &str = "dexgram-vpn.service";
+
+fn systemctl() -> Result<&'static Path> {
+    option_env!("DEXGRAM_SYSTEMCTL")
+        .into_iter()
+        .chain([
+            "/run/current-system/sw/bin/systemctl",
+            "/usr/bin/systemctl",
+            "/bin/systemctl",
+        ])
+        .map(Path::new)
+        .find(|path| path.is_absolute() && path.is_file())
+        .context("Cannot find systemctl. Use --personal for a foreground connection.")
+}
+
+fn run(program: &Path, args: &[&str]) -> Result<String> {
+    // Neither the client's PATH nor a caller-selected bus may redirect a root command.
+    let output = Command::new(program)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .args(["--system", "--no-pager", "--no-ask-password"])
+        .args(args)
+        .arg(UNIT)
+        .stdin(Stdio::null())
+        .output()
+        .context("Cannot execute systemctl.")?;
+    ensure!(
+        output.status.success(),
+        "systemctl {} {UNIT} failed. Check 'sudo systemctl status dexgram-vpn'.",
+        args[0]
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Idle,
+    Active,
+    Retrying,
+}
+
+fn service_state(state: &str) -> Result<State> {
+    ensure!(
+        state.lines().any(|line| line == "LoadState=loaded"),
+        "Install the DexGram VPN system service or use 'connect --personal'."
+    );
+    match state
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="))
+    {
+        Some("active") => Ok(State::Active),
+        Some("inactive" | "failed") => Ok(State::Idle),
+        // A service waiting to retry after an outage can use another server.
+        // Its kill switch may prevent a separate catalog request.
+        Some("activating") if state.lines().any(|line| line == "SubState=auto-restart") => {
+            Ok(State::Retrying)
+        }
+        _ => anyhow::bail!(
+            "The service is starting or stopping. Check 'sudo dexgram-vpn status' and try again."
+        ),
+    }
+}
+
+pub fn connect(destination: Selection, tun: bool) -> Result<()> {
+    let client = Client::for_service()?;
+    let program = systemctl()?;
+    let previous = Cell::new(State::Idle);
+    let switching = !destination.is_empty();
+    ServiceConfig::apply_destination(
+        &destination,
+        |config| {
+            ensure!(
+                !tun || config.mode == Mode::Tun,
+                "The system profile uses SOCKS. Set mode = \"tun\" in {} first.",
+                ServiceConfig::PATH
+            );
+            // Read the state under the profile lock, after any earlier switch.
+            let state = service_state(&run(
+                program,
+                &["show", "--property=LoadState,ActiveState,SubState"],
+            )?)?;
+            previous.set(state);
+            if state != State::Active {
+                ensure!(
+                    crate::control::request(false)?.is_none(),
+                    "A foreground VPN is running as root. Stop it before starting the service."
+                );
+            } else if switching {
+                // This only lists servers. A typo must not interrupt a working VPN.
+                client
+                    .check_destination(&config.account, &destination)
+                    .context(
+                        "Cannot verify the destination. The current service was left running.",
+                    )?;
+            }
+            Ok(())
+        },
+        || {
+            // RestartKillSignal=SIGUSR1 keeps the kill switch in place across a restart.
+            let action = if switching && previous.get() != State::Idle {
+                "restart"
+            } else {
+                "start"
+            };
+            run(program, &[action]).map(drop)
+        },
+        || {
+            let action = if previous.get() == State::Idle {
+                "stop"
+            } else {
+                "restart"
+            };
+            run(program, &[action]).map(drop)
+        },
+    )?;
+    match crate::control::request(false) {
+        Ok(Some(status)) => println!("{status}"),
+        Ok(None) | Err(_) => eprintln!(
+            "systemctl completed, but the VPN status is unavailable. Check 'sudo dexgram-vpn status'."
+        ),
+    }
+    Ok(())
+}
 
 /// The service unit excludes configuration errors (EX_CONFIG) from restarts.
 #[derive(Debug)]
@@ -53,6 +181,23 @@ fn notify(socket: &OsStr) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_service_must_be_loaded_and_ready_for_a_change() {
+        let parse =
+            |state: &str| service_state(&format!("LoadState=loaded\nActiveState={state}\n"));
+        assert_eq!(parse("active").unwrap(), State::Active);
+        assert_eq!(parse("failed").unwrap(), State::Idle);
+        assert_eq!(parse("inactive").unwrap(), State::Idle);
+        assert_eq!(
+            parse("activating\nSubState=auto-restart").unwrap(),
+            State::Retrying
+        );
+        assert!(parse("activating\nSubState=start").is_err());
+        assert!(parse("deactivating").is_err());
+        assert!(service_state("LoadState=not-found\nActiveState=inactive").is_err());
+        assert!(service_state("LoadState=loaded").is_err());
+    }
 
     #[test]
     fn rejects_relative_or_empty_socket_names() {

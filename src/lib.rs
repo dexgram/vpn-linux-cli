@@ -73,6 +73,12 @@ impl Account {
 }
 
 impl Client {
+    /// Validate a requested destination without provisioning a device or a tunnel.
+    pub fn check_destination(&self, account: &Account, selection: &Selection) -> Result<()> {
+        let session = Session::login(self, &account.0)?;
+        session.catalog(selection).map(drop)
+    }
+
     pub fn list(&self, account: Account, selection: &Selection) -> Result<Vec<Server>> {
         let session = Session::login(self, &account.0)?;
         drop(account);

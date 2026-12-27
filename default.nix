@@ -23,9 +23,10 @@ pkgs.rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
-  # Resolve nft without consulting the calling user's PATH under sudo.
+  # Resolve privileged tools without consulting the calling user's PATH.
   DEXGRAM_NFT = "${pkgs.nftables}/bin/nft";
   DEXGRAM_IP = "${pkgs.iproute2}/bin/ip";
+  DEXGRAM_SYSTEMCTL = "${pkgs.systemd}/bin/systemctl";
   nativeBuildInputs = [ pkgs.makeWrapper ];
   postInstall = ''
     install -Dm644 LICENSE "$out/share/licenses/dexgram-vpn/LICENSE"

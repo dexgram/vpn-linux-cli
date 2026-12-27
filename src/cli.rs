@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
     name = "dexgram-vpn",
     version,
     about = "DexGram VPN client for Linux",
+    after_help = "Use 'dexgram-vpn connect AT' with your saved account.\nUse 'sudo dexgram-vpn connect AT' after 'sudo dexgram-vpn login --system'.",
     arg_required_else_help = true
 )]
 pub struct Cli {
@@ -80,13 +81,26 @@ pub enum Action {
     },
     /// List servers by increasing load without registering a VPN device.
     #[command(visible_alias = "servers")]
-    List(Selection),
+    List {
+        #[command(flatten)]
+        selection: Selection,
+        #[command(flatten)]
+        profile: Profile,
+    },
     /// Verify traffic, diagnose failed probes and stop the proxy.
     Check(Tunnel),
-    /// Keep the connection open until Ctrl+C.
+    /// Connect or switch to a country, city or server.
+    ///
+    /// Run 'dexgram-vpn connect AT' with a saved personal account or keyring.
+    /// With a system profile, 'sudo dexgram-vpn connect AT' saves the destination
+    /// and starts or restarts the service. Omit AT to use the current selection.
+    /// Use --server with an exact domain from 'dexgram-vpn list'.
     Connect {
         #[command(flatten)]
         tunnel: Tunnel,
+
+        #[command(flatten)]
+        profile: Profile,
 
         /// Use a system-wide TUN interface. This changes routes and DNS.
         #[arg(long, conflicts_with = "port")]
@@ -104,6 +118,17 @@ pub enum Action {
         #[arg(long, requires = "tun", value_name = "UPSTREAM")]
         dns: Vec<String>,
     },
+}
+
+#[derive(Args, Default)]
+pub struct Profile {
+    /// Use /etc/dexgram-vpn/config.toml (default as root when configured).
+    #[arg(long, conflicts_with_all = ["personal", "account_stdin"])]
+    pub system: bool,
+
+    /// Use your personal profile or keyring even under sudo.
+    #[arg(long)]
+    pub personal: bool,
 }
 
 #[derive(Subcommand)]
@@ -242,6 +267,12 @@ mod tests {
             "login --system --country fr --account-stdin",
             "logout",
             "list",
+            "list AT --system",
+            "list --personal --server vpn.example.org",
+            "connect AT",
+            "connect --system --country AT",
+            "connect --system --server vpn.example.org",
+            "connect --personal FR --tun",
             "status",
             "disconnect",
             "service",
@@ -273,6 +304,9 @@ mod tests {
             "login --system --country France",
             "login --system --account-id 0123456789012345",
             "connect --file",
+            "connect --system --personal",
+            "connect --system --account-stdin",
+            "list --system --account-stdin",
             "check --tun",
             "service --tun",
             "service --account-id 1234",
@@ -290,7 +324,8 @@ mod tests {
         ] {
             assert!(
                 Cli::try_parse_from(std::iter::once("dexgram-vpn").chain(args.split_whitespace()))
-                    .is_err()
+                    .is_err(),
+                "Unexpectedly accepted {args}"
             );
         }
     }

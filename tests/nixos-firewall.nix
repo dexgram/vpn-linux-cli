@@ -27,7 +27,8 @@ let
             replies = {
                 "/v1/auth/account-id": {"token": "test-token"},
                 "/v1/vpn/servers": {"servers": [
-                    {"country": "FR", "city": "Paris", "domain": "paris.test", "ipv4": "192.0.2.1"}
+                    {"country": "FR", "city": "Paris", "domain": "paris.test", "ipv4": "192.0.2.1"},
+                    {"country": "AT", "city": "Vienna", "domain": "vienna.test", "ipv4": "192.0.2.2"}
                 ]},
                 "/v1/vpn/token": {
                     "status": "active",
@@ -83,12 +84,15 @@ pkgs.testers.runNixOSTest {
     };
     systemd.services.dexgram-test-tun = {
       environment.DEXGRAM_BACKEND_URL = "http://127.0.0.1:18895";
+      environment.XDG_CONFIG_HOME = "/var/lib/dexgram-test/config";
       environment.XDG_STATE_HOME = "/var/lib/dexgram-test";
       serviceConfig.KillMode = "mixed";
       path = [ pkgs.iproute2 pkgs.gnugrep ];
       script = ''
-        exec ${client}/bin/dexgram-vpn connect FR --tun --block-lan --client ${engine} \
-          --account-stdin <<< '0123456789012345'
+        if ! test -e "$XDG_CONFIG_HOME/dexgram-vpn/config.toml"; then
+          ${client}/bin/dexgram-vpn login --file --account-stdin <<< '0123456789012345'
+        fi
+        exec ${client}/bin/dexgram-vpn connect --personal FR --tun --block-lan --client ${engine}
       '';
     };
   };
@@ -107,6 +111,18 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_open_port(18895)
     machine.succeed("systemctl start dexgram-test-tun")
     machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Paris'")
+    # A second terminal controls the existing session without its custom API
+    # or profile path. Only the original process reads the saved account.
+    device = "/var/lib/dexgram-test/dexgram-vpn/device-id"
+    original_id = machine.succeed(f"cat {device}")
+    machine.fail("dexgram-vpn connect --server missing.test")
+    machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
+    machine.succeed("dexgram-vpn connect AT")
+    machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
+    machine.succeed("dexgram-vpn firewall status | grep connected")
+    machine.succeed("dexgram-vpn connect --server paris.test")
+    machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Paris'")
+    assert machine.succeed(f"cat {device}") == original_id
     machine.succeed("dexgram-vpn firewall status | grep connected")
     machine.fail("dexgram-vpn firewall release")
     machine.succeed("dexgram-vpn lockdown-mode set on")

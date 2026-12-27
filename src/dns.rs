@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use reqwest::Url;
 use serde::Deserialize;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DnsSettings {
     pub upstreams: Vec<String>,

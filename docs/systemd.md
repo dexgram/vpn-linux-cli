@@ -25,10 +25,9 @@ the number in `/etc/dexgram-vpn/config.toml`. It creates a private directory
 and firewall stay unchanged. New profiles use TUN, the system kill switch and
 automatic server selection. To select a country, add `--country FR`.
 
-Run the same command to change accounts. Existing settings and comments
-are preserved. The country changes only when you supply `--country`. If
-the profile pins a city or server, review those filters with `sudoedit`
-before switching countries. Restart the service to apply changes.
+Run `login --system` again only to change accounts, then restart the
+service to apply the new account. Existing settings and comments are
+preserved. Use [`connect`](#change-the-destination) to switch locations.
 
 `dexgram-vpn login` and `dexgram-vpn login --file` manage the personal
 profile in `~/.config/dexgram-vpn/config.toml`, even when invoked via `sudo`.
@@ -126,10 +125,10 @@ sudo systemctl restart dexgram-vpn &&
 sudo dexgram-vpn status
 ```
 
-When testing a newer CLI from a trusted checkout, use `nix-build` and
-`sudo ./result/bin/dexgram-vpn login --system`. This writes the same service
-profile. The installed systemd unit continues to run the version selected
-in your NixOS configuration until you update the revision and rebuild.
+To test a newer CLI with an existing system profile, run `nix-build` in a
+trusted checkout, then `sudo ./result/bin/dexgram-vpn connect AT`. The
+installed unit still runs the version selected in your NixOS configuration
+until you update the revision and rebuild.
 
 ## Alternative installation on a conventional systemd host
 
@@ -160,6 +159,38 @@ test. On NixOS, use the module's `autoStart` option instead.
 
 ## 4. Operate the service
 
+### Change the destination
+
+When `/etc/dexgram-vpn/config.toml` exists, `sudo dexgram-vpn connect`
+starts the service with that profile. If it is already running, the command
+shows its status. Use `sudo dexgram-vpn connect --system` to get an error
+if the system profile is missing. This avoids falling back to a personal login.
+
+```sh
+sudo dexgram-vpn list AT
+sudo dexgram-vpn connect AT
+sudo dexgram-vpn status
+```
+
+For a specific city or server, choose one of the following commands.
+Replace `CITY_NAME` or `SERVER_DOMAIN` with a value from the list.
+
+```sh
+sudo dexgram-vpn connect --country AT --city "CITY_NAME"
+sudo dexgram-vpn connect --server SERVER_DOMAIN
+```
+
+When the service is active, the CLI checks the requested destination against
+your account's server catalog before restarting. A missing server or rejected
+account leaves the running connection alone. A valid change replaces the
+saved location filters together and restarts the service. Reconnecting can
+briefly interrupt traffic. The account, device ID, mode, DNS and firewall
+settings stay the same. If startup fails after a change, the CLI restores
+the previous profile and tries to restart a previously active service.
+Check `sudo dexgram-vpn status` before relying on the connection.
+
+### Inspect or stop the service
+
 ```sh
 sudo systemctl status dexgram-vpn
 sudo dexgram-vpn status
@@ -186,7 +217,8 @@ sudo systemctl restart dexgram-vpn
   check through the proxy.
 - `systemctl stop` asks the supervisor to shut down the engine gracefully.
   In TUN mode this gives TrustTunnel time to restore routes and DNS. A
-  restart uses `SIGUSR1` to preserve blocking until the next connection.
+  restart uses [`RestartKillSignal=SIGUSR1`](https://man7.org/linux/man-pages/man5/systemd.kill.5.html)
+  to preserve blocking until the next connection.
   Stopping with lockdown on leaves the machine blocked.
 - On failure systemd waits 30 seconds between attempts. Outages can last
   longer than the two-minute rate-limit window. Five rapid starts in that

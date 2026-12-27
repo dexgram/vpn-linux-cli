@@ -1,15 +1,41 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroize;
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Selection {
     pub country: Option<String>,
     pub city: Option<String>,
     pub server: Option<String>,
+}
+
+impl Selection {
+    pub fn is_empty(&self) -> bool {
+        self.country.is_none() && self.city.is_none() && self.server.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(country) = &self.country {
+            ensure!(valid_country(country), "country must contain two letters.");
+        }
+        if let Some(city) = &self.city {
+            ensure!(
+                !city.trim().is_empty() && !city.chars().any(char::is_control),
+                "Invalid city name."
+            );
+        }
+        if let Some(server) = &self.server {
+            ensure!(
+                valid_domain(server),
+                "server must be a domain from the catalog."
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
