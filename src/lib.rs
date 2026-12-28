@@ -140,7 +140,7 @@ impl Client {
             // Keep the entire list for later switches. Filter before provisioning
             // so an invalid destination never registers a device.
             let catalog = session.catalog(&Selection::default())?;
-            let matches = catalog.matching(selection)?;
+            let matches = catalog.candidates(selection)?;
             check_stop(stop)?;
             if let Some(guard) = guard.as_deref_mut() {
                 guard.verify()?;

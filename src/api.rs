@@ -432,9 +432,9 @@ impl<'a, T: Transport> Session<'a, T> {
         Catalog::parse(response.servers, selection)
     }
 
-    pub fn provision(
+    pub fn provision<'s>(
         &self,
-        catalog: Catalog,
+        candidates: impl Iterator<Item = &'s Server>,
         load_device: impl FnOnce() -> Result<DeviceFingerprint>,
     ) -> Result<Access> {
         // /token registers or updates the device in a single request.
@@ -448,7 +448,7 @@ impl<'a, T: Transport> Session<'a, T> {
         );
         vpn.credentials.validate()?;
         let full = vpn.plan.is_some_and(|p| p.eq_ignore_ascii_case("full"));
-        let (server, alternate) = catalog.choose(full)?;
+        let (server, alternate) = Catalog::choose(candidates, full)?;
         Ok(Access {
             server,
             alternate,
@@ -555,7 +555,9 @@ mod tests {
 
     fn provision(api: &Mock, state: &StateDir) -> Result<Access> {
         let session = Session::login(api, ACCOUNT)?;
-        session.provision(session.catalog(&Selection::default())?, || state.load())
+        let all = Selection::default();
+        let catalog = session.catalog(&all)?;
+        session.provision(catalog.candidates(&all)?, || state.load())
     }
 
     #[test]
@@ -592,6 +594,29 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], ids[1]);
         assert_eq!(ids[0], state.load().unwrap().as_str());
+    }
+
+    #[test]
+    fn no_device_lookup_or_token_request_for_a_missing_destination() {
+        let api = Mock::default();
+        let session = Session::login(&api, ACCOUNT).unwrap();
+        let catalog = session.catalog(&Selection::default()).unwrap();
+        let absent = Selection {
+            country: Some("DE".into()),
+            ..Default::default()
+        };
+        let result = catalog
+            .candidates(&absent)
+            .and_then(|matches| session.provision(matches, || panic!("unexpected device lookup")));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("No matching servers")
+        );
+        drop(session);
+        assert_eq!(*api.history.borrow(), [LOGIN, SERVERS, LOGOUT]);
     }
 
     #[test]
