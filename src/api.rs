@@ -120,14 +120,29 @@ impl Backend {
     }
 
     /// Validate the service environment without creating an HTTP client.
+    ///
+    /// # Errors
+    /// Rejects a custom service origin, malformed configuration or legacy pin
+    /// settings.
     pub fn check_service_env() -> Result<()> {
         Self::service_origin().map(drop)
     }
 
+    /// Use the built-in origin for the system service.
+    ///
+    /// # Errors
+    /// Propagates [`Self::check_service_env`] and HTTP client initialization
+    /// errors.
     pub fn for_service() -> Result<Self> {
         Self::new(Self::service_origin()?)
     }
 
+    /// Use `DEXGRAM_BACKEND_URL` if set. Only the loopback address `127.0.0.1`
+    /// may use HTTP.
+    ///
+    /// # Errors
+    /// Fails on legacy pin settings, an invalid origin or HTTP client
+    /// initialization failure.
     pub fn from_env() -> Result<Self> {
         Self::new(Self::configured_origin()?)
     }

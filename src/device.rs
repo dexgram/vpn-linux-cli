@@ -14,6 +14,11 @@ const INVALID: &str = "Invalid device-id file. Restore this installation's UUID 
 pub struct DeviceFingerprint(String);
 
 impl DeviceFingerprint {
+    /// Read an installation ID in the on-disk format.
+    ///
+    /// # Errors
+    /// Rejects anything other than a lowercase UUID v4, optionally followed by
+    /// one newline.
     pub fn parse(raw: &str) -> Result<Self> {
         let id = raw.strip_suffix('\n').unwrap_or(raw);
         let bytes = id.as_bytes();
@@ -42,11 +47,19 @@ impl DeviceFingerprint {
     }
 
     /// Reuse the original Python client's UUID or create it once.
+    ///
+    /// # Errors
+    /// Fails on unsafe or unreadable state, an invalid existing ID or failure to
+    /// generate and persist a new one.
     pub fn load() -> Result<Self> {
         Self::load_from(&Self::personal_base()?)
     }
 
     /// Look up the caller's ID without creating a personal profile at system login.
+    ///
+    /// # Errors
+    /// An invalid or inaccessible ID is an error. A missing ID yields
+    /// `Ok(None)`.
     pub fn existing() -> Result<Option<Self>> {
         let Some(dir) = PrivateDir::open(&Self::personal_base()?, false)? else {
             return Ok(None);
@@ -80,6 +93,9 @@ impl DeviceFingerprint {
     }
 
     /// Keep a single machine identity independent of HOME, XDG and sudo.
+    ///
+    /// # Errors
+    /// Fails if the ID under `/var/lib` cannot be safely read or initialized.
     pub fn load_system() -> Result<Self> {
         Self::load_from(Path::new("/var/lib"))
     }

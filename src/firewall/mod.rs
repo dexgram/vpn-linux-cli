@@ -84,6 +84,9 @@ fn idle_firewall() -> Result<Firewall<Nft>> {
 
 /// Validate a complete representative dual-stack ruleset in nft check mode.
 /// No rules are committed. The interface index is a numeric test value.
+///
+/// # Errors
+/// Requires root and a working `nft` that accepts the generated rules.
 pub fn check() -> Result<()> {
     let nft = firewall()?;
     let peers = ["192.0.2.1:443".parse()?, "[2001:db8::1]:443".parse()?];
@@ -99,6 +102,10 @@ pub fn check() -> Result<()> {
 
 /// The last kernel policy is distinct from the user preference and from
 /// the engine's connection state, particularly after a process crash.
+///
+/// # Errors
+/// Returns `Ok(None)` for an absent table. Inspection failures and ownership
+/// conflicts are errors.
 pub fn status() -> Result<Option<String>> {
     Ok(firewall()?.inspect()?.map(|snapshot| {
         if snapshot.exclusions() {
@@ -109,12 +116,21 @@ pub fn status() -> Result<Option<String>> {
     }))
 }
 
+/// Use the persistent override when present, otherwise the service default.
+///
+/// # Errors
+/// Fails on insufficient privileges or if the stored override cannot be locked
+/// or decoded.
 pub fn lockdown(default: KillSwitch) -> Result<bool> {
     Ok(State::lock()?.preference()?.unwrap_or(default.lockdown))
 }
 
 /// Persist a machine-wide override. None restores the system profile's value.
 /// Never tear down a live session's policy, even when switching lockdown off.
+///
+/// # Errors
+/// Fails on conflicting protection settings or a failed state or firewall
+/// update. An applied policy can outlive a failed preference write.
 pub fn set_lockdown(default: KillSwitch, preference: Option<bool>) -> Result<bool> {
     update_lockdown(State::lock()?, default, preference, |idle| {
         if !idle {
@@ -160,6 +176,10 @@ fn update_lockdown<R: Runner>(
 
 /// Run from the early systemd unit. SOCKS-only installations without an
 /// explicit lockdown preference have no nftables dependency.
+///
+/// # Errors
+/// Reports lock and policy errors. A damaged preference triggers a blocking
+/// policy when idle before the error is returned.
 pub fn early_boot(tun: Option<KillSwitch>) -> Result<()> {
     restore_on_boot(State::lock()?, tun, firewall)
 }
@@ -188,6 +208,10 @@ fn restore_on_boot<R: Runner>(
 
 /// Explicit recovery after a failed or forcibly stopped TUN. This command
 /// never disables lockdown or removes rules from an active session.
+///
+/// # Errors
+/// Fails if the host is locked down, a tunnel is in use or safe removal cannot
+/// be confirmed.
 pub fn release(default: KillSwitch) -> Result<()> {
     let state = State::lock()?;
     let _lease = state

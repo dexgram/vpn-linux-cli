@@ -16,6 +16,11 @@ pub struct DnsSettings {
 }
 
 impl DnsSettings {
+    /// Check explicit resolver settings without sending a DNS query.
+    ///
+    /// # Errors
+    /// Rejects more than eight entries, unsupported endpoints and embedded
+    /// credentials.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.upstreams.len() <= 8 && self.upstreams.iter().all(|s| valid_upstream(s)),
@@ -25,11 +30,15 @@ impl DnsSettings {
     }
 }
 
+/// Report whether the system resolver lists only LAN nameservers.
+///
 /// A protected TUN excludes LAN routes and blocks DNS on those routes.
-/// Inspect the resolver file without sending a query or changing DNS.
+/// An unreadable file or a malformed nameserver suppresses this advisory.
 /// A local stub (e.g. 127.0.0.53) can forward queries over the tunnel.
 pub fn system_dns_is_lan_only() -> bool {
     use rustix::fs::{Mode, OFlags, open};
+
+    const MAX_RESOLV_CONF: usize = 64 * 1024;
 
     // Follow the standard resolv.conf symlink, but never let a pipe hold up
     // the control thread, which also handles disconnects.
@@ -41,7 +50,6 @@ pub fn system_dns_is_lan_only() -> bool {
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
-    const MAX_RESOLV_CONF: usize = 64 * 1024;
     let mut config = String::new();
     matches!(
         file.take(MAX_RESOLV_CONF as u64 + 1)

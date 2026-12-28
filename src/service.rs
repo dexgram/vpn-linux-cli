@@ -104,6 +104,10 @@ impl ServiceConfig {
     pub const PATH: &str = "/etc/dexgram-vpn/config.toml";
 
     /// Check privileges and the API destination before requesting the account.
+    ///
+    /// # Errors
+    /// Reports privilege, authentication, identity import and profile update
+    /// errors. A concurrent edit detected before publication cancels the write.
     pub fn login(
         country: Option<&str>,
         read_account: impl FnOnce() -> Result<Account>,
@@ -125,6 +129,9 @@ impl ServiceConfig {
     }
 
     /// Read a private file owned by the effective user. No network or state changes.
+    ///
+    /// # Errors
+    /// Rejects missing, unsafe, oversized and invalid service profiles.
     pub fn load(path: &Path) -> Result<Self> {
         let (dir, name) = directory(path, false)?;
         let text = dir
@@ -135,6 +142,11 @@ impl ServiceConfig {
 
     /// Keep a private, locked copy of the old profile until the service is ready.
     /// The caller checks the destination while the current tunnel is still up.
+    ///
+    /// # Errors
+    /// Reports privilege, validation, publication or activation failures. After
+    /// a failed activation, rollback checks for intervening edits and reports
+    /// any recovery failure.
     pub fn apply_destination(
         destination: &Selection,
         check: impl FnOnce(Self) -> Result<()>,

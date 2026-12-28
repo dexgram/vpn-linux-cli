@@ -35,6 +35,10 @@ fn address() -> std::io::Result<SocketAddr> {
 
 /// Check the actual class membership after the supervisor has installed and
 /// read back the firewall, before exec opens any application sockets.
+///
+/// # Errors
+/// Fails if the controller, supervisor, local authorization or class membership
+/// cannot be confirmed. The caller must abort the launch on error.
 pub fn ready() -> Result<()> {
     net_cls::check_kernel()?;
     let stream = match UnixStream::connect_addr(&address()?) {

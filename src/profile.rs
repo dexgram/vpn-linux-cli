@@ -284,6 +284,10 @@ fn remember(
 impl Client {
     /// Validate the account and close the test session before writing anything.
     /// Validation never requests a VPN token or registers a device.
+    ///
+    /// # Errors
+    /// Reports authentication, storage and keyring failures. The new profile can
+    /// already be visible if directory sync or old key removal fails.
     pub fn remember(&self, account: Account, storage: Storage) -> Result<()> {
         remember(
             self,
@@ -298,21 +302,36 @@ impl Client {
 
 impl Account {
     /// Path of the personal profile, including any XDG override.
+    ///
+    /// # Errors
+    /// Fails when no absolute personal configuration directory can be resolved.
     pub fn profile_path() -> Result<PathBuf> {
         Ok(base_dir()?.join("dexgram-vpn").join(CONFIG))
     }
 
     /// The profile cannot change the authentication endpoint.
+    ///
+    /// # Errors
+    /// A missing profile yields `Ok(None)`. A different origin, broken profile
+    /// or failed keyring lookup is an error.
     pub fn remembered(origin: &str) -> Result<Option<Self>> {
         load(&base_dir()?, origin, &|| Command::new("secret-tool"))
     }
 
     /// Forget the local account and keep the device ID and other sessions.
+    ///
+    /// # Errors
+    /// Reports profile and keyring removal errors. Returns `Ok(false)` if no
+    /// profile exists.
     pub fn forget() -> Result<bool> {
         forget(&base_dir()?, &|| Command::new("secret-tool"))
     }
 
     /// For the private channel between the sudo process and its caller.
+    ///
+    /// # Errors
+    /// Rejects an unexpected identity or output descriptor and propagates
+    /// account retrieval and write errors.
     pub fn send_saved_to_parent(origin: &str) -> Result<()> {
         use rustix::fs::{fcntl_get_seals, fstat};
         use rustix::process::geteuid;

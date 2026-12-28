@@ -34,6 +34,10 @@ impl Selection {
         }
     }
 
+    /// Check the filter syntax without querying the catalog.
+    ///
+    /// # Errors
+    /// Rejects a malformed country code, city name or server domain.
     pub fn validate(&self) -> Result<()> {
         if let Some(country) = &self.country {
             ensure!(valid_country(country), "country must contain two letters.");
@@ -138,6 +142,10 @@ impl Catalog {
     }
 
     /// Validate local records exactly like the server list from the API.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON and lists with no usable server. Individual
+    /// malformed records are skipped.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
         let rows = serde_json::from_slice(bytes)
             .map_err(|_| anyhow::anyhow!("Invalid server list from the running VPN."))?;
@@ -156,10 +164,18 @@ impl Catalog {
         Ok(servers)
     }
 
+    /// Check a destination against this snapshot before requesting a switch.
+    ///
+    /// # Errors
+    /// Fails for invalid filters or if no record matches all supplied filters.
     pub fn check(&self, selection: &Selection) -> Result<()> {
         self.candidates(selection).map(drop)
     }
 
+    /// Return an owned subset in catalog order.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::check`].
     pub fn matching(&self, selection: &Selection) -> Result<Self> {
         Ok(Self(self.candidates(selection)?.cloned().collect()))
     }

@@ -68,6 +68,12 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Check engine prerequisites and reserve the local port for SOCKS or check
+    /// mode.
+    ///
+    /// # Errors
+    /// Fails if the engine or Linux facilities are missing, the port is busy or
+    /// the TUN cannot be used with the current privileges.
     pub fn new(client: Option<&Path>, mode: Mode, ipv4_only: bool) -> Result<Self> {
         let client = find_client(client)?;
         ensure!(
@@ -108,6 +114,11 @@ impl Prepared {
         })
     }
 
+    /// Configure the system firewall and tunnel resolvers before connecting.
+    ///
+    /// # Errors
+    /// Rejects non-TUN modes, lockdown without a kill switch and invalid DNS
+    /// settings.
     pub fn with_tun_settings(mut self, killswitch: KillSwitch, dns: DnsSettings) -> Result<Self> {
         ensure!(
             self.mode == Mode::Tun,
