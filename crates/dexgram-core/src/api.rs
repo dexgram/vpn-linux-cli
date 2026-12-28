@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Account, Catalog, DeviceFingerprint, Selection, Server};
+use crate::{Account, Catalog, DeviceFingerprint, Selection, Server, ServerFilter};
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const LOGIN: &str = "/v1/auth/account-id";
@@ -281,12 +281,19 @@ impl<'a, T: Transport> Session<'a, T> {
     /// # Errors
     /// Fails on invalid filters, a failed request or no usable match.
     pub fn catalog(&self, selection: &Selection) -> Result<Catalog> {
-        selection.validate()?;
+        self.catalog_for(&selection.filter()?)
+    }
+
+    /// Fetch servers with a filter prepared before login.
+    ///
+    /// # Errors
+    /// Fails if the request fails or there is no usable match.
+    pub fn catalog_for(&self, filter: &ServerFilter<'_>) -> Result<Catalog> {
         let response: Servers = Request::Servers {
             bearer: &self.bearer,
         }
         .decode(self.api)?;
-        Catalog::parse(response.servers, selection)
+        Catalog::parse(response.servers, filter)
     }
 
     /// Keep a full catalog for switches. Only load the device after confirming
@@ -300,9 +307,20 @@ impl<'a, T: Transport> Session<'a, T> {
         selection: &Selection,
         load_device: impl FnOnce() -> Result<DeviceFingerprint>,
     ) -> Result<(Catalog, Access)> {
-        selection.validate()?;
-        let catalog = self.catalog(&Selection::default())?;
-        let candidates = catalog.candidates(selection)?;
+        self.provision_for(&selection.filter()?, load_device)
+    }
+
+    /// Provision a gateway with a filter prepared before login.
+    ///
+    /// # Errors
+    /// Same errors and device registration effects as [`Self::provision`].
+    pub fn provision_for(
+        self,
+        filter: &ServerFilter<'_>,
+        load_device: impl FnOnce() -> Result<DeviceFingerprint>,
+    ) -> Result<(Catalog, Access)> {
+        let catalog = self.catalog_for(&ServerFilter::default())?;
+        let candidates = catalog.candidates(filter)?;
         let device = load_device()?;
         let vpn: VpnToken = Request::Token {
             bearer: &self.bearer,

@@ -503,7 +503,7 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::tests::test_access;
+    use crate::api::tests::{offline_backend, test_access};
 
     fn launch(script: &str) -> Running {
         let file = memory_file(&test_access(), Mode::Socks(19876), false, &[]).unwrap();
@@ -526,6 +526,25 @@ mod tests {
             dns: DnsSettings::default(),
             preserve: Arc::default(),
         }
+    }
+
+    #[test]
+    fn connect_rejects_malformed_filters_before_login() {
+        let invalid = crate::Selection {
+            city: Some("   ".into()),
+            ..crate::Selection::default()
+        };
+        let error = offline_backend()
+            .connect_with_device(
+                crate::Account::parse("0123456789012345").unwrap(),
+                &invalid,
+                for_test(Mode::Check(0)),
+                || panic!("unexpected device lookup"),
+                &AtomicBool::new(false),
+                |_| panic!("unexpected tunnel event"),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid city name.");
     }
 
     const READY: &str = r#"

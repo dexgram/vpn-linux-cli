@@ -4,6 +4,7 @@ use std::io::Read;
 
 use anyhow::Result;
 use dexgram_core::{Account, Catalog, DeviceFingerprint, Request, Selection, Session, Transport};
+use serde_json::json;
 
 const DEVICE: &str = "ffa81a79-4059-4a56-a4bc-1a66e9bd73fd";
 
@@ -13,6 +14,37 @@ const PROVISION_CALLS: [&str; 4] = [
     "/v1/vpn/token",
     "/v1/auth/logout",
 ];
+
+#[test]
+fn requests_use_the_expected_json_and_bearer_token() -> Result<()> {
+    let account = Account::parse("0123-4567 8901-2345")?;
+    let device = DeviceFingerprint::parse(DEVICE)?;
+    let bearer = "test.session";
+
+    for (request, expected_bearer, expected_body) in [
+        (
+            Request::Login(&account),
+            None,
+            Some(json!({"accountId": "0123456789012345"})),
+        ),
+        (Request::Servers { bearer }, Some(bearer), None),
+        (
+            Request::Token {
+                bearer,
+                device: &device,
+            },
+            Some(bearer),
+            Some(json!({"deviceFingerprint": DEVICE})),
+        ),
+        (Request::Logout { bearer }, Some(bearer), Some(json!({}))),
+        (Request::Health, None, None),
+    ] {
+        let body = request.body().map(serde_json::to_value).transpose()?;
+        assert_eq!(body, expected_body, "{}", request.path());
+        assert_eq!(request.bearer(), expected_bearer, "{}", request.path());
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Api {
@@ -68,13 +100,49 @@ fn malformed_filters_stop_before_catalog_access_and_logout_failure_is_reported()
         server: Some("example.org:443".into()),
         ..Selection::default()
     };
-    let result = session.provision(&invalid, || panic!("unexpected device lookup"));
-    assert!(result.err().unwrap().to_string().contains("domain"));
+    let catalog = session.catalog(&invalid).err().unwrap();
+    let provision = session
+        .provision(&invalid, || panic!("unexpected device lookup"))
+        .err()
+        .unwrap();
+    for error in [catalog, provision] {
+        assert_eq!(
+            error.to_string(),
+            "server must be a domain from the catalog."
+        );
+    }
     assert_eq!(
         *api.calls.borrow(),
         ["/v1/auth/account-id", "/v1/auth/logout"]
     );
     assert_eq!(*warnings.borrow(), ["API logout was not confirmed."]);
+}
+
+#[test]
+fn prepared_filter_lists_only_matching_servers_without_requesting_credentials() -> Result<()> {
+    let selection = Selection {
+        country: Some("us".into()),
+        ..Selection::default()
+    };
+    let filter = selection.filter()?;
+    let api = Api::default();
+    let account = Account::parse("0123456789012345")?;
+    let warned = Cell::new(false);
+    let servers = Session::login(&api, &account, &|_| warned.set(true))?
+        .catalog_for(&filter)?
+        .into_servers();
+
+    let domains: Vec<_> = servers
+        .iter()
+        .map(|server| server.domain.as_str())
+        .collect();
+    assert_eq!(domains, ["other.test", "us.test"]);
+    assert!(!warned.get());
+    assert_eq!(
+        *api.calls.borrow(),
+        ["/v1/auth/account-id", "/v1/vpn/servers", "/v1/auth/logout"]
+    );
+    Ok(())
 }
 
 #[test]

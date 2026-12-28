@@ -10,7 +10,9 @@ use anyhow::{Result, ensure};
 use zeroize::Zeroizing;
 
 pub use api::{Access, AccountRejected, Request, Session, Transport, check_health};
-pub use catalog::{Catalog, NoMatchingServers, Selection, Server, valid_country, valid_domain};
+pub use catalog::{
+    Catalog, NoMatchingServers, Selection, Server, ServerFilter, valid_country, valid_domain,
+};
 
 /// A validated account number that is cleared on drop.
 pub struct Account(Zeroizing<String>);

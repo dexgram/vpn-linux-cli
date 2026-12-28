@@ -89,21 +89,23 @@ impl Client {
     /// their in-memory catalog instead, even if the current route has failed.
     ///
     /// # Errors
-    /// Fails on login, an invalid API response or an empty selection result.
+    /// Rejects invalid filters before login. Also reports authentication,
+    /// catalog and matching failures.
     pub fn check_destination(&self, account: &Account, selection: &Selection) -> Result<()> {
+        let filter = selection.filter()?;
         let session = account.login(self)?;
-        session.catalog(selection).map(drop)
+        session.catalog_for(&filter).map(drop)
     }
 
     /// Return the matching servers ordered by load, then domain.
     ///
     /// # Errors
-    /// Fails if authentication or the catalog request fails, or no usable server
-    /// matches.
+    /// Returns the same errors as [`Self::check_destination`].
     pub fn list(&self, account: Account, selection: &Selection) -> Result<Vec<Server>> {
+        let filter = selection.filter()?;
         let session = account.login(self)?;
         drop(account);
-        Ok(session.catalog(selection)?.into_servers())
+        Ok(session.catalog_for(&filter)?.into_servers())
     }
 
     /// Close the API session before starting the engine.
@@ -136,8 +138,8 @@ impl Client {
     /// and server filtering.
     ///
     /// # Errors
-    /// Propagates identity provider failures as well as the errors of
-    /// [`Self::connect`].
+    /// Rejects invalid filters before enabling protection or logging in.
+    /// Propagates identity provider failures and the errors of [`Self::connect`].
     pub fn connect_with_device(
         &self,
         account: Account,
@@ -148,6 +150,7 @@ impl Client {
         mut notify: impl FnMut(Event<'_>),
     ) -> Result<()> {
         check_stop(stop)?;
+        let filter = selection.filter()?;
         let preserve = prepared.preserve_on_stop();
         firewall::with_protection(prepared.protection(), stop, &preserve, |mut guard| {
             let backend = guard
@@ -161,7 +164,7 @@ impl Client {
             if let Some(guard) = guard.as_deref_mut() {
                 guard.verify()?;
             }
-            let (catalog, access) = session.provision(selection, || {
+            let (catalog, access) = session.provision_for(&filter, || {
                 check_stop(stop)?;
                 if let Some(guard) = guard.as_deref_mut() {
                     guard.verify()?;

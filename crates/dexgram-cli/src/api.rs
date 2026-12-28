@@ -385,6 +385,32 @@ pub(crate) mod tests {
         crate::Account::parse(ACCOUNT).unwrap().login(api).unwrap()
     }
 
+    pub(crate) fn offline_backend() -> Backend {
+        // Any login attempt fails locally, before opening a socket.
+        Backend {
+            origin: parse_origin("http://127.0.0.1").unwrap(),
+            client: http_builder().https_only(true).build().unwrap(),
+        }
+    }
+
+    #[test]
+    fn catalog_operations_reject_malformed_filters_before_login() {
+        let client = offline_backend();
+        let account = crate::Account::parse(ACCOUNT).unwrap();
+        let invalid = Selection {
+            server: Some("example.org:443".into()),
+            ..Selection::default()
+        };
+        let check = client.check_destination(&account, &invalid).unwrap_err();
+        let list = client.list(account, &invalid).err().unwrap();
+        for error in [check, list] {
+            assert_eq!(
+                error.to_string(),
+                "server must be a domain from the catalog."
+            );
+        }
+    }
+
     pub(crate) fn test_access() -> Access {
         let api = Mock {
             servers: json!([
