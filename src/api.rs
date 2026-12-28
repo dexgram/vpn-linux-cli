@@ -198,40 +198,36 @@ impl fmt::Display for NetworkIssue {
 
 impl Error for NetworkIssue {}
 
+fn socks_issue(reason: &str) -> NetworkIssue {
+    use NetworkIssue::{LocalPort, Message};
+    match reason {
+        "failed to create underlying connection" => LocalPort,
+        "general server failure" => Message("SOCKS5 proxy reported a general failure (01)"),
+        "connection not allowed" => Message("connection blocked by the SOCKS5 proxy (02)"),
+        "network unreachable" => Message("network unreachable through SOCKS5 (03)"),
+        "host unreachable" => Message("DexGram host unreachable through SOCKS5 (04)"),
+        "connection refused" => Message("connection to DexGram refused through SOCKS5 (05)"),
+        "ttl expired" => Message("SOCKS5 TTL expired (06)"),
+        "command not supported" => Message("SOCKS5 proxy does not support CONNECT (07)"),
+        "address type not supported" => Message("address type rejected by the SOCKS5 proxy (08)"),
+        "io error during socks handshake" => Message("SOCKS5 handshake interrupted"),
+        "failed parsing server response" => Message("invalid SOCKS5 response"),
+        _ => Message("SOCKS5 handshake failed"),
+    }
+}
+
 // reqwest reports both SOCKS and TLS failures as is_connect().
 // Keep recognized causes only. Never display raw network messages.
 fn connection_issue(error: &(dyn Error + 'static), proxy: bool) -> NetworkIssue {
-    use NetworkIssue::{LocalPort, Message};
+    use NetworkIssue::Message;
 
     let mut cause = Some(error);
     while let Some(current) = cause {
-        let text = current.to_string().to_ascii_lowercase();
+        let mut text = current.to_string();
+        text.make_ascii_lowercase();
         if proxy {
             if let Some(reason) = text.strip_prefix("socks error: ") {
-                return match reason {
-                    "failed to create underlying connection" => LocalPort,
-                    "general server failure" => {
-                        Message("SOCKS5 proxy reported a general failure (01)")
-                    }
-                    "connection not allowed" => {
-                        Message("connection blocked by the SOCKS5 proxy (02)")
-                    }
-                    "network unreachable" => Message("network unreachable through SOCKS5 (03)"),
-                    "host unreachable" => Message("DexGram host unreachable through SOCKS5 (04)"),
-                    "connection refused" => {
-                        Message("connection to DexGram refused through SOCKS5 (05)")
-                    }
-                    "ttl expired" => Message("SOCKS5 TTL expired (06)"),
-                    "command not supported" => {
-                        Message("SOCKS5 proxy does not support CONNECT (07)")
-                    }
-                    "address type not supported" => {
-                        Message("address type rejected by the SOCKS5 proxy (08)")
-                    }
-                    "io error during socks handshake" => Message("SOCKS5 handshake interrupted"),
-                    "failed parsing server response" => Message("invalid SOCKS5 response"),
-                    _ => Message("SOCKS5 handshake failed"),
-                };
+                return socks_issue(reason);
             }
         }
         if text.contains("invalid peer certificate") || text.contains("certificate verify failed") {
@@ -714,6 +710,18 @@ mod tests {
         assert!(
             classify("SOCKS error: failed to create underlying connection").contains("proxy port")
         );
+        for (reason, code) in [
+            ("general server failure", "(01)"),
+            ("connection not allowed", "(02)"),
+            ("network unreachable", "(03)"),
+            ("ttl expired", "(06)"),
+            ("command not supported", "(07)"),
+            ("address type not supported", "(08)"),
+        ] {
+            let issue = std::io::Error::other(format!("SOCKS error: {reason}"));
+            assert!(connection_issue(&issue, true).to_string().contains(code));
+            assert!(!connection_issue(&issue, false).to_string().contains(code));
+        }
         assert!(classify("SOCKS error: host unreachable").contains("(04)"));
         assert!(classify("SOCKS error: connection refused").contains("(05)"));
         assert!(classify("SOCKS error: io error during SOCKS handshake").contains("handshake"));
