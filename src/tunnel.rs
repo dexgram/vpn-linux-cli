@@ -695,7 +695,15 @@ mod tests {
     #[test]
     #[ignore = "requires the official trusttunnel_client executable"]
     fn official_client_parses_memory_file() {
-        let path = env::var_os("TRUSTTUNNEL_TEST_CLIENT").map(PathBuf::from);
+        // Cargo runs this test from target/<profile>/deps, one level below the CLI.
+        let path = env::var_os("TRUSTTUNNEL_TEST_CLIENT")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/libexec/dexgram-vpn")
+                    .join(CLIENT);
+                bundled.is_file().then_some(bundled)
+            });
         let client = find_client(path.as_deref()).unwrap();
         for (mode, dns) in [
             (Mode::Check(19876), vec![]),

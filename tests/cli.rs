@@ -1,9 +1,36 @@
+use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let name = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let root = std::env::temp_dir().join(format!("dexgram-cli-test-{}", name.trim()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "Cannot remove test directory {} — {error}",
+                self.0.display()
+            );
+        }
+    }
+}
 
 fn client() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dexgram-vpn"));
-    cmd.env_remove("DEXGRAM_PIN_PRIMARY")
+    cmd.env_remove("SUDO_UID")
+        .env_remove("SUDO_GID")
+        .env_remove("DEXGRAM_PIN_PRIMARY")
         .env_remove("DEXGRAM_PIN_BACKUP")
         .env("DEXGRAM_BACKEND_URL", "https://api.example.invalid")
         .stdin(Stdio::null());
@@ -51,6 +78,7 @@ fn exclude_launcher_is_a_separate_binary_and_never_treats_flags_as_an_app() {
         format!("dexgram-vpn-exclude {}\n", env!("CARGO_PKG_VERSION"))
     );
     let output = Command::new(binary).arg("--help").output().unwrap();
+    assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("--check") && text.contains("direct IP") && text.contains("net_cls"));
     assert!(!text.contains("--in-scope"));
@@ -68,19 +96,19 @@ fn exclude_launcher_is_a_separate_binary_and_never_treats_flags_as_an_app() {
 #[test]
 fn login_explains_storage_and_uses_the_effective_personal_path() {
     let help = client().args(["login", "--help"]).output().unwrap();
+    assert!(help.status.success());
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("~/.config/dexgram-vpn/config.toml"));
     assert!(text.contains("sudo dexgram-vpn login --system"));
     assert!(text.contains("/etc/dexgram-vpn/config.toml"));
     for (flag, storage) in [(None, "keyring"), (Some("--file"), "plain text")] {
         let out = client()
-            .env_remove("SUDO_UID")
-            .env_remove("SUDO_GID")
             .env("XDG_CONFIG_HOME", "/example/profile")
             .args(["login", "--account-stdin"])
             .args(flag)
             .output()
             .unwrap();
+        assert!(!out.status.success());
         let msg = String::from_utf8(out.stderr).unwrap();
         assert!(msg.contains("/example/profile/dexgram-vpn/config.toml"));
         assert!(msg.contains(storage) && msg.contains("16 digits"));
@@ -145,23 +173,20 @@ fn system_login_checks_privileges_and_origin_before_requesting_a_number() {
 
 #[test]
 fn sudo_helper_reads_only_the_user_state_and_never_uses_the_api() {
-    use std::fs;
-    use std::os::unix::fs::DirBuilderExt;
-    let name = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
-    let root = std::env::temp_dir().join(format!("dexgram-sudo-test-{}", name.trim()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let temp = TempDir::new();
+    let root = &temp.0;
     let mut helper = client();
     helper
         .arg("internal-device-id")
         .env_clear()
         .env("DEXGRAM_BACKEND_URL", "intentionally-invalid")
-        .env("XDG_STATE_HOME", &root);
+        .env("XDG_STATE_HOME", root);
     let device = root.join("dexgram-vpn/device-id");
     let mut existing = client();
     existing
         .args(["internal-device-id", "--existing-only"])
         .env_clear()
-        .env("XDG_STATE_HOME", &root);
+        .env("XDG_STATE_HOME", root);
     let absent = existing.output().unwrap();
     assert_eq!(
         absent.status.success(),
@@ -185,7 +210,6 @@ fn sudo_helper_reads_only_the_user_state_and_never_uses_the_api() {
         assert_eq!(result.stdout, second.stdout);
         assert_eq!(result.stdout, existing.output().unwrap().stdout);
     }
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -242,17 +266,10 @@ fn unsafe_backend_fails_before_login() {
 
 #[test]
 fn private_profile_is_bound_to_the_api_and_stdin_is_an_explicit_override() {
-    use std::fs;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    let name = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
-    let root = std::env::temp_dir().join(format!("dexgram-config-test-{}", name.trim()));
+    let temp = TempDir::new();
+    let root = &temp.0;
     let dir = root.join("dexgram-vpn");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dir)
-        .unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let file = dir.join("config.toml");
     let profile =
         "storage = 'file'\norigin = 'https://other.invalid'\naccount_id = '0123456789012345'\n";
@@ -261,10 +278,8 @@ fn private_profile_is_bound_to_the_api_and_stdin_is_an_explicit_override() {
     let run = |args: &[&str]| {
         let out = client()
             .args(args)
-            .env_remove("SUDO_UID")
-            .env_remove("SUDO_GID")
-            .env("XDG_CONFIG_HOME", &root)
-            .env("XDG_STATE_HOME", &root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("XDG_STATE_HOME", root)
             .output()
             .unwrap();
         for stream in [&out.stdout, &out.stderr] {
@@ -292,17 +307,12 @@ fn private_profile_is_bound_to_the_api_and_stdin_is_an_explicit_override() {
     assert!(!file.exists());
     assert!(!dir.join("device-id").exists());
     assert!(run(&["logout"]).status.success());
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
 fn service_check_is_private_offline_and_independent_of_personal_settings() {
-    use std::fs;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
-
-    let name = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
-    let root = std::env::temp_dir().join(format!("dexgram-system-test-{}", name.trim()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let temp = TempDir::new();
+    let root = &temp.0;
     let path = root.join("config.toml");
     let profile = "mode = 'tun'\naccount_id = '0123456789012345'\n";
     let run = |args: &[&str]| {
@@ -361,9 +371,9 @@ fn service_check_is_private_offline_and_independent_of_personal_settings() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(run(&check).status.code(), Some(78));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(run(&check).status.code(), Some(78));
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let other = root.join("original");
     fs::rename(&path, &other).unwrap();
     symlink(&other, &path).unwrap();
@@ -371,5 +381,4 @@ fn service_check_is_private_offline_and_independent_of_personal_settings() {
     fs::remove_file(&path).unwrap();
     fs::hard_link(&other, &path).unwrap();
     assert_eq!(run(&check).status.code(), Some(78));
-    fs::remove_dir_all(&root).unwrap();
 }
