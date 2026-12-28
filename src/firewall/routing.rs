@@ -156,19 +156,33 @@ impl Routes {
     }
 
     pub fn recover() -> Result<()> {
-        for family in families() {
-            remove_owned(family)?;
-        }
-        Ok(())
+        remove_rules(families(), remove_owned)
     }
+}
+
+fn remove_rules(
+    families: impl IntoIterator<Item = &'static str>,
+    mut remove: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    // IPv4 conflicts must not strand our independent IPv6 rule.
+    let mut failures = Vec::new();
+    for family in families {
+        if let Err(error) = remove(family) {
+            failures.push(format!("{family} {error:#}"));
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join(", "));
+    Ok(())
 }
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        for &family in &self.owned {
-            if let Err(error) = remove_owned(family) {
-                eprintln!("Warning — cannot remove the DexGram exclusion rule. {error}");
-            }
+        use std::io::Write;
+        if let Err(error) = remove_rules(self.owned.drain(..), remove_owned) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Warning — cannot remove DexGram exclusion rules. {error}"
+            );
         }
     }
 }
@@ -176,6 +190,15 @@ impl Drop for Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_attempts_both_families_and_reports_each_failure() {
+        let error =
+            remove_rules(["-4", "-6"], |family| anyhow::bail!("failed on {family}")).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("failed on -4"));
+        assert!(message.contains("failed on -6"));
+    }
 
     #[test]
     fn never_adopt_another_managers_rule() {
