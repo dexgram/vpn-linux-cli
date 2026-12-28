@@ -38,7 +38,7 @@ fn count(nft: &Nft) -> Result<u64> {
     let doc: Value = serde_json::from_slice(&output)?;
     doc["nftables"]
         .as_array()
-        .unwrap()
+        .context("Missing nftables objects.")?
         .iter()
         .filter_map(|obj| obj["rule"]["expr"].as_array())
         .flatten()
@@ -58,7 +58,10 @@ fn probe(nft: &Nft, dest: &str, tcp: bool, allowed: bool) -> Result<()> {
         } else {
             "[::]:0"
         })?;
-        let _ = socket.send_to(b"test", addr);
+        let sent = socket.send_to(b"test", addr);
+        if allowed {
+            assert_eq!(sent?, 4);
+        }
     }
     assert_eq!(
         count(nft)? > before,
@@ -126,9 +129,13 @@ fn isolated_firewall() -> Result<()> {
         ip(cmd)?;
     }
 
-    let link: Vec<Value> = serde_json::from_slice(&ip("-j link show dexgram0")?)?;
+    #[derive(Deserialize)]
+    struct Interface {
+        ifindex: u32,
+    }
+    let [link]: [Interface; 1] = serde_json::from_slice(&ip("-j link show dexgram0")?)?;
     let tun = Link {
-        index: link[0]["ifindex"].as_u64().unwrap() as u32,
+        index: link.ifindex,
         addresses: vec!["172.16.0.2".parse()?],
     };
     let peers = ["203.0.113.8:443".parse()?, "[2001:db8:2::8]:443".parse()?];
