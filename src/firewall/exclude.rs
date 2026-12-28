@@ -24,6 +24,7 @@ use crate::private::PrivateDir;
 
 const READY: &str = "ready";
 const REGISTRY: &str = "network-classes";
+const MAX_REGISTRY_BYTES: u64 = 32 * 1024;
 
 // The kernel ID prevents reuse of an old grant after a group is recreated.
 pub(super) type Classes = BTreeMap<u32, u64>;
@@ -158,14 +159,19 @@ fn same_user(status: &str, uid: u32) -> bool {
 }
 
 fn saved(dir: &PrivateDir) -> Result<Classes> {
-    let Some(data) = dir.read(REGISTRY, 32 * 1024)? else {
+    let Some(data) = dir.read(REGISTRY, MAX_REGISTRY_BYTES)? else {
         return Ok(Classes::new());
     };
     Ok(serde_json::from_str(&data)?)
 }
 
 fn remember(dir: &PrivateDir, classes: &Classes) -> Result<()> {
-    dir.publish(REGISTRY, &serde_json::to_vec(classes)?, true)?;
+    let data = serde_json::to_vec(classes)?;
+    ensure!(
+        data.len() as u64 <= MAX_REGISTRY_BYTES,
+        "Network class registry too large."
+    );
+    dir.publish(REGISTRY, &data, true)?;
     Ok(())
 }
 
@@ -373,6 +379,17 @@ mod tests {
         assert!(saved(&dir).unwrap().is_empty());
         dir.publish(REGISTRY, b"bad", true).unwrap();
         assert!(saved(&dir).is_err());
+    }
+
+    #[test]
+    fn an_oversized_registry_cannot_replace_the_last_readable_grant() {
+        let temp = crate::device::tests::StateDir::new();
+        let dir = PrivateDir::open(temp.base(), true).unwrap().unwrap();
+        let previous = Classes::from([(1000, 7)]);
+        remember(&dir, &previous).unwrap();
+        let oversized = (0..4096).map(|uid| (uid, u64::MAX)).collect();
+        assert!(remember(&dir, &oversized).is_err());
+        assert_eq!(saved(&dir).unwrap(), previous);
     }
 
     #[test]
