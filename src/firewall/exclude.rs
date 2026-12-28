@@ -215,7 +215,21 @@ impl Exclusions {
     }
 
     pub fn request(&self) -> Option<Peer> {
-        let (stream, _) = self.listener.accept().ok()?;
+        use std::io::ErrorKind;
+        let stream = match self.listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                return None;
+            }
+            Err(error) => {
+                crate::warn(format_args!("cannot accept an exclusion request. {error}"));
+                return None;
+            }
+        };
+        // Ignore clients that disappear before they can be identified.
+        // A lost reply always prevents the launcher from starting the app.
         let mut peer = Peer::new(stream).ok()?;
         if let Err(error) = peer.verify().and_then(|_| login::authorize(peer.uid)) {
             let _ = peer.stream.write_all(error.to_string().as_bytes());
@@ -230,7 +244,7 @@ impl<R: Runner> Protection<R> {
         match Exclusions::listen(link) {
             Ok(session) => self.exclusions = Some(session),
             Err(error) => {
-                eprintln!("Warning — application exclusions unavailable. {error}");
+                crate::warn(format_args!("application exclusions unavailable. {error}"));
                 return Ok(());
             }
         }
@@ -252,7 +266,9 @@ impl<R: Runner> Protection<R> {
                 .verify(&self.expected)
                 .context("Cannot verify the firewall after an exclusion failed.")?;
             if request.is_none() {
-                eprintln!("Warning — cannot update application exclusions. {error:#}");
+                crate::warn(format_args!(
+                    "cannot update application exclusions. {error:#}"
+                ));
             }
         }
         if let Some(mut peer) = request {
@@ -284,7 +300,15 @@ impl<R: Runner> Protection<R> {
             &self.lease,
             &mut classes,
             reconnect,
-            |uid| classifier.populated(uid),
+            |uid| {
+                classifier.populated(uid).unwrap_or_else(|error| {
+                    // An unreadable grant must be revoked as well.
+                    crate::warn(format_args!(
+                        "cannot inspect network class {uid}. {error:#}"
+                    ));
+                    None
+                })
+            },
             login::authorize,
         )?;
         if let Some(peer) = request {
@@ -308,12 +332,12 @@ impl<R: Runner> Protection<R> {
             let split = || policy(Phase::Excluding(&session.link, &classes));
             self.nft.check(split()).context("Application exclusions require nftables meta cgroup (net_cls), conntrack and NAT support.")?;
             let new_routes = session.routes.is_none().then(Routes::install).transpose()?;
-            ensure!(
-                classes
-                    .iter()
-                    .all(|(&uid, &id)| classifier.populated(uid) == Some(id)),
-                "The network class changed during setup. Try again."
-            );
+            for (&uid, &id) in &classes {
+                ensure!(
+                    classifier.populated(uid)? == Some(id),
+                    "The network class changed during setup. Try again."
+                );
+            }
             self.expected = self.nft.apply(split())?;
             if let Some(routes) = new_routes {
                 session.routes = Some(routes);
@@ -321,12 +345,16 @@ impl<R: Runner> Protection<R> {
         }
         for &uid in session.active.keys() {
             if !classes.contains_key(&uid) {
-                classifier.remove_empty(uid);
+                if let Err(error) = classifier.remove_empty(uid) {
+                    crate::warn(format_args!("cannot remove network class {uid}. {error}"));
+                }
             }
         }
         session.active = classes;
         if let Err(error) = remember(&self.lease, &session.active) {
-            eprintln!("Warning — cannot save application exclusions for reconnect. {error:#}");
+            crate::warn(format_args!(
+                "cannot save application exclusions for reconnect. {error:#}"
+            ));
         }
         Ok(())
     }
