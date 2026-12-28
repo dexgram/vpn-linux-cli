@@ -1,11 +1,13 @@
-dexgram-vpn (0.1.1-1) UNRELEASED; urgency=medium
+dexgram-vpn (0.1.3-1) UNRELEASED; urgency=medium
 
   * Install dexgram-vpn-exclude alongside the VPN client.
   * Support per-application exclusions on protected TUN connections.
   * Use the kernel net_cls controller to preserve exclusions across
     desktop scope changes without requiring an administrator password.
+  * Check the final output interface after rerouting excluded traffic.
+  * Release TUN session locks explicitly when a session ends.
 
- -- DexGram VPN maintainers <dexgram@users.noreply.github.com>  Sun, 27 Dec 2026 23:14:02 +0000
+ -- DexGram VPN maintainers <dexgram@users.noreply.github.com>  Mon, 28 Dec 2026 01:14:42 +0000
 
 dexgram-vpn (0.1.0-1) unstable; urgency=medium
 

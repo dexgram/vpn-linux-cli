@@ -28,7 +28,7 @@ without them.
 
 ### Excluding an application
 
-Packages built from the 0.1.1 test branch also install
+Development packages built from `main` (0.1.3) also install
 `/usr/bin/dexgram-vpn-exclude`. The published 0.1.0 package predates this
 feature. After upgrading, restart the VPN service to load the matching
 supervisor. From a local user session with a protected TUN connected, run
@@ -50,7 +50,7 @@ On a minimal installation check that `libpam-systemd` is installed and
 `systemd-logind` is running. An account with only a remote SSH session
 cannot request an exclusion. No system-wide polkit rule is needed.
 
-See [application exclusions](https://github.com/dexgram/vpn-linux-cli/blob/0.1.1/docs/firewall.md#application-exclusions)
+See [application exclusions](https://github.com/dexgram/vpn-linux-cli/blob/main/docs/firewall.md#application-exclusions)
 for the network requirements and privacy implications.
 
 ### Only for a package with `~external` in its name
@@ -61,8 +61,8 @@ and verify the pinned archive as your normal user. The personal client
 can use this directory directly.
 
 ```sh
-sha256sum -c dexgram-vpn_0.1.1~external1-1_amd64.deb.sha256 &&
-sudo apt install curl ./dexgram-vpn_0.1.1~external1-1_amd64.deb
+sha256sum -c dexgram-vpn_0.1.3~external1-1_amd64.deb.sha256 &&
+sudo apt install curl ./dexgram-vpn_0.1.3~external1-1_amd64.deb
 engine="$HOME/.local/opt/trusttunnel_client"
 /usr/libexec/dexgram-vpn/fetch-engine --output "$engine"
 ```

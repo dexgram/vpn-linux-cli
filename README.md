@@ -7,10 +7,10 @@ for the whole machine. You need an active subscription and your 16-digit
 DexGram account number.
 
 > [!NOTE]
-> **0.1.1 test branch.** This branch adds [per-application exclusions](#exclude-an-application).
-> The stable 0.1.0 downloads do not include the new launcher. To test it,
-> use the [Debian or Ubuntu build](#test-011-on-debian-or-ubuntu) or
-> [NixOS branch import](#test-011-on-nixos).
+> **Development version 0.1.3 on `main`.** The latest published version is
+> **0.1.0**. To try [per-application exclusions](#exclude-an-application)
+> before the next release, [build the Debian or Ubuntu package](#test-main-on-debian-or-ubuntu)
+> or [follow `main` on NixOS](#test-main-on-nixos).
 
 | Distribution | Installation | Testing status |
 | --- | --- | --- |
@@ -59,20 +59,20 @@ For a [SOCKS5 proxy](#use-a-local-socks5-proxy), you can skip system DNS
 setup. For a system-wide VPN, check the resolver on [Debian 13](#debian-13)
 or [Ubuntu 24.04 LTS](#ubuntu-2404-lts) before connecting.
 
-### Test 0.1.1 on Debian or Ubuntu
+### Test `main` on Debian or Ubuntu
 
-From a checkout of this branch, [build the package](docs/releasing.md#test-a-local-debian-build)
-and install the local build instead of the 0.1.0 download. For amd64, run
+From a checkout of `main`, [build the package](docs/releasing.md#test-a-local-debian-build)
+and install it locally. For the 0.1.3 development build on amd64, run
 
 ```sh
 ./scripts/build-deb
 cd target/dist
-sha256sum --check dexgram-vpn_0.1.1-1_amd64.deb.sha256 &&
-sudo apt install ./dexgram-vpn_0.1.1-1_amd64.deb
+sha256sum --check dexgram-vpn_0.1.3-1_amd64.deb.sha256 &&
+sudo apt install ./dexgram-vpn_0.1.3-1_amd64.deb
 ```
 
 If you already installed another test build with the same version, run
-`sudo apt install --reinstall ./dexgram-vpn_0.1.1-1_amd64.deb` instead.
+`sudo apt install --reinstall ./dexgram-vpn_0.1.3-1_amd64.deb` instead.
 If upgrading a running service, restart it from a local console with
 `sudo systemctl restart dexgram-vpn`. This interrupts the connection.
 
@@ -117,7 +117,7 @@ to test network outages and recovery on a disposable machine.
 The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel, networking
 tools and systemd units. Open `/etc/nixos/configuration.nix` with `sudoedit`.
 Choose **one** of the following imports and add it inside your existing
-`imports = [ ... ];` list. Keep the other imports. Both options work without
+`imports = [ ... ];` list. Keep the other imports. All three options work without
 flakes or a local checkout.
 
 ### Follow stable releases on NixOS
@@ -154,19 +154,19 @@ the [commit for release 0.1.0](https://github.com/dexgram/vpn-linux-cli/commit/b
 in "${dexgram.outPath}/nixos-module.nix")
 ```
 
-### Test 0.1.1 on NixOS
+### Test `main` on NixOS
 
-To follow the test branch on GitHub, use this import instead of either
-stable example. If you already have a top-level `dexgram = builtins.fetchGit`
-block, change its `ref` to `"refs/heads/0.1.1"` and remove the pinned `rev`.
+To test the development version, use this import to follow `main` on GitHub.
+If you already have a top-level `dexgram = builtins.fetchGit` block,
+change its `ref` to `"refs/heads/main"` and remove any pinned `rev`.
 Keep your existing `imports` entry.
 
 ```nix
-# DexGram VPN 0.1.1 test branch
+# DexGram VPN development branch
 (let
   dexgram = builtins.fetchGit {
     url = "https://github.com/dexgram/vpn-linux-cli.git";
-    ref = "refs/heads/0.1.1";
+    ref = "refs/heads/main";
   };
 in "${dexgram.outPath}/nixos-module.nix")
 ```
@@ -338,7 +338,7 @@ running `login` again.
 ## Exclude an application
 
 > [!WARNING]
-> **Experimental in 0.1.1.** Update both the launcher and the running
+> **Experimental in 0.1.3.** Update both the launcher and the running
 > VPN service before testing. Excluded applications expose your
 > **direct IP address** to the sites they contact.
 
