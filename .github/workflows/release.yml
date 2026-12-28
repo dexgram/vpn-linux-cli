@@ -108,7 +108,7 @@ jobs:
           PACKAGE: ${{ needs.build.outputs.package }}
         run: |
           tag=$GITHUB_REF_NAME
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq .sha)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
           if [[ $commit != "$GITHUB_SHA" ]]; then
             echo "::error::The tag $tag moved during the build. Refusing to publish."
             exit 1
