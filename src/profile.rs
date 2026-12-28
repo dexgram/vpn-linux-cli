@@ -5,13 +5,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{DEFAULT_ORIGIN, Session, Transport};
-use crate::private::PrivateDir;
+use crate::private::{MAX_PROFILE, PrivateDir, PublishedButNotSynced};
 use crate::{Account, Client};
 
 const CONFIG: &str = "config.toml";
@@ -63,7 +63,7 @@ impl Drop for Profile {
 
 impl Profile {
     fn read(dir: &PrivateDir) -> Result<Option<Self>> {
-        let Some(text) = dir.read(CONFIG, 8192)? else {
+        let Some(text) = dir.read(CONFIG, MAX_PROFILE)? else {
             return Ok(None);
         };
         // A TOML error could include the line containing the secret.
@@ -102,43 +102,47 @@ impl Profile {
 
     fn serialize_private(&self) -> Result<Zeroizing<String>> {
         let text = Zeroizing::new(toml::to_string(self).map_err(|_| anyhow::anyhow!(INVALID))?);
-        ensure!(text.len() <= 8192, "Configuration too large.");
+        ensure!(text.len() as u64 <= MAX_PROFILE, "Configuration too large.");
         Ok(text)
     }
 
     fn clear_key(&self, tool: &dyn Fn() -> Command) -> Result<()> {
         if let Self::Keyring { key, .. } = self {
-            secret_command(tool, "clear", key, None)?;
+            secret_command(tool, key, SecretOperation::Clear)?;
         }
         Ok(())
     }
 }
 
 fn base_dir() -> Result<PathBuf> {
-    // Use the same UID-based home lookup as device-id under sudo.
-    #[allow(deprecated)]
-    let home = env::home_dir();
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(".config")))
+        .or_else(|| crate::private::home_dir().map(|p| p.join(".config")))
         .context("Cannot locate the configuration directory. Check XDG_CONFIG_HOME or HOME.")
+}
+
+enum SecretOperation<'a> {
+    Lookup,
+    Store(&'a Account),
+    Clear,
 }
 
 fn secret_command(
     tool: &dyn Fn() -> Command,
-    operation: &str,
     key: &str,
-    input: Option<&Account>,
+    operation: SecretOperation<'_>,
 ) -> Result<Zeroizing<String>> {
+    const MAX_REPLY: u64 = 64;
     let mut command = tool();
-    command.arg(operation);
-    if operation == "store" {
-        command.arg("--label=DexGram VPN");
-    }
+    match operation {
+        SecretOperation::Lookup => command.arg("lookup"),
+        SecretOperation::Store(_) => command.args(["store", "--label=DexGram VPN"]),
+        SecretOperation::Clear => command.arg("clear"),
+    };
     let mut child = command
         .args(["application", "dexgram-vpn", "profile", key])
-        .stdin(if input.is_some() {
+        .stdin(if matches!(operation, SecretOperation::Store(_)) {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -148,7 +152,7 @@ fn secret_command(
         .spawn()
         .context(TOOL_ERROR)?;
     let transfer = (|| -> Result<Zeroizing<String>> {
-        if let Some(account) = input {
+        if let SecretOperation::Store(account) = operation {
             child
                 .stdin
                 .take()
@@ -160,13 +164,15 @@ fn secret_command(
             .stdout
             .take()
             .context(TOOL_ERROR)?
-            .take(65)
+            .take(MAX_REPLY + 1)
             .read_to_string(&mut output)?;
-        ensure!(output.len() <= 64, TOOL_ERROR);
+        ensure!(output.len() as u64 <= MAX_REPLY, TOOL_ERROR);
         Ok(output)
     })();
     if transfer.is_err() {
-        let _ = child.kill();
+        if let Err(error) = child.kill() {
+            crate::warn(format_args!("cannot stop secret-tool. {error}"));
+        }
     }
     let status = child.wait().context(TOOL_ERROR)?;
     ensure!(status.success(), TOOL_ERROR);
@@ -187,7 +193,7 @@ fn load(base: &Path, origin: &str, tool: &dyn Fn() -> Command) -> Result<Option<
     let account = match &profile {
         Profile::File { account_id, .. } => Account::parse(account_id)?,
         Profile::Keyring { key, .. } => {
-            Account::parse(&secret_command(tool, "lookup", key, None)?)?
+            Account::parse(&secret_command(tool, key, SecretOperation::Lookup)?)?
         }
     };
     Ok(Some(account))
@@ -219,18 +225,28 @@ fn save(
     };
     let text = profile.serialize_private()?;
     if let Profile::Keyring { key, .. } = &profile {
-        secret_command(tool, "store", key, Some(account)).map_err(|_| {
+        secret_command(tool, key, SecretOperation::Store(account)).map_err(|_| {
             anyhow::anyhow!(
                 "{TOOL_ERROR}\nUse 'dexgram-vpn login --file' for a private plain-text file \
                  or 'sudo dexgram-vpn login --system' for the service."
             )
         })?;
     }
-    let published = dir.publish(CONFIG, text.as_bytes(), old.is_some());
-    if !matches!(published, Ok(true)) {
-        let _ = profile.clear_key(tool);
-        published.context("Cannot write config.toml.")?;
-        bail!("Another process created config.toml.");
+    let published = dir
+        .publish(CONFIG, text.as_bytes(), old.is_some())
+        .context("Cannot write config.toml.")
+        .and_then(|installed| {
+            ensure!(installed, "Another process created config.toml.");
+            Ok(())
+        });
+    if let Err(failure) = published {
+        if failure.is::<PublishedButNotSynced>() {
+            return Err(failure);
+        }
+        if let Err(error) = profile.clear_key(tool) {
+            return Err(failure.context(format!("Cannot remove the new keyring entry. {error}")));
+        }
+        return Err(failure);
     }
     if let Some(previous) = old {
         previous
@@ -268,6 +284,10 @@ fn remember(
 impl Client {
     /// Validate the account and close the test session before writing anything.
     /// Validation never requests a VPN token or registers a device.
+    ///
+    /// # Errors
+    /// Reports authentication, storage and keyring failures. The new profile can
+    /// already be visible if directory sync or old key removal fails.
     pub fn remember(&self, account: Account, storage: Storage) -> Result<()> {
         remember(
             self,
@@ -282,21 +302,36 @@ impl Client {
 
 impl Account {
     /// Path of the personal profile, including any XDG override.
+    ///
+    /// # Errors
+    /// Fails when no absolute personal configuration directory can be resolved.
     pub fn profile_path() -> Result<PathBuf> {
         Ok(base_dir()?.join("dexgram-vpn").join(CONFIG))
     }
 
     /// The profile cannot change the authentication endpoint.
+    ///
+    /// # Errors
+    /// A missing profile yields `Ok(None)`. A different origin, broken profile
+    /// or failed keyring lookup is an error.
     pub fn remembered(origin: &str) -> Result<Option<Self>> {
         load(&base_dir()?, origin, &|| Command::new("secret-tool"))
     }
 
     /// Forget the local account and keep the device ID and other sessions.
+    ///
+    /// # Errors
+    /// Reports profile and keyring removal errors. Returns `Ok(false)` if no
+    /// profile exists.
     pub fn forget() -> Result<bool> {
         forget(&base_dir()?, &|| Command::new("secret-tool"))
     }
 
     /// For the private channel between the sudo process and its caller.
+    ///
+    /// # Errors
+    /// Rejects an unexpected identity or output descriptor and propagates
+    /// account retrieval and write errors.
     pub fn send_saved_to_parent(origin: &str) -> Result<()> {
         use rustix::fs::{fcntl_get_seals, fstat};
         use rustix::process::geteuid;
@@ -311,7 +346,7 @@ impl Account {
                 && fcntl_get_seals(&out).is_ok(),
             "Internal account channel unavailable."
         );
-        if let Some(account) = Account::remembered(origin)? {
+        if let Some(account) = Self::remembered(origin)? {
             let mut pipe = out.lock();
             pipe.write_all(account.0.as_bytes())?;
             pipe.flush()?;
@@ -348,7 +383,7 @@ pub(crate) mod tests {
                 "/v1/auth/account-id" => {
                     assert!(bearer.is_none());
                     if body != Some(json!({"accountId": ID})) {
-                        bail!("Account rejected");
+                        anyhow::bail!("Account rejected");
                     }
                     json!({"token":"demo.fake.token","expiresInSeconds":3600})
                 }
@@ -366,8 +401,8 @@ pub(crate) mod tests {
         state.base().join("dexgram-vpn/config.toml")
     }
 
-    fn fake_tool(state: &StateDir) -> impl Fn() -> Command + use<> {
-        let dir = state.base().to_owned();
+    fn fake_tool(state: &StateDir) -> impl Fn() -> Command {
+        let dir = state.base();
         let script = r#"
 set -eu
 umask 077
@@ -390,7 +425,7 @@ esac
 "#;
         move || {
             let mut command = Command::new("sh");
-            command.args(["-c", script]).arg(&dir);
+            command.args(["-c", script]).arg(dir);
             command
         }
     }
@@ -558,6 +593,67 @@ esac
         );
         assert_eq!(fs::read_to_string(config(&state)).unwrap(), text);
         assert_eq!(load(base, ORIGIN, &tool).unwrap().unwrap().0.as_str(), ID);
+    }
+
+    #[test]
+    fn a_failed_profile_publish_reports_keyring_cleanup_failure_without_the_account() {
+        let state = StateDir::new();
+        let tool = || {
+            let mut command = Command::new("sh");
+            command.current_dir(state.base()).args([
+                "-c",
+                r#"
+                case "$1" in
+                    store) cat > stored; printf competing > dexgram-vpn/config.toml ;;
+                    clear) exit 1 ;;
+                    *) exit 2 ;;
+                esac
+            "#,
+                "secret-tool",
+            ]);
+            command
+        };
+        let error = save(
+            state.base(),
+            ORIGIN,
+            &Account::parse(ID).unwrap(),
+            Storage::Keyring,
+            &tool,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert_eq!(fs::read_to_string(config(&state)).unwrap(), "competing");
+        assert_eq!(fs::read_to_string(state.base().join("stored")).unwrap(), ID);
+        assert!(!message.contains(ID));
+        assert!(message.contains("Another process"));
+        assert!(message.contains("keyring"), "{message}");
+    }
+
+    #[test]
+    fn invalid_keyring_output_never_returns_a_prefix_or_discloses_the_secret() {
+        let state = StateDir::new();
+        let base = state.base();
+        let tool = fake_tool(&state);
+        save(
+            base,
+            ORIGIN,
+            &Account::parse(ID).unwrap(),
+            Storage::Keyring,
+            &tool,
+        )
+        .unwrap();
+        let dir = PrivateDir::open(base, false).unwrap().unwrap();
+        let Profile::Keyring { ref key, .. } = Profile::read(&dir).unwrap().unwrap() else {
+            panic!("missing keyring profile");
+        };
+        for suffix in [vec![b' '; 49], vec![0xff]] {
+            let mut value = ID.as_bytes().to_vec();
+            value.extend(suffix);
+            fs::write(base.join(key), value).unwrap();
+            let error = load(base, ORIGIN, &tool).err().unwrap();
+            assert!(!format!("{error:#}").contains(ID));
+            assert!(error.to_string().contains("keyring"));
+        }
     }
 
     #[test]

@@ -83,41 +83,55 @@ pub enum Action {
     #[command(visible_alias = "servers")]
     List {
         #[command(flatten)]
-        selection: Selection,
+        selection: CountrySelection,
         #[command(flatten)]
         profile: Profile,
     },
     /// Verify traffic, diagnose failed probes and stop the proxy.
-    Check(Tunnel),
+    Check {
+        #[command(flatten)]
+        selection: CountrySelection,
+        #[command(flatten)]
+        tunnel: Tunnel,
+    },
     /// Connect or switch to a country, city or server.
     ///
     /// Run 'dexgram-vpn connect AT' with a saved personal account or keyring.
     /// With a system profile, 'sudo dexgram-vpn connect AT' saves the destination
-    /// and starts or restarts the service. Omit AT to use the current selection.
-    /// Use --server with an exact domain from 'dexgram-vpn list'.
-    Connect {
-        #[command(flatten)]
-        tunnel: Tunnel,
+    /// and starts or restarts the service. Omit the destination to keep the
+    /// current selection. Use 'dexgram-vpn list' for city names and domains.
+    ///
+    /// Try 'dexgram-vpn connect Paris', 'dexgram-vpn connect Silicon Valley'
+    /// or 'dexgram-vpn connect vpn.example.org'. Use --city for a two-letter city name.
+    Connect(Connect),
+}
 
-        #[command(flatten)]
-        profile: Profile,
+#[derive(Args)]
+pub struct Connect {
+    #[command(flatten)]
+    pub destination: Destination,
 
-        /// Use a system-wide TUN interface. This changes routes and DNS.
-        #[arg(long, conflicts_with = "port")]
-        tun: bool,
+    #[command(flatten)]
+    pub tunnel: Tunnel,
 
-        /// Disable the system kill switch for this TUN session. Can expose your IP.
-        #[arg(long, requires = "tun", conflicts_with = "block_lan")]
-        no_killswitch: bool,
+    #[command(flatten)]
+    pub profile: Profile,
 
-        /// Block private and link-local destinations outside the tunnel.
-        #[arg(long, requires = "tun")]
-        block_lan: bool,
+    /// Use a system-wide TUN interface. This changes routes and DNS.
+    #[arg(long, conflicts_with = "port")]
+    pub tun: bool,
 
-        /// TrustTunnel DNS upstream (IP:port, tls://host or https://host/path). Repeatable.
-        #[arg(long, requires = "tun", value_name = "UPSTREAM")]
-        dns: Vec<String>,
-    },
+    /// Disable the system kill switch for this TUN session. Can expose your IP.
+    #[arg(long, requires = "tun", conflicts_with = "block_lan")]
+    pub no_killswitch: bool,
+
+    /// Block private and link-local destinations outside the tunnel.
+    #[arg(long, requires = "tun")]
+    pub block_lan: bool,
+
+    /// TrustTunnel DNS upstream (IP:port, tls://host or https://host/path). Repeatable.
+    #[arg(long, requires = "tun", value_name = "UPSTREAM")]
+    pub dns: Vec<String>,
 }
 
 #[derive(Args, Default)]
@@ -160,30 +174,43 @@ pub enum Switch {
     Off,
 }
 
-#[derive(Args, Default)]
-pub struct Selection {
+#[derive(Args)]
+pub struct CountrySelection {
     /// Two-letter ISO country code, e.g. FR.
-    #[arg(value_name = "COUNTRY", value_parser = country_code)]
-    pub country: Option<String>,
+    #[arg(value_name = "COUNTRY", value_parser = country_code, conflicts_with = "country")]
+    code: Option<String>,
 
+    #[command(flatten)]
+    filters: Filters,
+}
+
+#[derive(Args)]
+pub struct Destination {
+    /// Two-letter country code (FR), city (Paris or Silicon Valley), or server domain (vpn.example.org).
+    #[arg(value_name = "DESTINATION", num_args = 1.., conflicts_with = "country")]
+    words: Vec<String>,
+
+    #[command(flatten)]
+    filters: Filters,
+}
+
+#[derive(Args)]
+struct Filters {
     /// Alternative way to specify the country code.
-    #[arg(long = "country", value_name = "COUNTRY", conflicts_with = "country", value_parser = country_code)]
-    pub named_country: Option<String>,
+    #[arg(long, value_parser = country_code)]
+    country: Option<String>,
 
     /// Exact city name from the catalog.
     #[arg(long, value_name = "CITY")]
-    pub city: Option<String>,
+    city: Option<String>,
 
     /// Use a specific server domain from the catalog and disable fallback.
     #[arg(long, value_name = "DOMAIN")]
-    pub server: Option<String>,
+    server: Option<String>,
 }
 
 #[derive(Args)]
 pub struct Tunnel {
-    #[command(flatten)]
-    pub selection: Selection,
-
     /// Local SOCKS5 port (1080 for connect, a free port for check).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
@@ -197,23 +224,31 @@ pub struct Tunnel {
     pub client: Option<PathBuf>,
 }
 
-fn country_code(value: &str) -> Result<String, String> {
+fn country_code(value: &str) -> Result<String, &'static str> {
     if value.len() == 2 && value.bytes().all(|c| c.is_ascii_alphabetic()) {
         Ok(value.to_ascii_uppercase())
     } else {
-        Err("the country code must contain two letters".into())
+        Err("the country code must contain two letters")
     }
 }
 
 pub fn account_id(from_stdin: bool) -> Result<Account> {
     let raw = if from_stdin {
         use std::io::Read;
+        const MAX_ACCOUNT_LINE: u64 = 128;
         ensure!(
             !io::stdin().is_terminal(),
             "Omit --account-stdin to use the hidden prompt."
         );
         let mut line = Zeroizing::new(String::new());
-        io::stdin().lock().take(128).read_line(&mut line)?;
+        let bytes = io::stdin()
+            .lock()
+            .take(MAX_ACCOUNT_LINE + 1)
+            .read_line(&mut line)?;
+        ensure!(
+            bytes as u64 <= MAX_ACCOUNT_LINE || line.ends_with('\n'),
+            "Account input too long. Provide a single 16-digit account number."
+        );
         line
     } else {
         Zeroizing::new(
@@ -224,13 +259,46 @@ pub fn account_id(from_stdin: bool) -> Result<Account> {
     Account::parse(&raw)
 }
 
-impl From<Selection> for dexgram_vpn::Selection {
-    fn from(value: Selection) -> Self {
-        Self {
-            country: value.country.or(value.named_country),
-            city: value.city,
-            server: value.server,
+impl Filters {
+    fn resolve(self) -> Result<dexgram_vpn::Selection> {
+        let selection = dexgram_vpn::Selection {
+            country: self.country,
+            city: self.city,
+            server: self.server,
+        };
+        selection.validate()?;
+        Ok(selection)
+    }
+}
+
+impl CountrySelection {
+    pub fn resolve(mut self) -> Result<dexgram_vpn::Selection> {
+        self.filters.country = self.code.or(self.filters.country);
+        self.filters.resolve()
+    }
+}
+
+impl Destination {
+    pub fn resolve(self) -> Result<dexgram_vpn::Selection> {
+        let Self { words, mut filters } = self;
+        if words.is_empty() {
+            return filters.resolve();
         }
+
+        let value = words.join(" ");
+        if let Ok(code) = country_code(&value) {
+            filters.country = Some(code);
+        } else if value.contains('.') && !value.contains(char::is_whitespace) {
+            ensure!(filters.server.is_none(), "Specify the server only once.");
+            filters.server = Some(value);
+        } else {
+            ensure!(
+                filters.city.is_none(),
+                "Specify the city only once. Quote multi-word names after --city."
+            );
+            filters.city = Some(value);
+        }
+        filters.resolve()
     }
 }
 
@@ -256,6 +324,116 @@ pub fn display(servers: &[Server]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_connect(args: &[&str]) -> Connect {
+        let command = Cli::try_parse_from(
+            ["dexgram-vpn", "connect"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        let Action::Connect(connect) = command.action else {
+            panic!("expected connect");
+        };
+        connect
+    }
+
+    fn connect_selection(args: &[&str]) -> dexgram_vpn::Selection {
+        parse_connect(args).destination.resolve().unwrap()
+    }
+
+    #[test]
+    fn connect_accepts_a_catalog_domain_without_a_flag() {
+        let host = "dtpt-us-dfw-04-nb7z7ji6.adguard.io";
+        let selected = connect_selection(&[host]);
+        assert_eq!(selected.server.as_deref(), Some(host));
+        assert!(selected.country.is_none() && selected.city.is_none());
+        assert!(selected == connect_selection(&["--server", host]));
+    }
+
+    #[test]
+    fn connect_accepts_a_city_in_one_or_more_arguments() {
+        for (args, city) in [
+            (&["Paris"][..], "Paris"),
+            (&["Québec"][..], "Québec"),
+            (&["Silicon Valley"][..], "Silicon Valley"),
+            (&["Silicon", "Valley"][..], "Silicon Valley"),
+            (&["St.", "Louis", "--personal"][..], "St. Louis"),
+        ] {
+            let selected = connect_selection(args);
+            assert_eq!(selected.city.as_deref(), Some(city));
+            assert!(selected.country.is_none() && selected.server.is_none());
+            assert!(selected == connect_selection(&["--city", city]));
+        }
+    }
+
+    #[test]
+    fn connect_retains_country_filters_and_an_empty_destination() {
+        assert!(connect_selection(&[]).is_empty());
+        let selected = connect_selection(&["fr", "--city", "Paris"]);
+        assert_eq!(selected.country.as_deref(), Some("FR"));
+        assert_eq!(selected.city.as_deref(), Some("Paris"));
+        assert!(selected == connect_selection(&["--country", "fr", "--city", "Paris"]));
+        assert_eq!(
+            connect_selection(&["--city", "LA"]).city.as_deref(),
+            Some("LA")
+        );
+        assert_eq!(connect_selection(&["us"]).country.as_deref(), Some("US"));
+    }
+
+    #[test]
+    fn list_and_check_keep_country_and_city_filters() {
+        for args in [
+            &["list", "us", "--city", "Silicon Valley"][..],
+            &["servers", "--country", "us", "--city", "Silicon Valley"][..],
+            &["check", "us", "--city", "Silicon Valley"][..],
+        ] {
+            let command =
+                Cli::try_parse_from(std::iter::once("dexgram-vpn").chain(args.iter().copied()))
+                    .unwrap();
+            let selection = match command.action {
+                Action::List { selection, .. } | Action::Check { selection, .. } => {
+                    selection.resolve().unwrap()
+                }
+                _ => panic!("expected list or check"),
+            };
+            assert_eq!(selection.country.as_deref(), Some("US"));
+            assert_eq!(selection.city.as_deref(), Some("Silicon Valley"));
+            assert!(selection.server.is_none());
+        }
+    }
+
+    #[test]
+    fn connect_keeps_the_selected_profile_and_tunnel_options() {
+        let Connect {
+            destination,
+            tunnel,
+            profile,
+            tun,
+            block_lan,
+            no_killswitch,
+            dns,
+        } = parse_connect(&[
+            "--personal",
+            "--tun",
+            "--block-lan",
+            "--country",
+            "ca",
+            "--city",
+            "Québec",
+            "--ipv4-only",
+            "--dns",
+            "tls://dns.example",
+            "--dns",
+            "192.0.2.1:53",
+        ]);
+        assert!(profile.personal && !profile.system);
+        assert!(tun && block_lan && !no_killswitch && tunnel.ipv4_only);
+        assert_eq!(dns, ["tls://dns.example", "192.0.2.1:53"]);
+        let selection = destination.resolve().unwrap();
+        assert_eq!(selection.country.as_deref(), Some("CA"));
+        assert_eq!(selection.city.as_deref(), Some("Québec"));
+    }
 
     #[test]
     fn command_shapes() {
@@ -316,6 +494,8 @@ mod tests {
             "connect --block-lan",
             "connect --dns 1.1.1.1:53",
             "connect --tun --no-killswitch --block-lan",
+            "connect --country Paris",
+            "check Paris",
             "lockdown-mode set maybe",
             "firewall flush",
             "check --port 0",

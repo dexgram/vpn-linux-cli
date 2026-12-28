@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::{DnsSettings, Event, KillSwitch, check_stop};
 
 const CLIENT: &str = "trusttunnel_client";
 const POLL: Duration = Duration::from_millis(100);
+const MAX_LOG_LINE: u64 = 16 * 1024;
 const STARTUP: Duration = Duration::from_secs(40);
 
 fn executable(path: &Path) -> bool {
@@ -67,6 +68,12 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Check engine prerequisites and reserve the local port for SOCKS or check
+    /// mode.
+    ///
+    /// # Errors
+    /// Fails if the engine or Linux facilities are missing, the port is busy or
+    /// the TUN cannot be used with the current privileges.
     pub fn new(client: Option<&Path>, mode: Mode, ipv4_only: bool) -> Result<Self> {
         let client = find_client(client)?;
         ensure!(
@@ -107,6 +114,11 @@ impl Prepared {
         })
     }
 
+    /// Configure the system firewall and tunnel resolvers before connecting.
+    ///
+    /// # Errors
+    /// Rejects non-TUN modes, lockdown without a kill switch and invalid DNS
+    /// settings.
     pub fn with_tun_settings(mut self, killswitch: KillSwitch, dns: DnsSettings) -> Result<Self> {
         ensure!(
             self.mode == Mode::Tun,
@@ -162,7 +174,8 @@ impl Prepared {
         // The engine may report the reason just after the probe fails.
         // Both log readers have now finished processing its output.
         if result.is_err() && self.mode != Mode::Tun && !stop.load(Ordering::Relaxed) {
-            if let Some(reason) = child.diagnostic.lock().unwrap().reason() {
+            let reason = child.diagnostic()?.reason();
+            if let Some(reason) = reason {
                 bail!("TrustTunnel — {reason}.");
             }
         }
@@ -196,7 +209,7 @@ impl Prepared {
             child.shutdown()?;
             check_stop(stop)?;
             let (retryable, reason) = {
-                let state = child.diagnostic.lock().unwrap();
+                let state = child.diagnostic()?;
                 (state.can_retry(), state.reason())
             };
             let Some(reason) = reason else {
@@ -250,35 +263,55 @@ fn gateway_tcp(address: SocketAddr) -> &'static str {
     }
 }
 
+fn lock_diagnostic(state: &Mutex<Diagnostic>) -> Result<MutexGuard<'_, Diagnostic>> {
+    state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("TrustTunnel diagnostics unavailable."))
+}
+
 fn watch(
     stream: impl Read + Send + 'static,
     state: Arc<Mutex<Diagnostic>>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match reader.by_ref().take(16384).read_until(b'\n', &mut line) {
-                Err(_) | Ok(0) => break,
-                Ok(_) => state
-                    .lock()
-                    .unwrap()
-                    .observe(&String::from_utf8_lossy(&line)),
+) -> Result<thread::JoinHandle<Result<()>>> {
+    thread::Builder::new()
+        .spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let bytes = reader
+                    .by_ref()
+                    .take(MAX_LOG_LINE + 1)
+                    .read_until(b'\n', &mut line)
+                    .context("Cannot read TrustTunnel output.")?;
+                if bytes == 0 {
+                    return Ok(());
+                }
+                // Never interpret a fragment as an independent connection event.
+                if bytes as u64 > MAX_LOG_LINE {
+                    if !line.ends_with(b"\n") {
+                        reader
+                            .skip_until(b'\n')
+                            .context("Cannot read TrustTunnel output.")?;
+                    }
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&line);
+                lock_diagnostic(&state)?.observe(&text);
             }
-        }
-    })
+        })
+        .context("Cannot start the TrustTunnel log reader.")
 }
 
 struct Running {
     child: Child,
     diagnostic: Arc<Mutex<Diagnostic>>,
-    readers: Vec<thread::JoinHandle<()>>,
+    readers: Vec<thread::JoinHandle<Result<()>>>,
 }
 
 impl Running {
     fn start(mut command: Command, file: File) -> Result<Self> {
-        let mut child = command
+        let child = command
             .args(["--config", "/proc/self/fd/0"])
             .env_remove("SSLKEYLOGFILE")
             .env_remove("NOTIFY_SOCKET")
@@ -288,28 +321,59 @@ impl Running {
             .stderr(Stdio::piped())
             .spawn()
             .context("Cannot start trusttunnel_client.")?;
-        let diagnostic = Arc::new(Mutex::new(Diagnostic::default()));
-        let readers = vec![
-            watch(child.stdout.take().unwrap(), Arc::clone(&diagnostic)),
-            watch(child.stderr.take().unwrap(), Arc::clone(&diagnostic)),
-        ];
-        Ok(Self {
+        // Own the child before starting either reader so a partial start is reaped.
+        let mut running = Self {
             child,
-            diagnostic,
-            readers,
-        })
+            diagnostic: Arc::default(),
+            readers: Vec::with_capacity(2),
+        };
+        let stdout = running
+            .child
+            .stdout
+            .take()
+            .context("Missing TrustTunnel stdout.")?;
+        let stderr = running
+            .child
+            .stderr
+            .take()
+            .context("Missing TrustTunnel stderr.")?;
+        running
+            .readers
+            .push(watch(stdout, Arc::clone(&running.diagnostic))?);
+        running
+            .readers
+            .push(watch(stderr, Arc::clone(&running.diagnostic))?);
+        Ok(running)
     }
 
-    fn join_readers(&mut self) {
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
+    fn diagnostic(&self) -> Result<MutexGuard<'_, Diagnostic>> {
+        lock_diagnostic(&self.diagnostic)
+    }
+
+    fn join_readers(&mut self, exited: bool) -> Result<()> {
+        let mut result = Ok(());
+        while let Some(index) = self
+            .readers
+            .iter()
+            .position(|job| exited || job.is_finished())
+        {
+            let reader = self.readers.swap_remove(index);
+            // Join both readers even if one failed, returning the first error.
+            result = result.and(
+                reader
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("TrustTunnel log reader panicked."))),
+            );
         }
+        result
     }
 
     fn ensure_running(&mut self) -> Result<()> {
-        if let Some(status) = self.child.try_wait()? {
-            self.join_readers();
-            if let Some(reason) = self.diagnostic.lock().unwrap().reason() {
+        let status = self.child.try_wait()?;
+        self.join_readers(status.is_some())?;
+        if let Some(status) = status {
+            let reason = self.diagnostic()?.reason();
+            if let Some(reason) = reason {
                 bail!("TrustTunnel — {reason}.");
             }
             bail!("TrustTunnel exited unexpectedly ({status}).");
@@ -330,7 +394,7 @@ impl Running {
             if let Some(guard) = protection.as_deref_mut() {
                 guard.verify()?;
             }
-            if self.diagnostic.lock().unwrap().connected {
+            if self.diagnostic()?.connected {
                 break;
             }
             if start.elapsed() >= STARTUP {
@@ -357,7 +421,8 @@ impl Running {
             self.ensure_running()?;
             check_stop(stop)?;
             if let Err(error) = result {
-                if let Some(reason) = self.diagnostic.lock().unwrap().reason() {
+                let reason = self.diagnostic()?.reason();
+                if let Some(reason) = reason {
                     bail!("TrustTunnel — {reason}.");
                 }
                 return Err(error.context("The /health check failed through the TrustTunnel proxy"));
@@ -381,7 +446,7 @@ impl Running {
             }
             if mode == Mode::Tun {
                 let (online, dns_issue) = {
-                    let state = self.diagnostic.lock().unwrap();
+                    let state = self.diagnostic()?;
                     (state.connected, state.dns_issue)
                 };
                 if dns_issue && online && !warned {
@@ -408,12 +473,17 @@ impl Running {
     fn shutdown(&mut self) -> Result<()> {
         if self.child.try_wait()?.is_none() {
             // SIGTERM lets the client restore routes and DNS in TUN mode.
-            let _ = kill_process(Pid::from_child(&self.child), Signal::Term);
+            if let Err(error) = kill_process(Pid::from_child(&self.child), Signal::Term) {
+                if error != rustix::io::Errno::SRCH {
+                    crate::warn(format_args!("cannot send SIGTERM to TrustTunnel. {error}"));
+                }
+            }
             let limit = Instant::now() + Duration::from_secs(8);
             while self.child.try_wait()?.is_none() {
                 if Instant::now() >= limit {
                     self.child.kill()?;
                     self.child.wait()?;
+                    self.join_readers(true)?;
                     bail!(
                         "TrustTunnel was forcibly stopped. Check routing and DNS if you used TUN mode."
                     );
@@ -421,14 +491,15 @@ impl Running {
                 thread::sleep(POLL);
             }
         }
-        self.join_readers();
-        Ok(())
+        self.join_readers(true)
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if let Err(error) = self.shutdown() {
+            crate::warn(format_args!("TrustTunnel cleanup failed. {error:#}"));
+        }
     }
 }
 
@@ -695,7 +766,15 @@ mod tests {
     #[test]
     #[ignore = "requires the official trusttunnel_client executable"]
     fn official_client_parses_memory_file() {
-        let path = env::var_os("TRUSTTUNNEL_TEST_CLIENT").map(PathBuf::from);
+        // Cargo runs this test from target/<profile>/deps, one level below the CLI.
+        let path = env::var_os("TRUSTTUNNEL_TEST_CLIENT")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/libexec/dexgram-vpn")
+                    .join(CLIENT);
+                bundled.is_file().then_some(bundled)
+            });
         let client = find_client(path.as_deref()).unwrap();
         for (mode, dns) in [
             (Mode::Check(19876), vec![]),
@@ -773,6 +852,36 @@ mod tests {
         assert!(!state.connected);
         assert!(state.reason().unwrap().contains("authentication"));
         assert!(!state.reason().unwrap().contains("private-data"));
+    }
+
+    #[test]
+    fn a_fragment_of_a_long_log_line_cannot_confirm_a_connection() {
+        let mut log = vec![b'x'; 16 * 1024];
+        log.extend_from_slice(
+            b"Successfully connected to endpoint\nSystem DNS servers are not set\n",
+        );
+        let state = Arc::new(Mutex::new(Diagnostic::default()));
+        watch(std::io::Cursor::new(log), Arc::clone(&state))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert!(!state.connected);
+        assert!(state.dns_issue);
+    }
+
+    #[test]
+    fn a_reader_failure_is_reported_when_the_engine_exits() {
+        let mut child = launch("exit 0");
+        let directory = File::open(".").unwrap();
+        child
+            .readers
+            .push(watch(directory, Arc::clone(&child.diagnostic)).unwrap());
+        child.child.wait().unwrap();
+        let error = child.ensure_running().unwrap_err();
+        assert!(format!("{error:#}").contains("read TrustTunnel output"));
+        assert!(child.readers.is_empty());
     }
 
     #[test]

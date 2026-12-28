@@ -22,6 +22,8 @@ const MIME: &str = "application/dns-message";
 const BAD_RESPONSE: &str = "Invalid DNS-over-HTTPS bootstrap response.";
 const A: u16 = 1;
 const AAAA: u16 = 28;
+const CNAME: u16 = 5;
+const MAX_MESSAGE: usize = u16::MAX as usize;
 
 pub(crate) fn resolve(
     guard: &mut Protection,
@@ -41,8 +43,9 @@ pub(crate) fn resolve(
         .map(|addr| addr.parse())
         .collect::<Result<Vec<SocketAddr>, _>>()?;
     peers.retain(|addr| !ipv4_only || addr.is_ipv4());
-    guard.bootstrap(&peers)?;
-    let client = http_builder().resolve_to_addrs(RESOLVER, &peers).build()?;
+    let builder = http_builder().resolve_to_addrs(RESOLVER, &peers);
+    guard.bootstrap(peers)?;
+    let client = builder.build()?;
     let mut addresses = lookup(&client, host, A)?;
     if !ipv4_only {
         addresses.extend(lookup(&client, host, AAAA)?);
@@ -60,7 +63,7 @@ pub(crate) fn resolve(
 fn lookup(client: &Client, host: &str, kind: u16) -> Result<Vec<IpAddr>> {
     let mut query = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in host.split('.') {
-        query.push(label.len() as u8);
+        query.push(u8::try_from(label.len())?);
         query.extend(label.as_bytes());
     }
     query.push(0);
@@ -81,7 +84,7 @@ fn lookup(client: &Client, host: &str, kind: u16) -> Result<Vec<IpAddr>> {
     );
     let mut body = Vec::new();
     response
-        .take(65536)
+        .take(MAX_MESSAGE as u64 + 1)
         .read_to_end(&mut body)
         .context(BAD_RESPONSE)?;
     answers(&body, host, kind)
@@ -93,7 +96,7 @@ fn lookup(client: &Client, host: &str, kind: u16) -> Result<Vec<IpAddr>> {
 fn answers(data: &[u8], host: &str, kind: u16) -> Result<Vec<IpAddr>> {
     let bad = || anyhow::anyhow!(BAD_RESPONSE);
     ensure!(
-        (12..=65535).contains(&data.len())
+        (12..=MAX_MESSAGE).contains(&data.len())
             && data[..2] == [0, 0]
             && data[2] & 0xfa == 0x80
             && data[3] & 0x0f == 0
@@ -117,11 +120,11 @@ fn answers(data: &[u8], host: &str, kind: u16) -> Result<Vec<IpAddr>> {
         let owner = name(data, &mut cursor)?;
         let header = data.get(cursor..cursor + 10).ok_or_else(bad)?;
         let rr = u16::from_be_bytes([header[0], header[1]]);
-        let size = u16::from_be_bytes([header[8], header[9]]) as usize;
+        let size = usize::from(u16::from_be_bytes([header[8], header[9]]));
         cursor += 10;
         let payload = data.get(cursor..cursor + size).ok_or_else(bad)?;
         if header[2..4] == [0, 1] {
-            if rr == 5 {
+            if rr == CNAME {
                 let mut end = cursor;
                 let target = name(data, &mut end)?;
                 ensure!(end == cursor + size, "{BAD_RESPONSE}");
@@ -137,21 +140,26 @@ fn answers(data: &[u8], host: &str, kind: u16) -> Result<Vec<IpAddr>> {
         }
         cursor += size;
     }
-    let mut expected = question;
-    for _ in 0..=aliases.len() {
-        let Some((_, target)) = aliases.iter().find(|(owner, _)| *owner == expected) else {
-            let mut addresses = Vec::new();
-            for (owner, ip) in records {
-                if owner == expected && !addresses.contains(&ip) {
-                    ensure!(addresses.len() < 32, "{BAD_RESPONSE}");
-                    addresses.push(ip);
-                }
-            }
-            return Ok(addresses);
-        };
-        expected.clone_from(target);
+    let expected = canonical_name(&question, &aliases)?;
+    let mut addresses = Vec::new();
+    for (owner, ip) in records {
+        if owner == expected && !addresses.contains(&ip) {
+            ensure!(addresses.len() < 32, "{BAD_RESPONSE}");
+            addresses.push(ip);
+        }
     }
-    Err(bad())
+    Ok(addresses)
+}
+
+fn canonical_name<'a>(mut host: &'a str, aliases: &'a [(String, String)]) -> Result<&'a str> {
+    // More hops than CNAME records imply a cycle.
+    for _ in 0..=aliases.len() {
+        let Some((_, target)) = aliases.iter().find(|(owner, _)| owner == host) else {
+            return Ok(host);
+        };
+        host = target;
+    }
+    bail!(BAD_RESPONSE)
 }
 
 fn name(data: &[u8], cursor: &mut usize) -> Result<String> {
@@ -206,7 +214,8 @@ mod tests {
     fn record(data: &mut Vec<u8>, owner: &[u8], kind: u16, value: &[u8]) {
         data.extend(owner);
         data.extend(kind.to_be_bytes());
-        data.extend([0, 1, 0, 0, 0, 45, 0, value.len() as u8]);
+        data.extend([0, 1, 0, 0, 0, 45]);
+        data.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
         data.extend(value);
     }
 
@@ -243,6 +252,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn unordered_aliases_keep_only_the_bounded_canonical_address_set() {
+        let mut data = response(A, 35);
+        let target = b"\x04real\xc0\x10";
+        let alias = b"\x04next\xc0\x10";
+        let mut expected = Vec::new();
+        for last in 1..=32 {
+            let ip = [192, 0, 2, last];
+            record(&mut data, target, A, &ip);
+            expected.push(IpAddr::from(ip));
+        }
+        record(&mut data, alias, A, &[203, 0, 113, 1]);
+        record(&mut data, alias, 5, target);
+        record(&mut data, &[0xc0, 12], 5, alias);
+        assert_eq!(answers(&data, "API.TEST", A).unwrap(), expected);
+        data[7] += 1;
+        record(&mut data, target, A, &[192, 0, 2, 33]);
+        assert!(answers(&data, "api.test", A).is_err());
     }
 
     #[test]

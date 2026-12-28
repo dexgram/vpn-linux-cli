@@ -79,12 +79,11 @@ fn authorize_with(uid: u32, query: impl Fn(&[&str]) -> Result<String>) -> Result
         "Remote",
         "--",
     ];
-    let ids = sessions.split_ascii_whitespace();
     ensure!(
-        ids.clone().next().is_some(),
+        !sessions.trim_ascii().is_empty(),
         "No session found. Log in locally before excluding an application."
     );
-    args.extend(ids);
+    args.extend(sessions.split_ascii_whitespace());
     ensure!(
         active_local(uid, &query(&args)?),
         "Application exclusions require an active local user session."
@@ -121,6 +120,13 @@ mod tests {
         })
         .unwrap();
         assert!(authorize_with(1000, |_| Ok(String::new())).is_err());
+        assert!(
+            authorize_with(1000, |args| {
+                assert_eq!(args[0], "show-user");
+                Ok(" \t\n".into())
+            })
+            .is_err()
+        );
         assert!(authorize_with(1000, |_| anyhow::bail!("logind unavailable")).is_err());
         authorize_with(0, |_| panic!("root has its own system slice")).unwrap();
     }

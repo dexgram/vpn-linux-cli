@@ -42,6 +42,25 @@ impl Diagnostic {
             self.fallback = Some("connection lost, reconnecting");
         }
 
+        self.observe_disconnect(&lower);
+        if self.failure.is_some() {
+            return;
+        }
+        if let Some((_, hint)) = MESSAGES.iter().find(|(marker, _)| lower.contains(marker)) {
+            self.failure = Some(hint);
+            return;
+        }
+
+        // After a successful probe, TLS verification or HTTP/2 session
+        // setup may still fail.
+        if self.reached && !self.connected {
+            self.failure = protocol_failure(&lower);
+        }
+
+        self.observe_probe(&lower);
+    }
+
+    fn observe_disconnect(&mut self, lower: &str) {
         // VPN_EC_* codes from VPN_SS_DISCONNECTED. The generic code 10
         // often follows the original cause.
         let code = lower
@@ -77,96 +96,26 @@ impl Diagnostic {
             self.connected = false;
             self.ping_failed = true;
         }
+    }
 
-        const MESSAGES: &[(&str, &str)] = &[
-            (
-                "407 proxy authentication",
-                "VPN authentication failed (407)",
-            ),
-            ("authentication failed", "VPN authentication failed"),
-            (
-                "proxy authentication required",
-                "VPN authentication failed (407)",
-            ),
-            (
-                "failed to verify certificate",
-                "VPN server certificate rejected",
-            ),
-            (
-                "certificate verify failed",
-                "VPN server certificate rejected",
-            ),
-            (
-                "failed to parse config",
-                "TrustTunnel configuration rejected",
-            ),
-            ("failed parsing configuration", "invalid TOML configuration"),
-            ("address already in use", "SOCKS5 port already in use"),
-            (
-                "failed to bind socket to interface",
-                "cannot bind the connection to the network interface",
-            ),
-            (
-                "failed to protect socket",
-                "cannot select a network interface",
-            ),
-            ("permission denied", "network access denied by the system"),
-            ("operation not permitted", "operation blocked by the system"),
-            (
-                "failed to start network monitor",
-                "network monitoring unavailable",
-            ),
-            (
-                "couldn't detect active network interface",
-                "no active network interface detected",
-            ),
-            ("failed to collect dns servers", "cannot read DNS settings"),
-            ("failed to create an ssl object", "cannot initialize TLS"),
-            ("failed to create listener", "cannot create the listener"),
-            ("failed to start listening", "cannot start the listener"),
-        ];
-        if let Some((_, hint)) = MESSAGES.iter().find(|(marker, _)| lower.contains(marker)) {
-            self.failure.get_or_insert(hint);
-        }
-
-        // After a successful probe, TLS verification or HTTP/2 session
-        // setup may still fail.
-        if self.reached && !self.connected {
-            let detail = if lower.contains("unexpected protocol is selected by server") {
-                Some("the VPN server did not negotiate HTTP/2 (ALPN)")
-            } else if lower.contains("failed to start http session with endpoint")
-                || lower.contains("failed to initiate http2 session")
-            {
-                Some("cannot open an HTTP/2 session")
-            } else if lower.contains("ssl handshake completed with error")
-                || lower.contains("error in tls handshake")
-            {
-                Some("TLS handshake with the VPN server failed")
-            } else if lower.contains("got eof from endpoint") {
-                Some("the VPN server closed the connection during session setup")
-            } else {
-                None
-            };
-            if let Some(detail) = detail {
-                self.failure.get_or_insert(detail);
-            }
-        }
-
-        // net/src/ping.cpp logs "Round N: tcp://name (IP:port) via ...".
-        // The TCP socket reports the start of TLS after connecting.
+    // net/src/ping.cpp logs "Round N: tcp://name (IP:port) via ...".
+    fn observe_probe(&mut self, lower: &str) {
         if lower.contains("starting tls handshake") && lower.contains("[hello-location]") {
             self.tls_started = true;
         }
-        if let Some((_, target)) = lower.split_once("tcp://") {
-            if let Some((_, address)) = target.split_once(" (") {
-                if let Some(detail) = ping_detail(target) {
-                    if address.starts_with('[') {
-                        self.ipv6 = Some(detail);
-                    } else {
-                        self.ipv4 = Some(detail);
-                    }
-                }
-            }
+        let Some((_, target)) = lower.split_once("tcp://") else {
+            return;
+        };
+        let Some((_, address)) = target.split_once(" (") else {
+            return;
+        };
+        let Some(detail) = ping_detail(target) else {
+            return;
+        };
+        if address.starts_with('[') {
+            self.ipv6 = Some(detail);
+        } else {
+            self.ipv4 = Some(detail);
         }
     }
 
@@ -182,7 +131,10 @@ impl Diagnostic {
             let mut reason = String::from("connection probe failed on port 443");
             for (family, detail) in [("IPv4", self.ipv4), ("IPv6", self.ipv6)] {
                 if let Some(detail) = detail {
-                    reason.push_str(&format!(" · {family} {detail}"));
+                    reason.push_str(" · ");
+                    reason.push_str(family);
+                    reason.push(' ');
+                    reason.push_str(detail);
                 }
             }
             if self.tls_started {
@@ -191,6 +143,72 @@ impl Diagnostic {
             return Some(reason);
         }
         self.fallback.map(str::to_owned)
+    }
+}
+
+const MESSAGES: &[(&str, &str)] = &[
+    (
+        "407 proxy authentication",
+        "VPN authentication failed (407)",
+    ),
+    ("authentication failed", "VPN authentication failed"),
+    (
+        "proxy authentication required",
+        "VPN authentication failed (407)",
+    ),
+    (
+        "failed to verify certificate",
+        "VPN server certificate rejected",
+    ),
+    (
+        "certificate verify failed",
+        "VPN server certificate rejected",
+    ),
+    (
+        "failed to parse config",
+        "TrustTunnel configuration rejected",
+    ),
+    ("failed parsing configuration", "invalid TOML configuration"),
+    ("address already in use", "SOCKS5 port already in use"),
+    (
+        "failed to bind socket to interface",
+        "cannot bind the connection to the network interface",
+    ),
+    (
+        "failed to protect socket",
+        "cannot select a network interface",
+    ),
+    ("permission denied", "network access denied by the system"),
+    ("operation not permitted", "operation blocked by the system"),
+    (
+        "failed to start network monitor",
+        "network monitoring unavailable",
+    ),
+    (
+        "couldn't detect active network interface",
+        "no active network interface detected",
+    ),
+    ("failed to collect dns servers", "cannot read DNS settings"),
+    ("failed to create an ssl object", "cannot initialize TLS"),
+    ("failed to create listener", "cannot create the listener"),
+    ("failed to start listening", "cannot start the listener"),
+];
+
+fn protocol_failure(lower: &str) -> Option<&'static str> {
+    if lower.contains("unexpected protocol is selected by server") {
+        Some("the VPN server did not negotiate HTTP/2 (ALPN)")
+    } else if lower.contains("failed to start http session with endpoint")
+        || lower.contains("failed to initiate http2 session")
+    {
+        Some("cannot open an HTTP/2 session")
+    } else if lower.contains("ssl handshake completed with error")
+        || lower.contains("error in tls handshake")
+    {
+        Some("TLS handshake with the VPN server failed")
+    } else if lower.contains("got eof from endpoint") {
+        Some("the VPN server closed the connection during session setup")
+    } else {
+        None
     }
 }
 
@@ -257,6 +275,27 @@ mod tests {
         assert!(state.reason().is_none());
         state.observe("Waiting recovery: to next=5000ms error=1 Failed to ping location");
         assert!(!state.can_retry());
+    }
+
+    #[test]
+    fn a_new_connection_clears_probe_details_but_retains_the_dns_warning() {
+        let mut state = Diagnostic::default();
+        for line in [
+            "Can't enable DNS leak protection settings",
+            "tcp://vpn.test (192.0.2.1:443) Connection refused",
+            "[hello-location] Starting TLS handshake",
+            "Error: 6",
+            "Successfully connected to endpoint",
+        ] {
+            state.observe(line);
+        }
+        assert!(state.connected && state.dns_issue);
+        state.observe("Error: 6");
+        assert!(!state.connected && !state.can_retry());
+        assert_eq!(
+            state.reason().as_deref(),
+            Some("connection probe failed on port 443")
+        );
     }
 
     #[test]

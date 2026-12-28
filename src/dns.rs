@@ -16,6 +16,11 @@ pub struct DnsSettings {
 }
 
 impl DnsSettings {
+    /// Check explicit resolver settings without sending a DNS query.
+    ///
+    /// # Errors
+    /// Rejects more than eight entries, unsupported endpoints and embedded
+    /// credentials.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.upstreams.len() <= 8 && self.upstreams.iter().all(|s| valid_upstream(s)),
@@ -25,11 +30,15 @@ impl DnsSettings {
     }
 }
 
+/// Report whether the system resolver lists only LAN nameservers.
+///
 /// A protected TUN excludes LAN routes and blocks DNS on those routes.
-/// Inspect the resolver file without sending a query or changing DNS.
+/// An unreadable file or a malformed nameserver suppresses this advisory.
 /// A local stub (e.g. 127.0.0.53) can forward queries over the tunnel.
 pub fn system_dns_is_lan_only() -> bool {
     use rustix::fs::{Mode, OFlags, open};
+
+    const MAX_RESOLV_CONF: usize = 64 * 1024;
 
     // Follow the standard resolv.conf symlink, but never let a pipe hold up
     // the control thread, which also handles disconnects.
@@ -42,8 +51,11 @@ pub fn system_dns_is_lan_only() -> bool {
         return false;
     }
     let mut config = String::new();
-    matches!(file.take(65537).read_to_string(&mut config), Ok(..=65536))
-        && only_lan_nameservers(&config)
+    matches!(
+        file.take(MAX_RESOLV_CONF as u64 + 1)
+            .read_to_string(&mut config),
+        Ok(..=MAX_RESOLV_CONF)
+    ) && only_lan_nameservers(&config)
 }
 
 fn only_lan_nameservers(config: &str) -> bool {
@@ -56,7 +68,7 @@ fn only_lan_nameservers(config: &str) -> bool {
         let Some(address) = words.next() else {
             return false;
         };
-        let ip = address.split('%').next().unwrap_or_default();
+        let ip = address.split_once('%').map_or(address, |(ip, _)| ip);
         match ip.parse::<IpAddr>() {
             Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => {}
             Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => {}

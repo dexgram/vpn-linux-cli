@@ -58,6 +58,12 @@ impl std::fmt::Display for StopRequested {
 
 impl std::error::Error for StopRequested {}
 
+// Cleanup can run during unwinding or with a closed stderr.
+fn warn(message: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "Warning — {message}");
+}
+
 fn check_stop(stop: &AtomicBool) -> Result<()> {
     ensure!(!stop.load(Ordering::Relaxed), StopRequested);
     Ok(())
@@ -67,6 +73,10 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
 pub struct Account(Zeroizing<String>);
 
 impl Account {
+    /// Accept a formatted account number.
+    ///
+    /// # Errors
+    /// Requires 16 ASCII digits after trimming and removing spaces and hyphens.
     pub fn parse(input: &str) -> Result<Self> {
         let number = Zeroizing::new(input.trim().replace([' ', '-'], ""));
         ensure!(
@@ -80,11 +90,19 @@ impl Account {
 impl Client {
     /// Check the live API without provisioning a device. Running tunnels use
     /// their in-memory catalog instead, even if the current route has failed.
+    ///
+    /// # Errors
+    /// Fails on login, an invalid API response or an empty selection result.
     pub fn check_destination(&self, account: &Account, selection: &Selection) -> Result<()> {
         let session = Session::login(self, &account.0)?;
         session.catalog(selection).map(drop)
     }
 
+    /// Return the matching servers ordered by load, then domain.
+    ///
+    /// # Errors
+    /// Fails if authentication or the catalog request fails, or no usable server
+    /// matches.
     pub fn list(&self, account: Account, selection: &Selection) -> Result<Vec<Server>> {
         let session = Session::login(self, &account.0)?;
         drop(account);
@@ -93,6 +111,11 @@ impl Client {
 
     /// Close the API session before starting the engine.
     /// Set `stop` to true to disconnect and wait for the engine to exit.
+    ///
+    /// # Errors
+    /// Reports setup, engine and cleanup failures. Cancellation during startup
+    /// can return [`StopRequested`]. A failed protected TUN can leave blocking
+    /// rules in place.
     pub fn connect(
         &self,
         account: Account,
@@ -114,6 +137,10 @@ impl Client {
     /// Use a custom identity provider, for example to resolve the user
     /// who invoked sudo. Load the identity once after authentication
     /// and server filtering.
+    ///
+    /// # Errors
+    /// Propagates identity provider failures as well as the errors of
+    /// [`Self::connect`].
     pub fn connect_with_device(
         &self,
         account: Account,
@@ -140,7 +167,7 @@ impl Client {
             // Keep the entire list for later switches. Filter before provisioning
             // so an invalid destination never registers a device.
             let catalog = session.catalog(&Selection::default())?;
-            let matches = catalog.matching(selection)?;
+            let matches = catalog.candidates(selection)?;
             check_stop(stop)?;
             if let Some(guard) = guard.as_deref_mut() {
                 guard.verify()?;

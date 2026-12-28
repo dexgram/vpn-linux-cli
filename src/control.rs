@@ -43,8 +43,12 @@ fn check_peer(stream: &UnixStream, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-pub fn request(disconnect: bool) -> Result<Option<String>> {
-    exchange(if disconnect { DISCONNECT } else { STATUS }, &[])
+pub fn status() -> Result<Option<String>> {
+    exchange(STATUS, &[])
+}
+
+pub fn disconnect() -> Result<Option<String>> {
+    exchange(DISCONNECT, &[])
 }
 
 /// One byte, with no trailing payload, also works with older services:
@@ -72,7 +76,7 @@ fn decode_catalog(response: Option<&str>) -> Result<ServiceCatalog> {
 /// account lookup, engine path, proxy port, firewall and DNS settings.
 pub fn switch(selection: &Selection, tun: bool) -> Result<Option<String>> {
     if selection.is_empty() {
-        return request(false);
+        return status();
     }
     selection.validate()?;
     let payload = serde_json::to_vec(selection)?;
@@ -131,7 +135,10 @@ fn reply(action: u8, status: &Mutex<Status>, stop: &AtomicBool) -> String {
         STATUS if stop.load(Ordering::Acquire) => "Disconnecting.".into(),
         STATUS => {
             // Read it on each status request so fixing DNS is reflected immediately.
-            let current = status.lock().unwrap().clone();
+            let current = match status.lock() {
+                Ok(status) => status.clone(),
+                Err(_) => return "Status unavailable.".into(),
+            };
             current.render(dexgram_vpn::system_dns_is_lan_only)
         }
         _ => "Unknown command.".into(),
@@ -187,31 +194,62 @@ fn serve(
         return Ok(());
     }
     if matches!(action[0], SWITCH | SWITCH_TUN) {
-        let selection = read_selection(&mut stream)?;
+        let Ok(selection) = read_selection(&mut stream) else {
+            stream.write_all(b"Invalid destination.")?;
+            return Ok(());
+        };
         let Some(handler) = switch else {
             stream.write_all(
                 b"Use 'sudo dexgram-vpn connect' for the service or disconnect this session first.",
             )?;
             return Ok(());
         };
-        if stop.load(Ordering::Acquire) || pending.as_ref().is_some_and(|job| !job.is_finished()) {
+        reap_switch(pending);
+        if stop.load(Ordering::Acquire) || pending.is_some() {
             stream.write_all(b"A connection change is already in progress.")?;
             return Ok(());
         }
         // The keyring can take time. Keep status and disconnect available.
         let handler = Arc::clone(handler);
-        *pending = Some(thread::spawn(move || {
-            let result = handler(selection, action[0] == SWITCH_TUN);
-            let message = match result {
-                Ok(()) => ACCEPTED.to_owned(),
-                Err(error) => error.to_string(),
-            };
-            let _ = stream.write_all(message.as_bytes());
-        }));
+        *pending = Some(
+            thread::Builder::new()
+                .spawn(move || {
+                    let result = handler(selection, action[0] == SWITCH_TUN);
+                    let message = match result {
+                        Ok(()) => ACCEPTED.to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                    if let Err(error) = stream.write_all(message.as_bytes()) {
+                        eprintln!("Warning — cannot deliver the switch response. {error}");
+                    }
+                })
+                .context("Cannot start a destination switch.")?,
+        );
         return Ok(());
     }
     stream.write_all(reply(action[0], message, stop).as_bytes())?;
     Ok(())
+}
+
+fn peer_disconnected(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+        )
+    })
+}
+
+fn reap_switch(pending: &mut Option<thread::JoinHandle<()>>) {
+    if let Some(job) = pending.take_if(|job| job.is_finished()) {
+        if job.join().is_err() {
+            eprintln!("Warning — destination switch worker panicked.");
+        }
+    }
 }
 
 pub struct Control {
@@ -236,30 +274,48 @@ impl Control {
         let done = Arc::new(AtomicBool::new(false));
         let status = Arc::clone(&message);
         let closed = Arc::clone(&done);
-        let worker = thread::spawn(move || {
-            let mut pending = None;
-            while !closed.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if check_peer(&stream, Duration::from_millis(250)).is_ok() {
-                            let _ = serve(
-                                stream,
-                                &status,
-                                &stop,
-                                switch.as_ref(),
-                                catalog.as_deref(),
-                                &mut pending,
-                            );
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                let mut pending = None;
+                while !closed.load(Ordering::Acquire) {
+                    reap_switch(&mut pending);
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::park_timeout(Duration::from_millis(80));
+                            continue;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            eprintln!("Warning — the VPN control socket is unavailable. {error}");
+                            break;
+                        }
+                    };
+                    // Never serve (or log a request from) an unverified peer.
+                    if check_peer(&stream, Duration::from_millis(250)).is_err() {
+                        continue;
+                    }
+                    if let Err(error) = serve(
+                        stream,
+                        &status,
+                        &stop,
+                        switch.as_ref(),
+                        catalog.as_deref(),
+                        &mut pending,
+                    ) {
+                        if !peer_disconnected(&error) {
+                            eprintln!("Warning — control request failed. {error}");
                         }
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(80))
-                    }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
-            }
-        });
+                // Do not block disconnect waiting for a keyring prompt. The
+                // foreground handler rechecks stop before handing off a secret.
+                reap_switch(&mut pending);
+                if pending.is_some() && closed.load(Ordering::Acquire) {
+                    stop.store(true, Ordering::Release);
+                }
+            })
+            .context("Cannot start the VPN control socket worker.")?;
         Ok(Self {
             message,
             done,
@@ -272,18 +328,30 @@ impl Control {
     }
 
     pub fn update_connection(&self, text: String, protected_tun: bool) {
-        *self.message.lock().unwrap() = Status {
+        // Replacing the entire snapshot also repairs an interrupted update.
+        let mut current = self
+            .message
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = Status {
             text,
             protected_tun,
         };
+        self.message.clear_poison();
     }
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
+        self.done.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            worker.thread().unpark();
+            if worker.join().is_err() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Warning — VPN control socket worker panicked."
+                );
+            }
         }
     }
 }
@@ -359,6 +427,7 @@ mod tests {
         assert!(bytes.len() > 2048);
         assert!(read_response(STATUS, bytes.as_slice()).is_err());
         let text = read_response(CATALOG, bytes.as_slice()).unwrap();
+        drop(bytes);
         assert!(!text.contains("private-token") && !text.contains("0123456789012345"));
         let ServiceCatalog::Ready(servers) = decode_catalog(Some(&text)).unwrap() else {
             panic!()
@@ -382,6 +451,40 @@ mod tests {
         assert!(read_response(CATALOG, std::io::repeat(b' ')).is_err());
         assert!(read_response(CATALOG, b"[]\n".as_slice()).is_err());
         assert!(read_response(CATALOG, std::io::empty()).is_err());
+    }
+
+    #[test]
+    fn a_malformed_switch_returns_a_safe_error_without_calling_the_handler() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut bytes = vec![SWITCH];
+        bytes.extend_from_slice(br#"{"account_id":"private-value"}"#);
+        let handler: SwitchHandler = Arc::new(|_, _| panic!("unexpected switch"));
+        let mut pending = None;
+        serve(
+            Stream(Cursor::new(bytes), Arc::clone(&output)),
+            &Mutex::default(),
+            &AtomicBool::new(false),
+            Some(&handler),
+            None,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(pending.is_none());
+        assert_eq!(&*output.lock().unwrap(), b"Invalid destination.");
+    }
+
+    #[test]
+    fn a_failed_status_writer_does_not_take_down_disconnect() {
+        let message = Mutex::new(Status::default());
+        let interrupted = std::panic::catch_unwind(|| {
+            let _guard = message.lock().unwrap();
+            panic!("interrupted status update");
+        });
+        assert!(interrupted.is_err());
+        let stop = AtomicBool::new(false);
+        assert_eq!(reply(STATUS, &message, &stop), "Status unavailable.");
+        assert_eq!(reply(DISCONNECT, &message, &stop), "Disconnect requested.");
+        assert!(stop.load(Ordering::Acquire));
     }
 
     #[test]
@@ -424,7 +527,7 @@ mod tests {
             ServiceCatalog::Unavailable
         ));
         control.update("Paris (FR)".to_owned());
-        assert_eq!(request(false).unwrap().as_deref(), Some("Paris (FR)"));
+        assert_eq!(status().unwrap().as_deref(), Some("Paris (FR)"));
         let destination = Selection {
             country: Some("AT".into()),
             ..Default::default()
@@ -435,12 +538,12 @@ mod tests {
         );
         assert!(!stop.load(Ordering::Relaxed));
         assert_eq!(
-            request(true).unwrap().as_deref(),
+            disconnect().unwrap().as_deref(),
             Some("Disconnect requested.")
         );
         assert!(stop.load(Ordering::Relaxed));
         drop(control);
-        assert_eq!(request(false).unwrap(), None);
+        assert_eq!(status().unwrap(), None);
         let _service = Control::start(
             Arc::default(),
             None,

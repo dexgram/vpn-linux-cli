@@ -24,6 +24,7 @@ use crate::private::PrivateDir;
 
 const READY: &str = "ready";
 const REGISTRY: &str = "network-classes";
+const MAX_REGISTRY_BYTES: u64 = 32 * 1024;
 
 // The kernel ID prevents reuse of an old grant after a group is recreated.
 pub(super) type Classes = BTreeMap<u32, u64>;
@@ -34,6 +35,10 @@ fn address() -> std::io::Result<SocketAddr> {
 
 /// Check the actual class membership after the supervisor has installed and
 /// read back the firewall, before exec opens any application sockets.
+///
+/// # Errors
+/// Fails if the controller, supervisor, local authorization or class membership
+/// cannot be confirmed. The caller must abort the launch on error.
 pub fn ready() -> Result<()> {
     net_cls::check_kernel()?;
     let stream = match UnixStream::connect_addr(&address()?) {
@@ -158,14 +163,19 @@ fn same_user(status: &str, uid: u32) -> bool {
 }
 
 fn saved(dir: &PrivateDir) -> Result<Classes> {
-    let Some(data) = dir.read(REGISTRY, 32 * 1024)? else {
+    let Some(data) = dir.read(REGISTRY, MAX_REGISTRY_BYTES)? else {
         return Ok(Classes::new());
     };
     Ok(serde_json::from_str(&data)?)
 }
 
 fn remember(dir: &PrivateDir, classes: &Classes) -> Result<()> {
-    dir.publish(REGISTRY, &serde_json::to_vec(classes)?, true)?;
+    let data = serde_json::to_vec(classes)?;
+    ensure!(
+        data.len() as u64 <= MAX_REGISTRY_BYTES,
+        "Network class registry too large."
+    );
+    dir.publish(REGISTRY, &data, true)?;
     Ok(())
 }
 
@@ -209,7 +219,21 @@ impl Exclusions {
     }
 
     pub fn request(&self) -> Option<Peer> {
-        let (stream, _) = self.listener.accept().ok()?;
+        use std::io::ErrorKind;
+        let stream = match self.listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                return None;
+            }
+            Err(error) => {
+                crate::warn(format_args!("cannot accept an exclusion request. {error}"));
+                return None;
+            }
+        };
+        // Ignore clients that disappear before they can be identified.
+        // A lost reply always prevents the launcher from starting the app.
         let mut peer = Peer::new(stream).ok()?;
         if let Err(error) = peer.verify().and_then(|_| login::authorize(peer.uid)) {
             let _ = peer.stream.write_all(error.to_string().as_bytes());
@@ -224,7 +248,7 @@ impl<R: Runner> Protection<R> {
         match Exclusions::listen(link) {
             Ok(session) => self.exclusions = Some(session),
             Err(error) => {
-                eprintln!("Warning — application exclusions unavailable. {error}");
+                crate::warn(format_args!("application exclusions unavailable. {error}"));
                 return Ok(());
             }
         }
@@ -246,7 +270,9 @@ impl<R: Runner> Protection<R> {
                 .verify(&self.expected)
                 .context("Cannot verify the firewall after an exclusion failed.")?;
             if request.is_none() {
-                eprintln!("Warning — cannot update application exclusions. {error:#}");
+                crate::warn(format_args!(
+                    "cannot update application exclusions. {error:#}"
+                ));
             }
         }
         if let Some(mut peer) = request {
@@ -278,7 +304,15 @@ impl<R: Runner> Protection<R> {
             &self.lease,
             &mut classes,
             reconnect,
-            |uid| classifier.populated(uid),
+            |uid| {
+                classifier.populated(uid).unwrap_or_else(|error| {
+                    // An unreadable grant must be revoked as well.
+                    crate::warn(format_args!(
+                        "cannot inspect network class {uid}. {error:#}"
+                    ));
+                    None
+                })
+            },
             login::authorize,
         )?;
         if let Some(peer) = request {
@@ -293,7 +327,7 @@ impl<R: Runner> Protection<R> {
         let policy = |phase| Policy {
             phase,
             allow_lan: self.allow_lan,
-            peers: &self.server,
+            peers: &self.peers,
         };
         if classes.is_empty() {
             self.expected = self.nft.apply(policy(Phase::Connected(&session.link)))?;
@@ -302,12 +336,12 @@ impl<R: Runner> Protection<R> {
             let split = || policy(Phase::Excluding(&session.link, &classes));
             self.nft.check(split()).context("Application exclusions require nftables meta cgroup (net_cls), conntrack and NAT support.")?;
             let new_routes = session.routes.is_none().then(Routes::install).transpose()?;
-            ensure!(
-                classes
-                    .iter()
-                    .all(|(&uid, &id)| classifier.populated(uid) == Some(id)),
-                "The network class changed during setup. Try again."
-            );
+            for (&uid, &id) in &classes {
+                ensure!(
+                    classifier.populated(uid)? == Some(id),
+                    "The network class changed during setup. Try again."
+                );
+            }
             self.expected = self.nft.apply(split())?;
             if let Some(routes) = new_routes {
                 session.routes = Some(routes);
@@ -315,12 +349,16 @@ impl<R: Runner> Protection<R> {
         }
         for &uid in session.active.keys() {
             if !classes.contains_key(&uid) {
-                classifier.remove_empty(uid);
+                if let Err(error) = classifier.remove_empty(uid) {
+                    crate::warn(format_args!("cannot remove network class {uid}. {error}"));
+                }
             }
         }
         session.active = classes;
         if let Err(error) = remember(&self.lease, &session.active) {
-            eprintln!("Warning — cannot save application exclusions for reconnect. {error:#}");
+            crate::warn(format_args!(
+                "cannot save application exclusions for reconnect. {error:#}"
+            ));
         }
         Ok(())
     }
@@ -373,6 +411,17 @@ mod tests {
         assert!(saved(&dir).unwrap().is_empty());
         dir.publish(REGISTRY, b"bad", true).unwrap();
         assert!(saved(&dir).is_err());
+    }
+
+    #[test]
+    fn an_oversized_registry_cannot_replace_the_last_readable_grant() {
+        let temp = crate::device::tests::StateDir::new();
+        let dir = PrivateDir::open(temp.base(), true).unwrap().unwrap();
+        let previous = Classes::from([(1000, 7)]);
+        remember(&dir, &previous).unwrap();
+        let oversized = (0..4096).map(|uid| (uid, u64::MAX)).collect();
+        assert!(remember(&dir, &oversized).is_err());
+        assert_eq!(saved(&dir).unwrap(), previous);
     }
 
     #[test]

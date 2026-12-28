@@ -17,7 +17,27 @@ use zeroize::Zeroizing;
 
 const NO_LINK: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);
 
+pub(crate) const MAX_PROFILE: u64 = 8192;
+
+// Under sudo the unprivileged helper has no HOME and needs the UID lookup.
+// The Rust 1.85 home_dir deprecation concerns Windows, not Linux.
+pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
+    #[allow(deprecated)]
+    std::env::home_dir().filter(|path| path.is_absolute())
+}
+
 pub(crate) struct PrivateDir(File);
+
+/// The renamed file is visible. Rolling back its external dependencies
+/// (in particular, a keyring entry) would leave it unusable.
+#[derive(Debug)]
+pub(crate) struct PublishedButNotSynced;
+
+impl std::fmt::Display for PublishedButNotSynced {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("File published, but the directory could not be synchronized.")
+    }
+}
 
 #[must_use = "keep the directory lock for the entire protected operation"]
 pub(crate) struct LockedDir {
@@ -37,7 +57,9 @@ impl Drop for LockedDir {
         // A concurrent fork can retain a copy until exec, even with CLOEXEC.
         // Explicitly unlock this open file description before closing our
         // descriptor so a finished TUN cannot be mistaken for a live one.
-        let _ = retry_on_intr(|| flock(&self.dir.0, FlockOperation::Unlock));
+        if let Err(error) = retry_on_intr(|| flock(&self.dir.0, FlockOperation::Unlock)) {
+            crate::warn(format_args!("cannot unlock the private directory. {error}"));
+        }
     }
 }
 
@@ -150,9 +172,13 @@ impl PrivateDir {
             }
         })();
         if matches!(result, Ok(true)) {
-            self.0.sync_all()?;
-        } else {
-            let _ = unlinkat(&self.0, temp.as_str(), AtFlags::empty());
+            self.0.sync_all().context(PublishedButNotSynced)?;
+        } else if let Err(error) = unlinkat(&self.0, temp.as_str(), AtFlags::empty()) {
+            let message = format!("Cannot remove the temporary file for {name}. {error}");
+            return match result {
+                Err(failure) => Err(failure.context(message)),
+                Ok(_) => Err(anyhow::anyhow!(message)),
+            };
         }
         result
     }
@@ -168,6 +194,21 @@ impl PrivateDir {
 mod tests {
     use super::*;
     use crate::device::tests::StateDir;
+
+    #[test]
+    fn directory_sync_failure_is_distinct_from_a_failed_rename() {
+        let temp = StateDir::new();
+        // O_PATH supports relative creation and rename, but not fsync.
+        let fd = open(temp.base(), OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        let dir = PrivateDir(File::from(fd));
+        let error = dir.publish("config.toml", b"new", false).unwrap_err();
+        assert_eq!(
+            std::fs::read(temp.base().join("config.toml")).unwrap(),
+            b"new"
+        );
+        assert!(error.is::<PublishedButNotSynced>());
+        assert!(error.to_string().contains("published"));
+    }
 
     #[test]
     fn a_duplicate_descriptor_cannot_keep_a_finished_session_locked() {

@@ -95,13 +95,13 @@ fn check_switch(catalog: ServiceCatalog, destination: &Selection) -> Result<()> 
     }
 }
 
-pub fn connect(destination: Selection, tun: bool) -> Result<()> {
+pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
     Client::check_service_env()?;
     let program = systemctl()?;
     let previous = Cell::new(State::Idle);
     let switching = !destination.is_empty();
     ServiceConfig::apply_destination(
-        &destination,
+        destination,
         |config| {
             ensure!(
                 !tun || config.mode == Mode::Tun,
@@ -116,13 +116,13 @@ pub fn connect(destination: Selection, tun: bool) -> Result<()> {
             previous.set(state);
             if state != State::Active {
                 ensure!(
-                    crate::control::request(false)?.is_none(),
+                    crate::control::status()?.is_none(),
                     "A foreground VPN is running as root. Stop it before starting the service."
                 );
             } else if switching {
                 // The current tunnel may have broken DNS or no Internet access.
                 // Never require a new API login through it to change servers.
-                check_switch(crate::control::system_catalog()?, &destination)
+                check_switch(crate::control::system_catalog()?, destination)
                     .context("The current service was left running")?;
             }
             Ok(())
@@ -145,7 +145,7 @@ pub fn connect(destination: Selection, tun: bool) -> Result<()> {
             run(program, &[action]).map(drop)
         },
     )?;
-    match crate::control::request(false) {
+    match crate::control::status() {
         Ok(Some(status)) => println!("{status}"),
         Ok(None) | Err(_) => eprintln!(
             "systemctl completed, but the VPN status is unavailable. Check 'sudo dexgram-vpn status'."

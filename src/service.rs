@@ -11,10 +11,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{Session, Transport};
 use crate::catalog::valid_country;
-use crate::private::PrivateDir;
+use crate::private::{MAX_PROFILE, PrivateDir};
 use crate::{Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, Selection};
 
-const MAX_PROFILE: u64 = 8192;
 const DEFAULT_TUN: &str = r#"mode = "tun"
 
 [killswitch]
@@ -105,6 +104,10 @@ impl ServiceConfig {
     pub const PATH: &str = "/etc/dexgram-vpn/config.toml";
 
     /// Check privileges and the API destination before requesting the account.
+    ///
+    /// # Errors
+    /// Reports privilege, authentication, identity import and profile update
+    /// errors. A concurrent edit detected before publication cancels the write.
     pub fn login(
         country: Option<&str>,
         read_account: impl FnOnce() -> Result<Account>,
@@ -126,6 +129,9 @@ impl ServiceConfig {
     }
 
     /// Read a private file owned by the effective user. No network or state changes.
+    ///
+    /// # Errors
+    /// Rejects missing, unsafe, oversized and invalid service profiles.
     pub fn load(path: &Path) -> Result<Self> {
         let (dir, name) = directory(path, false)?;
         let text = dir
@@ -136,6 +142,11 @@ impl ServiceConfig {
 
     /// Keep a private, locked copy of the old profile until the service is ready.
     /// The caller checks the destination while the current tunnel is still up.
+    ///
+    /// # Errors
+    /// Reports privilege, validation, publication or activation failures. After
+    /// a failed activation, rollback checks for intervening edits and reports
+    /// any recovery failure.
     pub fn apply_destination(
         destination: &Selection,
         check: impl FnOnce(Self) -> Result<()>,
@@ -221,20 +232,25 @@ fn apply_destination(
         "The service profile changed. Try again."
     );
     dir.publish(name, updated.as_bytes(), true)?;
-    if let Err(failure) = activate() {
-        // A manual edit during startup must not be overwritten on rollback.
+    let Err(failure) = activate() else {
+        return Ok(());
+    };
+
+    // A manual edit during startup must not be overwritten on rollback.
+    let restore = || -> Result<()> {
         ensure!(
             read()? == updated,
-            "The connection failed and the profile changed. Check the service settings."
+            "The service profile changed. Check the service settings."
         );
         dir.publish(name, original.as_bytes(), true)
-            .context("Connection failed. Cannot restore the previous service profile.")?;
-        recover().context(
-            "Previous profile restored. Check 'sudo dexgram-vpn status' before retrying.",
-        )?;
-        return Err(failure.context("Connection failed. Restored the previous service profile."));
+            .context("Cannot restore the previous service profile.")?;
+        recover()
+            .context("Previous profile restored. Check 'sudo dexgram-vpn status' before retrying.")
+    };
+    match restore() {
+        Ok(()) => Err(failure.context("Connection failed. Restored the previous service profile.")),
+        Err(error) => Err(failure.context(format!("Connection failed. {error:#}"))),
     }
-    Ok(())
 }
 
 /// A new destination replaces all three filters together. Reuse TOML byte
@@ -291,8 +307,9 @@ fn save_system(
     let (dir, name) = directory(path, true)?;
     let dir = dir.lock()?;
     let current = dir.read(name, MAX_PROFILE)?;
-    let replace = current.is_some();
-    let mut text = current.unwrap_or_default();
+    // Keep the original until the device import completes. Editors need
+    // not take our advisory lock and may change the file in the meantime.
+    let mut text = current.clone().unwrap_or_default();
     update_profile(&mut text, &account, country).with_context(|| {
         format!(
             "Cannot configure {}. Check the service settings.",
@@ -300,8 +317,14 @@ fn save_system(
         )
     })?;
     DeviceFingerprint::import_if_absent(state, caller_device)?;
+    if current.is_some() {
+        ensure!(
+            dir.read(name, MAX_PROFILE)? == current,
+            "The service profile changed. Try again."
+        );
+    }
     ensure!(
-        dir.publish(name, text.as_bytes(), replace)?,
+        dir.publish(name, text.as_bytes(), current.is_some())?,
         "Another process created the service profile. Try again."
     );
     Ok(())
@@ -488,6 +511,24 @@ mod tests {
         .unwrap_err();
         assert!(recovered.get());
         assert!(!format!("{error:#}").contains(ACCOUNT));
+        assert!(format!("{error:#}").contains("startup failed"));
+
+        let error = apply_destination(
+            &path,
+            &country("AT"),
+            |_| Ok(()),
+            || anyhow::bail!("failure starting the new unit"),
+            || anyhow::bail!("failure restarting the old unit"),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(message.contains("failure restarting the old unit"));
+        assert!(
+            message.contains("failure starting the new unit"),
+            "{message}"
+        );
+        assert!(!message.contains(ACCOUNT));
     }
 
     #[test]
@@ -517,8 +558,35 @@ mod tests {
         assert!(switch().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), valid);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(switch().is_err());
+        let error = switch().unwrap_err();
+        assert!(format!("{error:#}").contains("startup failed"));
+        assert!(format!("{error:#}").contains("profile changed"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "# manual edit\n");
+    }
+
+    #[test]
+    fn system_login_preserves_manual_edits_during_device_import() {
+        let etc = StateDir::new();
+        let state = StateDir::new();
+        let path = etc.base().join("config.toml");
+        let dir = PrivateDir::open_path(etc.base(), false).unwrap().unwrap();
+        dir.publish("config.toml", b"mode = 'tun'\n", false)
+            .unwrap();
+        let edited = "mode = 'tun'\n[killswitch]\nlockdown = true\n";
+        let error = save_system(
+            &Mock::default(),
+            &path,
+            state.base(),
+            Account::parse(ACCOUNT).unwrap(),
+            Some("FR"),
+            || {
+                fs::write(&path, edited)?;
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("profile changed"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 
     #[test]

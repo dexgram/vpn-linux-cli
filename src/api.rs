@@ -37,10 +37,15 @@ pub struct Access {
 
 fn parse_origin(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).context("Invalid DexGram API origin.")?;
+    // Url normalizes dot segments and missing or extra slashes during parsing.
+    let origin_only = raw
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.strip_suffix('/').unwrap_or(rest).contains('/'));
     let secure =
         url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
     ensure!(
         secure
+            && origin_only
             && url.has_host()
             && url.username().is_empty()
             && url.password().is_none()
@@ -48,7 +53,7 @@ fn parse_origin(raw: &str) -> Result<Url> {
             && url.fragment().is_none()
             && url.path() == "/"
             && !raw.contains(['@', '\\'])
-            && !raw.chars().any(char::is_whitespace),
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control()),
         "DEXGRAM_BACKEND_URL must be an HTTPS origin without a path. HTTP is only allowed on 127.0.0.1."
     );
     Ok(url)
@@ -82,8 +87,9 @@ impl Backend {
             .port_or_known_default()
             .context("Missing API port.")?;
         let peers = bootstrap::resolve(guard, host, port, ipv4_only)?;
-        guard.api(&peers)?;
-        let client = http_builder().resolve_to_addrs(host, &peers).build()?;
+        let builder = http_builder().resolve_to_addrs(host, &peers);
+        guard.api(peers)?;
+        let client = builder.build()?;
         Ok(Self {
             origin: self.origin.clone(),
             client,
@@ -114,14 +120,29 @@ impl Backend {
     }
 
     /// Validate the service environment without creating an HTTP client.
+    ///
+    /// # Errors
+    /// Rejects a custom service origin, malformed configuration or legacy pin
+    /// settings.
     pub fn check_service_env() -> Result<()> {
         Self::service_origin().map(drop)
     }
 
+    /// Use the built-in origin for the system service.
+    ///
+    /// # Errors
+    /// Propagates [`Self::check_service_env`] and HTTP client initialization
+    /// errors.
     pub fn for_service() -> Result<Self> {
         Self::new(Self::service_origin()?)
     }
 
+    /// Use `DEXGRAM_BACKEND_URL` if set. Only the loopback address `127.0.0.1`
+    /// may use HTTP.
+    ///
+    /// # Errors
+    /// Fails on legacy pin settings, an invalid origin or HTTP client
+    /// initialization failure.
     pub fn from_env() -> Result<Self> {
         Self::new(Self::configured_origin()?)
     }
@@ -193,40 +214,36 @@ impl fmt::Display for NetworkIssue {
 
 impl Error for NetworkIssue {}
 
+fn socks_issue(reason: &str) -> NetworkIssue {
+    use NetworkIssue::{LocalPort, Message};
+    match reason {
+        "failed to create underlying connection" => LocalPort,
+        "general server failure" => Message("SOCKS5 proxy reported a general failure (01)"),
+        "connection not allowed" => Message("connection blocked by the SOCKS5 proxy (02)"),
+        "network unreachable" => Message("network unreachable through SOCKS5 (03)"),
+        "host unreachable" => Message("DexGram host unreachable through SOCKS5 (04)"),
+        "connection refused" => Message("connection to DexGram refused through SOCKS5 (05)"),
+        "ttl expired" => Message("SOCKS5 TTL expired (06)"),
+        "command not supported" => Message("SOCKS5 proxy does not support CONNECT (07)"),
+        "address type not supported" => Message("address type rejected by the SOCKS5 proxy (08)"),
+        "io error during socks handshake" => Message("SOCKS5 handshake interrupted"),
+        "failed parsing server response" => Message("invalid SOCKS5 response"),
+        _ => Message("SOCKS5 handshake failed"),
+    }
+}
+
 // reqwest reports both SOCKS and TLS failures as is_connect().
 // Keep recognized causes only. Never display raw network messages.
 fn connection_issue(error: &(dyn Error + 'static), proxy: bool) -> NetworkIssue {
-    use NetworkIssue::{LocalPort, Message};
+    use NetworkIssue::Message;
 
     let mut cause = Some(error);
     while let Some(current) = cause {
-        let text = current.to_string().to_ascii_lowercase();
+        let mut text = current.to_string();
+        text.make_ascii_lowercase();
         if proxy {
             if let Some(reason) = text.strip_prefix("socks error: ") {
-                return match reason {
-                    "failed to create underlying connection" => LocalPort,
-                    "general server failure" => {
-                        Message("SOCKS5 proxy reported a general failure (01)")
-                    }
-                    "connection not allowed" => {
-                        Message("connection blocked by the SOCKS5 proxy (02)")
-                    }
-                    "network unreachable" => Message("network unreachable through SOCKS5 (03)"),
-                    "host unreachable" => Message("DexGram host unreachable through SOCKS5 (04)"),
-                    "connection refused" => {
-                        Message("connection to DexGram refused through SOCKS5 (05)")
-                    }
-                    "ttl expired" => Message("SOCKS5 TTL expired (06)"),
-                    "command not supported" => {
-                        Message("SOCKS5 proxy does not support CONNECT (07)")
-                    }
-                    "address type not supported" => {
-                        Message("address type rejected by the SOCKS5 proxy (08)")
-                    }
-                    "io error during socks handshake" => Message("SOCKS5 handshake interrupted"),
-                    "failed parsing server response" => Message("invalid SOCKS5 response"),
-                    _ => Message("SOCKS5 handshake failed"),
-                };
+                return socks_issue(reason);
             }
         }
         if text.contains("invalid peer certificate") || text.contains("certificate verify failed") {
@@ -427,9 +444,9 @@ impl<'a, T: Transport> Session<'a, T> {
         Catalog::parse(response.servers, selection)
     }
 
-    pub fn provision(
+    pub fn provision<'s>(
         &self,
-        catalog: Catalog,
+        candidates: impl Iterator<Item = &'s Server>,
         load_device: impl FnOnce() -> Result<DeviceFingerprint>,
     ) -> Result<Access> {
         // /token registers or updates the device in a single request.
@@ -443,7 +460,7 @@ impl<'a, T: Transport> Session<'a, T> {
         );
         vpn.credentials.validate()?;
         let full = vpn.plan.is_some_and(|p| p.eq_ignore_ascii_case("full"));
-        let (server, alternate) = catalog.choose(full)?;
+        let (server, alternate) = Catalog::choose(candidates, full)?;
         Ok(Access {
             server,
             alternate,
@@ -460,7 +477,7 @@ impl<T: Transport> Drop for Session<'_, T> {
             .send(LOGOUT, Some(&self.bearer), Some(json!({})))
             .is_err()
         {
-            eprintln!("Warning — API logout was not confirmed.");
+            crate::warn("API logout was not confirmed.");
         }
     }
 }
@@ -550,7 +567,9 @@ mod tests {
 
     fn provision(api: &Mock, state: &StateDir) -> Result<Access> {
         let session = Session::login(api, ACCOUNT)?;
-        session.provision(session.catalog(&Selection::default())?, || state.load())
+        let all = Selection::default();
+        let catalog = session.catalog(&all)?;
+        session.provision(catalog.candidates(&all)?, || state.load())
     }
 
     #[test]
@@ -587,6 +606,29 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], ids[1]);
         assert_eq!(ids[0], state.load().unwrap().as_str());
+    }
+
+    #[test]
+    fn no_device_lookup_or_token_request_for_a_missing_destination() {
+        let api = Mock::default();
+        let session = Session::login(&api, ACCOUNT).unwrap();
+        let catalog = session.catalog(&Selection::default()).unwrap();
+        let absent = Selection {
+            country: Some("DE".into()),
+            ..Default::default()
+        };
+        let result = catalog
+            .candidates(&absent)
+            .and_then(|matches| session.provision(matches, || panic!("unexpected device lookup")));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("No matching servers")
+        );
+        drop(session);
+        assert_eq!(*api.history.borrow(), [LOGIN, SERVERS, LOGOUT]);
     }
 
     #[test]
@@ -684,6 +726,18 @@ mod tests {
         assert!(
             classify("SOCKS error: failed to create underlying connection").contains("proxy port")
         );
+        for (reason, code) in [
+            ("general server failure", "(01)"),
+            ("connection not allowed", "(02)"),
+            ("network unreachable", "(03)"),
+            ("ttl expired", "(06)"),
+            ("command not supported", "(07)"),
+            ("address type not supported", "(08)"),
+        ] {
+            let issue = std::io::Error::other(format!("SOCKS error: {reason}"));
+            assert!(connection_issue(&issue, true).to_string().contains(code));
+            assert!(!connection_issue(&issue, false).to_string().contains(code));
+        }
         assert!(classify("SOCKS error: host unreachable").contains("(04)"));
         assert!(classify("SOCKS error: connection refused").contains("(05)"));
         assert!(classify("SOCKS error: io error during SOCKS handshake").contains("handshake"));
@@ -810,12 +864,16 @@ mod tests {
             "http://vpn.test",
             "https://user:pass@vpn.test",
             "https://vpn.test/a",
+            "https://vpn.test/a/..",
+            "https://vpn.test/.",
+            "https://vpn.test/\u{1b}",
+            "https:///vpn.test",
             "https://vpn.test?data",
             "https://vpn.test/#bad",
             "file:///etc/hosts",
             "http://127.0.0.1.example.org",
         ] {
-            assert!(parse_origin(bad).is_err());
+            assert!(parse_origin(bad).is_err(), "{bad:?}");
         }
     }
 }

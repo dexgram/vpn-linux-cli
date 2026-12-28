@@ -2,7 +2,7 @@
 //! The kernel inherits it across fork and exec, even when a desktop app
 //! moves its processes to a new systemd scope after the launcher exits.
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -50,9 +50,12 @@ fn require_controller(controllers: &str, boot: &str) -> Result<()> {
 
 fn enabled(controllers: &str) -> bool {
     controllers.lines().any(|line| {
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        matches!(fields.as_slice(), ["net_cls", hierarchy, groups, "1"]
-            if hierarchy.parse::<u32>().is_ok() && groups.parse::<u32>().is_ok())
+        let mut fields = line.split_ascii_whitespace();
+        fields.next() == Some("net_cls")
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next() == Some("1")
+            && fields.next().is_none()
     })
 }
 
@@ -148,20 +151,25 @@ impl Classifier {
         self.root.join(group_name(uid))
     }
 
-    fn class(&self, uid: u32) -> Result<u32> {
-        Ok(fs::read_to_string(self.path(uid).join("net_cls.classid"))?
+    fn class(&self, uid: u32) -> io::Result<u32> {
+        fs::read_to_string(self.path(uid).join("net_cls.classid"))?
             .trim()
-            .parse()?)
+            .parse()
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
     }
 
-    pub(super) fn populated(&self, uid: u32) -> Option<u64> {
+    pub(super) fn populated(&self, uid: u32) -> io::Result<Option<u64>> {
         let path = self.path(uid);
-        let info = fs::symlink_metadata(&path).ok()?;
-        if !info.is_dir() || info.uid() != 0 || self.class(uid).ok()? != class_id(uid) {
-            return None;
+        let info = match fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !info.is_dir() || info.uid() != 0 || self.class(uid)? != class_id(uid) {
+            return Ok(None);
         }
-        let mut members = fs::File::open(path.join("cgroup.procs")).ok()?;
-        (members.read(&mut [0]).ok()? != 0).then_some(info.ino())
+        let mut members = fs::File::open(path.join("cgroup.procs"))?;
+        Ok((members.read(&mut [0])? != 0).then_some(info.ino()))
     }
 
     // Only the authenticated launcher may be enrolled. Never take a PID
@@ -169,20 +177,26 @@ impl Classifier {
     pub(super) fn enroll(&self, peer: &super::exclude::Peer) -> Result<u64> {
         let uid = peer.uid();
         let path = self.path(uid);
-        if create_directory(&path).context(
+        let created = create_directory(&path).context(
             "The VPN service needs a writable net_cls controller to create a network class.",
-        )? {
-            let write = || -> Result<()> {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(path.join("net_cls.classid"))?
-                    .write_all(class_id(uid).to_string().as_bytes())?;
-                Ok(())
-            };
-            if let Err(error) = write() {
-                let _ = fs::remove_dir(&path);
-                return Err(error).context("Cannot assign the net_cls network class.");
+        )?;
+        let result = self.attach_peer(peer, &path, created);
+        if created && result.is_err() {
+            if let Err(error) = remove_group(&path) {
+                crate::warn(format_args!("cannot remove a new network class. {error}"));
             }
+        }
+        result
+    }
+
+    fn attach_peer(&self, peer: &super::exclude::Peer, path: &Path, created: bool) -> Result<u64> {
+        let uid = peer.uid();
+        if created {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path.join("net_cls.classid"))
+                .and_then(|mut file| file.write_all(class_id(uid).to_string().as_bytes()))
+                .context("Cannot assign the net_cls network class.")?;
         }
         ensure!(
             self.class(uid)? == class_id(uid),
@@ -193,15 +207,27 @@ impl Classifier {
             .open(path.join("cgroup.procs"))
             .context("The VPN service needs write access to net_cls cgroup.procs.")?;
         attach(&mut procs, uid, peer.pid(), || peer.verify())?;
-        self.populated(uid)
+        self.populated(uid)?
             .context("The network class disappeared.")
     }
 
-    pub(super) fn remove_empty(&self, uid: u32) {
-        if self.class(uid).ok() == Some(class_id(uid)) {
-            // The kernel refuses to remove a cgroup which still has members.
-            let _ = fs::remove_dir(self.path(uid));
+    pub(super) fn remove_empty(&self, uid: u32) -> io::Result<()> {
+        match self.class(uid) {
+            Ok(id) if id == class_id(uid) => remove_group(&self.path(uid)),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
+    }
+}
+
+fn remove_group(path: &Path) -> io::Result<()> {
+    // Linux rejects rmdir if a new process joined since the last check.
+    match fs::remove_dir(path) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ResourceBusy) => {
+            Ok(())
+        }
+        result => result,
     }
 }
 
@@ -247,7 +273,9 @@ impl Drop for Classifier {
     fn drop(&mut self) {
         if self.mounted_here {
             if let Err(error) = unmount(&self.root, UnmountFlags::empty()) {
-                eprintln!("Warning — cannot unmount the private network classifier. {error}");
+                crate::warn(format_args!(
+                    "cannot unmount the private network classifier. {error}"
+                ));
             }
         }
     }
@@ -257,6 +285,27 @@ impl Drop for Classifier {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn missing_and_replaced_groups_cannot_restore_a_grant() {
+        let tmp = crate::device::tests::StateDir::new();
+        let classifier = Classifier {
+            root: tmp.base().to_path_buf(),
+            mounted_here: false,
+        };
+        assert!(classifier.populated(1000).unwrap().is_none());
+        fs::write(classifier.path(1000), b"not a cgroup").unwrap();
+        assert!(classifier.populated(1000).unwrap().is_none());
+        assert!(classifier.remove_empty(1000).is_err());
+        assert!(classifier.path(1000).is_file());
+
+        let broken = Classifier {
+            root: classifier.path(1000),
+            mounted_here: false,
+        };
+        let error = broken.populated(1000).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    }
 
     #[test]
     fn detect_disabled_boot_controller_even_when_proc_reports_it_enabled() {
@@ -339,6 +388,9 @@ mod tests {
             "#subsys_name hierarchy num_cgroups enabled\nnet_cls\t0\t1\t1\n"
         ));
         assert!(!enabled("net_cls 0 1 0\nnet_cls_fake 0 1 1\n"));
+        assert!(!enabled("net_cls 0 1 1 extra"));
+        assert!(!enabled("net_cls 0 1"));
+        assert!(!enabled("net_cls 0 invalid 1"));
         let mount = "99 41 0:34 / /sys/fs/cgroup/net_cls rw - cgroup none rw,net_cls";
         assert_eq!(
             existing_mount(mount).unwrap(),

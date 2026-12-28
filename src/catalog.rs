@@ -18,6 +18,26 @@ impl Selection {
         self.country.is_none() && self.city.is_none() && self.server.is_none()
     }
 
+    fn predicate(&self) -> impl Fn(&Server) -> bool {
+        let city = self.city.as_deref().map(str::to_lowercase);
+        move |server| {
+            self.country
+                .as_ref()
+                .is_none_or(|value| server.country.eq_ignore_ascii_case(value))
+                && city
+                    .as_ref()
+                    .is_none_or(|value| server.city.to_lowercase() == *value)
+                && self
+                    .server
+                    .as_ref()
+                    .is_none_or(|value| server.domain.eq_ignore_ascii_case(value))
+        }
+    }
+
+    /// Check the filter syntax without querying the catalog.
+    ///
+    /// # Errors
+    /// Rejects a malformed country code, city name or server domain.
     pub fn validate(&self) -> Result<()> {
         if let Some(country) = &self.country {
             ensure!(valid_country(country), "country must contain two letters.");
@@ -77,21 +97,6 @@ impl Server {
             && self.load_rate <= 100
     }
 
-    fn matches(&self, selection: &Selection) -> bool {
-        selection
-            .country
-            .as_ref()
-            .is_none_or(|value| self.country.eq_ignore_ascii_case(value))
-            && selection
-                .city
-                .as_ref()
-                .is_none_or(|value| self.city.to_lowercase() == value.to_lowercase())
-            && selection
-                .server
-                .as_ref()
-                .is_none_or(|value| self.domain.eq_ignore_ascii_case(value))
-    }
-
     pub(crate) fn sockets(&self, ipv4_only: bool) -> impl Iterator<Item = SocketAddr> {
         let v6 = self
             .ipv6
@@ -121,47 +126,69 @@ const NO_MATCH: &str = "No matching servers. Run dexgram-vpn list to see availab
 impl Catalog {
     pub(crate) fn parse(rows: Vec<Value>, selection: &Selection) -> Result<Self> {
         // Skip malformed records so the rest of the catalog stays available.
+        let matches = selection.predicate();
         let mut servers: Vec<Server> = rows
             .into_iter()
             .filter_map(|row| serde_json::from_value::<Server>(row).ok())
-            .filter(|s| s.valid() && s.matches(selection))
+            .filter(|s| s.valid() && matches(s))
             .collect();
         ensure!(!servers.is_empty(), NO_MATCH);
-        servers
-            .sort_unstable_by(|a, b| a.load_rate.cmp(&b.load_rate).then(a.domain.cmp(&b.domain)));
+        servers.sort_unstable_by(|a, b| {
+            a.load_rate
+                .cmp(&b.load_rate)
+                .then_with(|| a.domain.cmp(&b.domain))
+        });
         Ok(Self(servers))
     }
 
     /// Validate local records exactly like the server list from the API.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON and lists with no usable server. Individual
+    /// malformed records are skipped.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
         let rows = serde_json::from_slice(bytes)
             .map_err(|_| anyhow::anyhow!("Invalid server list from the running VPN."))?;
         Self::parse(rows, &Selection::default())
     }
 
-    pub fn check(&self, selection: &Selection) -> Result<()> {
+    // Peek before provisioning so an empty selection never registers a device.
+    pub(crate) fn candidates(
+        &self,
+        selection: &Selection,
+    ) -> Result<impl Iterator<Item = &Server>> {
         selection.validate()?;
-        ensure!(self.0.iter().any(|s| s.matches(selection)), NO_MATCH);
-        Ok(())
+        let matches = selection.predicate();
+        let mut servers = self.0.iter().filter(move |s| matches(s)).peekable();
+        ensure!(servers.peek().is_some(), NO_MATCH);
+        Ok(servers)
     }
 
+    /// Check a destination against this snapshot before requesting a switch.
+    ///
+    /// # Errors
+    /// Fails for invalid filters or if no record matches all supplied filters.
+    pub fn check(&self, selection: &Selection) -> Result<()> {
+        self.candidates(selection).map(drop)
+    }
+
+    /// Return an owned subset in catalog order.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::check`].
     pub fn matching(&self, selection: &Selection) -> Result<Self> {
-        self.check(selection)?;
-        Ok(Self(
-            self.0
-                .iter()
-                .filter(|s| s.matches(selection))
-                .cloned()
-                .collect(),
-        ))
+        Ok(Self(self.candidates(selection)?.cloned().collect()))
     }
 
     pub fn into_servers(self) -> Vec<Server> {
         self.0
     }
 
-    pub(crate) fn choose(self, full: bool) -> Result<(Server, Option<Server>)> {
-        let mut eligible = self.0.into_iter().filter(|s| full || !s.premium_only);
+    pub(crate) fn choose<'a>(
+        servers: impl Iterator<Item = &'a Server>,
+        full: bool,
+    ) -> Result<(Server, Option<Server>)> {
+        let mut eligible = servers.filter(|s| full || !s.premium_only);
         let first = eligible
             .next()
             .context("Your plan does not include any of the selected servers.")?;
@@ -172,7 +199,7 @@ impl Catalog {
                 && !s.domain.eq_ignore_ascii_case(&first.domain)
                 && s.ipv4 != first.ipv4
         });
-        Ok((first, next))
+        Ok((first.clone(), next.cloned()))
     }
 }
 
@@ -216,6 +243,25 @@ mod tests {
     }
 
     #[test]
+    fn matching_preserves_unicode_city_names_and_breaks_load_ties_by_domain() {
+        let catalog = Catalog::parse(vec![
+            json!({"domain":"z.test", "country":"CA", "city":"Québec", "ipv4":"192.0.2.1"}),
+            json!({"domain":"a.test", "country":"CA", "city":"Québec", "ipv4":"192.0.2.2", "ipv6":"invalid"}),
+            json!({"domain":"b.test", "country":"CA", "city":"Montréal", "ipv4":"192.0.2.3"}),
+        ], &Selection::default()).unwrap();
+        let selection = Selection {
+            city: Some("QUÉBEC".into()),
+            ..Selection::default()
+        };
+        let servers = catalog.matching(&selection).unwrap().into_servers();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].domain, "a.test");
+        assert_eq!(servers[0].addresses(false), ["192.0.2.2:443"]);
+        assert_eq!(servers[1].domain, "z.test");
+        assert_eq!(catalog.into_servers().len(), 3);
+    }
+
+    #[test]
     fn switching_uses_all_locations_from_the_last_login() {
         let mut records = rows();
         records.push(
@@ -227,7 +273,7 @@ mod tests {
             country: Some("FR".into()),
             ..Default::default()
         };
-        let (first, next) = catalog.matching(&fr).unwrap().choose(true).unwrap();
+        let (first, next) = Catalog::choose(catalog.candidates(&fr).unwrap(), true).unwrap();
         assert_eq!(first.domain, "paris.test");
         assert_eq!(next.unwrap().domain, "lyon.test");
 
@@ -264,10 +310,8 @@ mod tests {
     #[test]
     fn load_and_entitlement_select_the_server() {
         let select = Selection::default();
-        let (full, next) = Catalog::parse(rows(), &select)
-            .unwrap()
-            .choose(true)
-            .unwrap();
+        let catalog = Catalog::parse(rows(), &select).unwrap();
+        let (full, next) = Catalog::choose(catalog.candidates(&select).unwrap(), true).unwrap();
         assert_eq!(full.domain, "paris.test");
         assert_eq!(next.unwrap().domain, "lyon.test");
         assert_eq!(
@@ -275,10 +319,7 @@ mod tests {
             ["192.0.2.1:443", "[2001:db8::1]:443"]
         );
         assert_eq!(full.addresses(true), ["192.0.2.1:443"]);
-        let (limited, next) = Catalog::parse(rows(), &select)
-            .unwrap()
-            .choose(false)
-            .unwrap();
+        let (limited, next) = Catalog::choose(catalog.candidates(&select).unwrap(), false).unwrap();
         assert_eq!(limited.domain, "lyon.test");
         assert!(next.is_none());
         assert_eq!(limited.addresses(false), ["192.0.2.2:443"]);
@@ -290,20 +331,15 @@ mod tests {
             city: Some("PARIS".into()),
             ..Selection::default()
         };
+        let catalog = Catalog::parse(rows(), &select).unwrap();
+        assert_eq!(catalog.0.len(), 1);
         assert!(
-            Catalog::parse(rows(), &select)
-                .unwrap()
-                .choose(true)
+            Catalog::choose(catalog.candidates(&select).unwrap(), true)
                 .unwrap()
                 .1
                 .is_none()
         );
-        assert!(
-            Catalog::parse(rows(), &select)
-                .unwrap()
-                .choose(false)
-                .is_err()
-        );
+        assert!(Catalog::choose(catalog.candidates(&select).unwrap(), false).is_err());
         select.country = Some("DE".into());
         assert!(Catalog::parse(rows(), &select).is_err());
     }
@@ -316,19 +352,18 @@ mod tests {
             json!({"domain":"alias.test","country":"FR","city":"Paris","ipv4":"192.0.2.1","loadRate":9}),
             json!({"domain":"PARIS.test","country":"FR","city":"Paris","ipv4":"192.0.2.4","loadRate":10}),
         ]);
-        let (_, next) = Catalog::parse(servers.clone(), &Selection::default())
-            .unwrap()
-            .choose(true)
-            .unwrap();
+        let all = Selection::default();
+        let catalog = Catalog::parse(servers.clone(), &all).unwrap();
+        let (_, next) = Catalog::choose(catalog.candidates(&all).unwrap(), true).unwrap();
         assert_eq!(next.unwrap().domain, "lyon.test");
         let selection = Selection {
             server: Some("paris.test".into()),
             ..Default::default()
         };
+        let pinned = Catalog::parse(servers, &selection).unwrap();
+        assert_eq!(pinned.0.len(), 2);
         assert!(
-            Catalog::parse(servers, &selection)
-                .unwrap()
-                .choose(true)
+            Catalog::choose(pinned.candidates(&all).unwrap(), true)
                 .unwrap()
                 .1
                 .is_none()

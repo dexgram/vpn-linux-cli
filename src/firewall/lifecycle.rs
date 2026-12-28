@@ -112,12 +112,21 @@ fn exceptions_rotate_and_an_engine_error_returns_to_blocked() {
     let host = Host::new();
     let result = host.session(&AtomicBool::new(false), false, |guard| {
         assert_eq!(host.phase().as_deref(), Some("blocked"));
-        guard.bootstrap(&["192.0.2.1:443".parse()?])?;
+        guard.bootstrap(vec!["192.0.2.1:443".parse()?])?;
         assert_eq!(host.phase().as_deref(), Some("bootstrap"));
-        guard.api(&["192.0.2.2:443".parse()?])?;
+        guard.api(vec!["192.0.2.2:443".parse()?])?;
         assert!(!host.rules.borrow().as_ref().unwrap().contains("192.0.2.1"));
         guard.connecting(vec!["192.0.2.3:443".parse()?])?;
         assert!(!host.rules.borrow().as_ref().unwrap().contains("192.0.2.2"));
+        guard.link(false, &AtomicBool::new(false))?;
+        assert_eq!(host.phase().as_deref(), Some("connecting"));
+        {
+            let rules = host.rules.borrow();
+            let current = rules.as_ref().unwrap();
+            assert!(current.contains("192.0.2.3"));
+            assert!(!current.contains("192.0.2.2"));
+            assert!(!current.contains("192.0.2.1"));
+        }
         assert!(
             host.session(&AtomicBool::new(false), false, |_| panic!(
                 "concurrent login"
@@ -258,4 +267,32 @@ fn corrupt_lockdown_keeps_boot_and_teardown_blocked_without_peers() {
     assert_eq!(host.phase().as_deref(), Some("blocked"));
     host.set(false);
     assert!(host.phase().is_none());
+}
+
+#[test]
+fn teardown_blocks_even_if_the_preference_lock_becomes_unavailable() {
+    let host = Host::new();
+    let first = Cell::new(true);
+    let stop = AtomicBool::new(false);
+    let error = tun_session(
+        KillSwitch::default(),
+        &stop,
+        &AtomicBool::new(false),
+        || {
+            ensure!(first.replace(false), "preference lock unavailable");
+            host.lock()
+        },
+        || Ok(Firewall(&host)),
+        |guard| {
+            guard.unwrap().connecting(vec!["192.0.2.3:443".parse()?])?;
+            assert_eq!(host.phase().as_deref(), Some("connecting"));
+            stop.store(true, Ordering::Relaxed);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("preference lock unavailable"));
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    assert!(!host.rules.borrow().as_ref().unwrap().contains("skuid"));
+    assert!(host.lock().unwrap().lease().unwrap().is_some());
 }
