@@ -541,9 +541,9 @@ for isolated kernel tests and checks on a real machine.
 
 Run `./scripts/build-deb` to package the current checkout. It builds
 natively on Debian and uses rootless Podman on NixOS. The `.deb` and
-checksum appear in `target/dist/`. The [release guide](docs/releasing.md)
-covers building from a commit and creating a GitHub draft. RPM packaging
-is planned.
+checksum appear in `target/dist/`. Pushing a new [version tag](docs/releasing.md#publish-from-a-tag)
+automatically publishes the Debian package, NixOS source archive and
+their SHA-256 checksums. RPM packaging is planned.
 
 ## Troubleshooting
 

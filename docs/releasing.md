@@ -1,5 +1,9 @@
 # Build and release DexGram VPN
 
+**Pushing a new version tag publishes a GitHub Release automatically.**
+Use a branch push for work in progress. For local testing, the build
+commands below leave GitHub untouched.
+
 ## Test a local Debian build
 
 Run `./scripts/build-deb` from the repository root to package the current
@@ -52,11 +56,56 @@ produces a separate, lower-versioned local test package. Follow the
 [external engine instructions](debian.md#only-for-a-package-with-external-in-its-name)
 before connecting. The release builder always uses the bundled package.
 
-## Prepare a release
+## Publish from a tag
+
+The [Release workflow](../.github/workflows/release.yml) runs for new
+tags matching `vX.Y.Z` or `X.Y.Z`. Use the `v` prefix for new releases to
+avoid ambiguity with branches such as `0.1.3`. Push only one tag per
+version. Branches, tag updates, deletions and prerelease tags such as
+`v0.1.3-rc.1` do not publish.
+
+1. Match `Cargo.toml`, `Cargo.lock` and the upstream version in
+   `packaging/debian/changelog`. For example, `0.1.3-1` packages Rust version
+   `0.1.3`.
+2. To write custom release notes, commit `docs/releases/vX.Y.Z.md` for
+   either tag format. When this file is missing or empty, GitHub
+   [generates the notes](https://cli.github.com/manual/gh_release_create).
+3. Review the commit, including the workflow, and complete any installation
+   and [firewall tests](firewall.md#verify-the-target-host) on a disposable
+   system. The tag selects the exact commit to publish, even on a release
+   branch. Restrict permission to create release tags to trusted maintainers.
+4. From the reviewed commit, create and push the tag. Replace `v0.1.3`
+   with the version you are releasing.
+
+```sh
+git tag -a v0.1.3 -m "DexGram VPN 0.1.3"
+git push origin refs/tags/v0.1.3
+```
+
+Follow **Actions → Release**. The build job runs on Debian 13 amd64 and
+checks the version, formatting and Clippy before running
+`./scripts/build-release`. This runs the Rust tests, checks the official
+TrustTunnel engine, tests the package and builds the NixOS source archive.
+The workflow verifies both SHA-256 files and checks the archive layout.
+
+Only the publish job has [`contents: write`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions).
+It downloads the artifact from that build and checks that the tag still
+points to the tested commit. It uses the built-in `GITHUB_TOKEN` to
+publish four files without a manual approval step.
+
+- `dexgram-vpn_X.Y.Z-REVISION_amd64.deb` and its `.sha256` file
+- `dexgram-vpn-nixos.tar.gz` and its `.sha256` file
+
+For a transient failure, inspect the run and any partial draft before
+rerunning the failed job. The workflow never overwrites release assets.
+If the code needs a fix, prepare a new version and tag.
+
+## Build release files locally
 
 1. Match the version in `Cargo.toml`, `Cargo.lock` and
    `packaging/debian/changelog`. The Debian revision follows a hyphen,
-   for example `0.1.0-1`. Add notes in `docs/releases/vX.Y.Z.md`.
+   for example `0.1.0-1`. The manual draft command also requires notes in
+   `docs/releases/vX.Y.Z.md`.
 2. Commit the changes. The release builder exports `HEAD`, so local
    edits and ignored files stay out of the release.
 3. Run **one** of the commands below. Each one writes its assets to
@@ -91,7 +140,10 @@ sha256sum -c ./*.sha256
 nix-build --expr 'import (builtins.fetchTarball ("file://" + toString ./dexgram-vpn-nixos.tar.gz)) {}'
 ```
 
-## Create a GitHub draft
+## Create a GitHub draft manually
+
+Use this alternative only if you need to review a draft before publishing.
+Do not also push a release tag for the same version.
 
 Push the release commit to `main`. Use an authenticated GitHub CLI with
 release write access. From the repository root, add `--draft` to the
