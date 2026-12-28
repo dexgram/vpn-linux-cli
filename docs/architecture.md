@@ -10,9 +10,12 @@ prints the table, so this change can stay local to the Linux client.
 
 ## What runs today
 
-The [Cargo workspace](../Cargo.toml) uses edition 2024 and requires Rust
-1.85 or later. `dexgram-cli` depends on `dexgram-core`. The core is
-compiled into the client and needs no separate installation.
+The [Cargo workspace](../Cargo.toml) uses edition 2024. Both crates inherit
+the minimum Rust version of 1.88. The [rustup configuration](../rust-toolchain.toml)
+selects 1.88.0 for development, the release workflow and Podman. The NixOS
+package and development shell check the tools supplied by `nixpkgs` against
+the workspace minimum. `dexgram-cli` depends on `dexgram-core`. The core
+is compiled into the client and needs no separate installation.
 
 | Responsibility | [`dexgram-core`](../crates/dexgram-core/src) | [`dexgram-cli`](../crates/dexgram-cli/src) on Linux |
 |---|---|---|
@@ -137,11 +140,14 @@ Start with `cargo test --locked -p dexgram-core` for shared rules or
 `cargo test --locked -p dexgram-cli --test cli` for command behavior.
 Follow the [workspace checks](rust-best-practices.md#checks) before release.
 
-The 0.1.4 review recorded 172 passing tests by default and 176 including
-the four optional socket and engine tests. Strict Clippy and release builds
-passed. A local API simulation confirmed that 12 invalid requests caused
-zero login attempts after the fix, down from 12. All 13 simulated `list`
-and `connect` scenarios retained their previous behavior.
+The Rust 1.88.0 migration passed 172 tests by default and 176 including
+the four optional socket and engine tests, in both debug and release builds.
+Strict Clippy passed. The separate `netns-test` firewall test passed in
+an isolated Linux VM.
+
+During the 0.1.4 review, a local API simulation confirmed that 12 invalid
+requests caused zero login attempts after the fix, down from 12. All 13
+simulated `list` and `connect` scenarios retained their previous behavior.
 
 The core compiled for [five Windows and macOS targets](rust-best-practices.md#additional-checks).
 Native execution and live VPN behavior on those platforms remain unverified.

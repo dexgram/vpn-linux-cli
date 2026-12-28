@@ -3,6 +3,7 @@ dexgram-vpn (0.1.4-1) UNRELEASED; urgency=medium
   * Build the Linux commands from dexgram-cli and share account,
     catalog and API logic with the portable dexgram-core library.
   * Keep the existing executable names, profiles and systemd units.
+  * Require Rust and Cargo 1.88 or newer for source builds.
 
  -- DexGram VPN maintainers <dexgram@users.noreply.github.com>  Mon, 28 Dec 2026 17:20:00 +0000
 

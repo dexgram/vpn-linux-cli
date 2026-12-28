@@ -48,8 +48,9 @@ trap 'rm -rf -- "$work"' EXIT
 # strips the single top-level directory when unpacking into the Nix store.
 archive=dexgram-vpn-nixos.tar.gz
 git archive --prefix="dexgram-vpn-$version/" "$commit" -- \
-    Cargo.toml Cargo.lock LICENSE README.md default.nix nixos-module.nix \
-    shell.nix trusttunnel.nix 'crates/*/Cargo.toml' 'crates/*/src/*.rs' \
+    Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md \
+    default.nix nixos-module.nix rust-workspace.nix shell.nix trusttunnel.nix \
+    'crates/*/Cargo.toml' 'crates/*/src/*.rs' \
     'crates/*/tests/*.rs' 'tests/*.nix' \
     examples/config.toml.example 'systemd/*.service' | gzip -n >"$work/$archive"
 assets=("$archive")

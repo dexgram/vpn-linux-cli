@@ -20,9 +20,7 @@ const NO_LINK: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);
 pub(crate) const MAX_PROFILE: u64 = 8192;
 
 // Under sudo the unprivileged helper has no HOME and needs the UID lookup.
-// The Rust 1.85 home_dir deprecation concerns Windows, not Linux.
 pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
-    #[allow(deprecated)]
     std::env::home_dir().filter(|path| path.is_absolute())
 }
 

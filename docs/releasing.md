@@ -12,6 +12,12 @@ working tree, including uncommitted changes. It writes the `.deb` and its
 a tag or a release. The amd64 build has been tested on Debian 13. The
 arm64 path still needs testing.
 
+The workspace requires Rust and Cargo 1.88 or newer. The release workflow
+and Podman install Debian's `rustup` package. Both read
+[`rust-toolchain.toml`](../rust-toolchain.toml) from the source tree to
+select Rust 1.88.0 with rustfmt and Clippy. To build without changing your
+host toolchain, run `./scripts/build-deb --podman` with rootless Podman.
+
 ### From NixOS
 
 With rootless Podman configured, run the following as your regular user.
@@ -24,7 +30,8 @@ On NixOS, or if `dpkg` is missing, the script builds in a temporary
 Debian 13 container. Use `./scripts/build-deb --podman` to select this
 mode explicitly on any supported Linux host. The container receives a
 copy of the build inputs and any cached TrustTunnel archive for your CPU.
-It needs network access to install build tools and fetch Cargo dependencies.
+It needs network access to install build tools, download the Rust toolchain
+and fetch Cargo dependencies.
 
 If Podman is unavailable, enable `virtualisation.podman.enable = true;`
 in your NixOS configuration and rebuild. Installing `dpkg` alone in a
@@ -32,11 +39,24 @@ Nix shell does not supply the Debian library database or linker environment.
 
 ### From Debian 13
 
-Install the prerequisites once, then build as your regular user. The
-build host determines the minimum glibc version of the binary.
+The stock Debian 13 `rustc` and `cargo` packages are too old for this
+workspace. On a fresh build host, install the prerequisites below.
+Debian's `rustup` package conflicts with its `rustc` and `cargo` packages.
+If you already use rustup or have a compatible toolchain, leave `rustup`
+out of the APT command. Review any proposed package removals before
+proceeding.
 
 ```sh
-sudo apt install build-essential dpkg-dev ca-certificates cargo curl rustc xz-utils
+sudo apt install build-essential dpkg-dev ca-certificates curl rustup xz-utils
+```
+
+From the workspace root, verify the selected tools and build as your
+regular user. The build host determines the minimum glibc version of the
+binary.
+
+```sh
+rustc --version
+cargo --version
 ./scripts/build-deb
 ```
 
@@ -48,8 +68,9 @@ library dependencies. The build runs `tests/deb.sh` against the extracted
 package before writing the `.deb` and its `.sha256` file to `target/dist/`.
 No root access is needed for the build.
 
-For a native offline build, cache dependencies with `cargo fetch --locked`
-and the official engine with `./scripts/fetch-engine` while online.
+For a native offline build, run the version checks above while online
+so rustup can install the toolchain. Cache dependencies with
+`cargo fetch --locked` and the official engine with `./scripts/fetch-engine`.
 Run `CARGO_NET_OFFLINE=true ./scripts/build-deb` to use those caches.
 If the engine archive is unavailable, `./scripts/build-deb --external-engine`
 produces a separate, lower-versioned local test package. Follow the
@@ -83,13 +104,15 @@ git tag -a v0.1.4 -m "DexGram VPN 0.1.4"
 git push origin refs/tags/v0.1.4
 ```
 
-Follow **Actions → Release**. The build job runs on Debian 13 amd64 and
-checks the version, formatting and Clippy before running
+Follow **Actions → Release**. The build job runs on Debian 13 amd64.
+It checks that the compiler selected by `rust-toolchain.toml` matches
+the minimum Rust version of both crates. It also checks the release
+versions, formatting and Clippy before running
 `./scripts/build-release`. This runs the Rust tests, checks the official
 TrustTunnel engine, tests the package and builds the NixOS source archive.
 The workflow verifies both SHA-256 files and checks that the archive
-contains the workspace manifest, lockfile and both crates. The Debian
-package and NixOS package keep the name `dexgram-vpn`.
+contains the Nix expressions, workspace manifest, lockfile, toolchain
+file and both crates. Both packages keep the name `dexgram-vpn`.
 
 Only the publish job has [`contents: write`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions).
 It downloads the artifact from that build and checks that the tag still
@@ -128,7 +151,8 @@ If the code needs a fix, prepare a new version and tag.
 
 The Podman build uses `docker.io/library/debian:13-slim`. Only a temporary
 copy of tracked sources and cached TrustTunnel archives is mounted. The
-container needs network access to Debian, Cargo and GitHub. All three builds
+container needs network access to Debian, static.rust-lang.org, crates.io
+and GitHub for any missing TrustTunnel archive. All three builds
 produce `dexgram-vpn-nixos.tar.gz` and a checksum. Keep this asset name
 unchanged for [NixOS users tracking releases](../README.md#follow-stable-releases-on-nixos).
 GitHub's automatic source archives have different names.

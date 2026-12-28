@@ -4,12 +4,12 @@ let
   inherit (pkgs) lib;
   client = pkgs.callPackage ./trusttunnel.nix { };
   runtime = [ client pkgs.iproute2 pkgs.systemd ] ++ lib.optional withKeyring pkgs.libsecret;
-  workspace = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace;
+  workspace = import ./rust-workspace.nix { inherit pkgs; };
   cli = (builtins.fromTOML (builtins.readFile ./crates/dexgram-cli/Cargo.toml)).package;
 in
-pkgs.rustPlatform.buildRustPackage {
+workspace.buildRustPackage {
   pname = "dexgram-vpn";
-  inherit (workspace.package) version;
+  inherit (workspace) version;
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -17,8 +17,8 @@ pkgs.rustPlatform.buildRustPackage {
       ./Cargo.lock
       ./LICENSE
       ./README.md
+      # Cargo tests live in the crates. The top-level tests run against built packages.
       ./crates
-      ./tests
       ./examples/config.toml.example
       ./systemd
     ];

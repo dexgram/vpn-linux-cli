@@ -321,9 +321,13 @@ domain is available.
 
 ## Rust style and readability
 
-The project uses Rust edition 2024, supports Rust 1.85, and forbids
-`unsafe` code. Check that new APIs and dependencies work with the minimum
-supported Rust version.
+The project uses Rust edition 2024, requires Rust 1.88 or newer, and
+forbids `unsafe` code. Check new APIs and dependencies with the minimum
+version from [`Cargo.toml`](../Cargo.toml). When using rustup, run the
+checks from the workspace root so [`rust-toolchain.toml`](../rust-toolchain.toml)
+selects Rust 1.88.0 with rustfmt and Clippy. When raising the minimum,
+update both files together. The release workflow checks that the compiler
+matches the minimum declared by each crate.
 
 ### Coding conventions
 

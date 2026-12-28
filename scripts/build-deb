@@ -33,10 +33,29 @@ if [[ $podman == yes || ! -f /etc/debian_version ]] || ! command -v dpkg >/dev/n
     exec ./packaging/debian/build-podman "${args[@]}"
 fi
 
-for tool in dpkg-deb dpkg-parsechangelog dpkg-shlibdeps dpkg-gencontrol readelf cargo rustc cc; do
+for tool in dpkg-deb dpkg-parsechangelog dpkg-shlibdeps dpkg-gencontrol readelf cc; do
     if ! command -v "$tool" >/dev/null; then
         echo "Missing Debian build tool '$tool'. Install the build dependencies or use ./scripts/build-deb --podman." >&2
-        echo "sudo apt install build-essential dpkg-dev ca-certificates cargo curl rustc xz-utils" >&2
+        echo "sudo apt install build-essential dpkg-dev ca-certificates curl xz-utils" >&2
+        exit 1
+    fi
+done
+
+# Check native tools before creating staging files or fetching dependencies.
+minimum=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+if [[ ! $minimum =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Expected a numeric rust-version in Cargo.toml." >&2
+    exit 1
+fi
+for tool in rustc cargo; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing $tool. Install rustup or use ./scripts/build-deb --podman." >&2
+        exit 1
+    fi
+    report=$("$tool" --version)
+    read -r _ installed _ <<< "$report"
+    if ! dpkg --compare-versions "$installed" ge "$minimum"; then
+        echo "Found $tool $installed. Use $tool $minimum or newer with rustup or run ./scripts/build-deb --podman." >&2
         exit 1
     fi
 done

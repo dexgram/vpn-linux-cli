@@ -117,7 +117,10 @@ to test network outages and recovery on a disposable machine.
 ## Install the system VPN on NixOS
 
 The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel, networking
-tools and systemd units. Open `/etc/nixos/configuration.nix` with `sudoedit`.
+tools and systemd units. To build 0.1.4, use a `nixpkgs` revision that
+provides Rust and Cargo 1.88 or newer.
+
+Open `/etc/nixos/configuration.nix` with `sudoedit`.
 Choose **one** of the following imports and add it inside your existing
 `imports = [ ... ];` list. Keep the other imports. All three options work without
 flakes or a local checkout.
@@ -537,8 +540,13 @@ error handling, regression tests and code review.
 
 ### Try the CLI from a local checkout
 
-For a Rust build, install Rust and Cargo 1.85 or newer, a C compiler and
-a linker. The helper downloads [TrustTunnel Client 1.3.0](https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0),
+Building from source requires Rust and Cargo **1.88 or newer**, a C compiler
+and a linker. With `rustup`, the first Cargo command in this workspace
+installs Rust 1.88.0, rustfmt and Clippy as specified in
+[`rust-toolchain.toml`](rust-toolchain.toml). The Debian package runs
+without a Rust installation.
+
+The helper downloads [TrustTunnel Client 1.3.0](https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0),
 verifies the archive checksum and extracts the engine and license under
 `target/libexec/dexgram-vpn/`.
 
@@ -570,7 +578,9 @@ for isolated kernel tests and checks on a real machine.
 ### Build a Debian package
 
 Run `./scripts/build-deb` to package the current checkout. It builds
-natively on Debian and uses rootless Podman on NixOS. The `.deb` and
+natively on Debian and uses rootless Podman on NixOS. If the host Rust
+toolchain is too old, [build with Podman](docs/releasing.md#test-a-local-debian-build)
+using `./scripts/build-deb --podman`. The `.deb` and
 checksum appear in `target/dist/`. Pushing a new [version tag](docs/releasing.md#publish-from-a-tag)
 automatically publishes the Debian package, NixOS source archive and
 their SHA-256 checksums. RPM packaging is planned.

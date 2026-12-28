@@ -9,7 +9,7 @@ trap 'rm -rf -- "$src"' EXIT
 # Include local edits and new sources, without mounting the checkout, the Git
 # database, user profiles, credentials or binaries compiled on the host.
 shopt -s globstar nullglob
-cp --parents -- Cargo.toml Cargo.lock README.md LICENSE \
+cp --parents -- Cargo.toml Cargo.lock rust-toolchain.toml README.md LICENSE \
     crates/*/Cargo.toml crates/*/src/**/*.rs crates/*/tests/**/*.rs \
     tests/deb.sh scripts/{build-deb,fetch-engine} examples/config.toml.example \
     docs/debian.md packaging/debian/{changelog,control,prerm,reload-systemd} \
@@ -26,7 +26,7 @@ podman run --rm --volume "$src:/src:Z" --workdir /src \
     docker.io/library/debian:13-slim bash -euc '
         apt-get update
         apt-get install -y --no-install-recommends \
-            build-essential dpkg-dev ca-certificates cargo curl rustc xz-utils
+            build-essential dpkg-dev ca-certificates curl rustup xz-utils
         exec ./scripts/build-deb "$@"
     ' bash "$@"
 

@@ -32,19 +32,27 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates cargo curl dpkg-dev git jq \
-            rust-clippy rustc rustfmt xz-utils
+            build-essential ca-certificates curl dpkg-dev git jq rustup xz-utils
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Match the tag to the Rust and Debian versions
+      - name: Check the release compiler, tag and package versions
         id: version
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "dexgram-cli") | .version')
+          compiler=$(rustc --version)
+          echo "$compiler"
+          cargo --version
+          read -r _ rust _ <<< "$compiler"
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          jq --arg rust "$rust" '
+            .packages[]
+            | select(.rust_version != $rust and (.rust_version + ".0") != $rust)
+            | error("\(.name) declares Rust \(.rust_version). The release compiler must match that minimum (found \($rust)).")
+          ' <<< "$metadata"
+          version=$(jq -er '.packages[] | select(.name == "dexgram-cli") | .version' <<< "$metadata")
           deb=$(dpkg-parsechangelog -lpackaging/debian/changelog -SVersion)
           if [[ ${GITHUB_REF_NAME#v} != "$version" || $deb != "$version"-* ]]; then
             echo "::error::Version mismatch (tag $GITHUB_REF_NAME, Cargo $version, Debian $deb)"
@@ -77,7 +85,8 @@ jobs:
           cd "$dist"
           sha256sum --check --strict "$PACKAGE.sha256" dexgram-vpn-nixos.tar.gz.sha256
           tar -tzf dexgram-vpn-nixos.tar.gz \
-            "dexgram-vpn-$VERSION"/{default.nix,nixos-module.nix,Cargo.toml,Cargo.lock} \
+            "dexgram-vpn-$VERSION"/{default.nix,nixos-module.nix,rust-workspace.nix,shell.nix,trusttunnel.nix} \
+            "dexgram-vpn-$VERSION"/{Cargo.toml,Cargo.lock,rust-toolchain.toml} \
             "dexgram-vpn-$VERSION"/crates/dexgram-core/{Cargo.toml,src/lib.rs} \
             "dexgram-vpn-$VERSION"/crates/dexgram-cli/{Cargo.toml,src/main.rs,src/bin/dexgram-vpn-exclude.rs}
 
