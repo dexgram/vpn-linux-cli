@@ -505,6 +505,9 @@ before changing lockdown or removing the package.
 
 ## Rust workspace
 
+See the [architecture and roadmap](docs/architecture.md) for the current
+division of responsibilities and the proposed Linux GUI and native ports.
+
 The workspace has two packages. The dependency goes from `dexgram-cli`
 to `dexgram-core`.
 
