@@ -95,13 +95,13 @@ fn check_switch(catalog: ServiceCatalog, destination: &Selection) -> Result<()> 
     }
 }
 
-pub fn connect(destination: Selection, tun: bool) -> Result<()> {
+pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
     Client::check_service_env()?;
     let program = systemctl()?;
     let previous = Cell::new(State::Idle);
     let switching = !destination.is_empty();
     ServiceConfig::apply_destination(
-        &destination,
+        destination,
         |config| {
             ensure!(
                 !tun || config.mode == Mode::Tun,
@@ -122,7 +122,7 @@ pub fn connect(destination: Selection, tun: bool) -> Result<()> {
             } else if switching {
                 // The current tunnel may have broken DNS or no Internet access.
                 // Never require a new API login through it to change servers.
-                check_switch(crate::control::system_catalog()?, &destination)
+                check_switch(crate::control::system_catalog()?, destination)
                     .context("The current service was left running")?;
             }
             Ok(())

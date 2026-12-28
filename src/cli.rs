@@ -95,29 +95,32 @@ pub enum Action {
     /// With a system profile, 'sudo dexgram-vpn connect AT' saves the destination
     /// and starts or restarts the service. Omit AT to use the current selection.
     /// Use --server with an exact domain from 'dexgram-vpn list'.
-    Connect {
-        #[command(flatten)]
-        tunnel: Tunnel,
+    Connect(Connect),
+}
 
-        #[command(flatten)]
-        profile: Profile,
+#[derive(Args)]
+pub struct Connect {
+    #[command(flatten)]
+    pub tunnel: Tunnel,
 
-        /// Use a system-wide TUN interface. This changes routes and DNS.
-        #[arg(long, conflicts_with = "port")]
-        tun: bool,
+    #[command(flatten)]
+    pub profile: Profile,
 
-        /// Disable the system kill switch for this TUN session. Can expose your IP.
-        #[arg(long, requires = "tun", conflicts_with = "block_lan")]
-        no_killswitch: bool,
+    /// Use a system-wide TUN interface. This changes routes and DNS.
+    #[arg(long, conflicts_with = "port")]
+    pub tun: bool,
 
-        /// Block private and link-local destinations outside the tunnel.
-        #[arg(long, requires = "tun")]
-        block_lan: bool,
+    /// Disable the system kill switch for this TUN session. Can expose your IP.
+    #[arg(long, requires = "tun", conflicts_with = "block_lan")]
+    pub no_killswitch: bool,
 
-        /// TrustTunnel DNS upstream (IP:port, tls://host or https://host/path). Repeatable.
-        #[arg(long, requires = "tun", value_name = "UPSTREAM")]
-        dns: Vec<String>,
-    },
+    /// Block private and link-local destinations outside the tunnel.
+    #[arg(long, requires = "tun")]
+    pub block_lan: bool,
+
+    /// TrustTunnel DNS upstream (IP:port, tls://host or https://host/path). Repeatable.
+    #[arg(long, requires = "tun", value_name = "UPSTREAM")]
+    pub dns: Vec<String>,
 }
 
 #[derive(Args, Default)]
@@ -208,11 +211,11 @@ fn country_code(value: &str) -> Result<String, String> {
 pub fn account_id(from_stdin: bool) -> Result<Account> {
     let raw = if from_stdin {
         use std::io::Read;
+        const MAX_ACCOUNT_LINE: u64 = 128;
         ensure!(
             !io::stdin().is_terminal(),
             "Omit --account-stdin to use the hidden prompt."
         );
-        const MAX_ACCOUNT_LINE: u64 = 128;
         let mut line = Zeroizing::new(String::new());
         let bytes = io::stdin()
             .lock()
@@ -264,6 +267,44 @@ pub fn display(servers: &[Server]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_keeps_the_selected_profile_and_tunnel_options() {
+        let args = Cli::try_parse_from([
+            "dexgram-vpn",
+            "connect",
+            "--personal",
+            "--tun",
+            "--block-lan",
+            "--country",
+            "ca",
+            "--city",
+            "Québec",
+            "--ipv4-only",
+            "--dns",
+            "tls://dns.example",
+            "--dns",
+            "192.0.2.1:53",
+        ])
+        .unwrap();
+        let Action::Connect(Connect {
+            tunnel,
+            profile,
+            tun,
+            block_lan,
+            no_killswitch,
+            dns,
+        }) = args.action
+        else {
+            panic!("expected connect");
+        };
+        assert!(profile.personal && !profile.system);
+        assert!(tun && block_lan && !no_killswitch && tunnel.ipv4_only);
+        assert_eq!(dns, ["tls://dns.example", "192.0.2.1:53"]);
+        let selection = dexgram_vpn::Selection::from(tunnel.selection);
+        assert_eq!(selection.country.as_deref(), Some("CA"));
+        assert_eq!(selection.city.as_deref(), Some("Québec"));
+    }
 
     #[test]
     fn command_shapes() {
