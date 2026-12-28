@@ -108,37 +108,41 @@ impl Profile {
 
     fn clear_key(&self, tool: &dyn Fn() -> Command) -> Result<()> {
         if let Self::Keyring { key, .. } = self {
-            secret_command(tool, "clear", key, None)?;
+            secret_command(tool, key, SecretOperation::Clear)?;
         }
         Ok(())
     }
 }
 
 fn base_dir() -> Result<PathBuf> {
-    // Use the same UID-based home lookup as device-id under sudo.
-    #[allow(deprecated)]
-    let home = env::home_dir();
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(".config")))
+        .or_else(|| crate::private::home_dir().map(|p| p.join(".config")))
         .context("Cannot locate the configuration directory. Check XDG_CONFIG_HOME or HOME.")
+}
+
+enum SecretOperation<'a> {
+    Lookup,
+    Store(&'a Account),
+    Clear,
 }
 
 fn secret_command(
     tool: &dyn Fn() -> Command,
-    operation: &str,
     key: &str,
-    input: Option<&Account>,
+    operation: SecretOperation<'_>,
 ) -> Result<Zeroizing<String>> {
+    const MAX_REPLY: u64 = 64;
     let mut command = tool();
-    command.arg(operation);
-    if operation == "store" {
-        command.arg("--label=DexGram VPN");
-    }
+    match operation {
+        SecretOperation::Lookup => command.arg("lookup"),
+        SecretOperation::Store(_) => command.args(["store", "--label=DexGram VPN"]),
+        SecretOperation::Clear => command.arg("clear"),
+    };
     let mut child = command
         .args(["application", "dexgram-vpn", "profile", key])
-        .stdin(if input.is_some() {
+        .stdin(if matches!(operation, SecretOperation::Store(_)) {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -148,7 +152,7 @@ fn secret_command(
         .spawn()
         .context(TOOL_ERROR)?;
     let transfer = (|| -> Result<Zeroizing<String>> {
-        if let Some(account) = input {
+        if let SecretOperation::Store(account) = operation {
             child
                 .stdin
                 .take()
@@ -160,13 +164,15 @@ fn secret_command(
             .stdout
             .take()
             .context(TOOL_ERROR)?
-            .take(65)
+            .take(MAX_REPLY + 1)
             .read_to_string(&mut output)?;
-        ensure!(output.len() <= 64, TOOL_ERROR);
+        ensure!(output.len() as u64 <= MAX_REPLY, TOOL_ERROR);
         Ok(output)
     })();
     if transfer.is_err() {
-        let _ = child.kill();
+        if let Err(error) = child.kill() {
+            eprintln!("Warning — cannot stop secret-tool. {error}");
+        }
     }
     let status = child.wait().context(TOOL_ERROR)?;
     ensure!(status.success(), TOOL_ERROR);
@@ -187,7 +193,7 @@ fn load(base: &Path, origin: &str, tool: &dyn Fn() -> Command) -> Result<Option<
     let account = match &profile {
         Profile::File { account_id, .. } => Account::parse(account_id)?,
         Profile::Keyring { key, .. } => {
-            Account::parse(&secret_command(tool, "lookup", key, None)?)?
+            Account::parse(&secret_command(tool, key, SecretOperation::Lookup)?)?
         }
     };
     Ok(Some(account))
@@ -219,7 +225,7 @@ fn save(
     };
     let text = profile.serialize_private()?;
     if let Profile::Keyring { key, .. } = &profile {
-        secret_command(tool, "store", key, Some(account)).map_err(|_| {
+        secret_command(tool, key, SecretOperation::Store(account)).map_err(|_| {
             anyhow::anyhow!(
                 "{TOOL_ERROR}\nUse 'dexgram-vpn login --file' for a private plain-text file \
                  or 'sudo dexgram-vpn login --system' for the service."
@@ -321,7 +327,7 @@ impl Account {
                 && fcntl_get_seals(&out).is_ok(),
             "Internal account channel unavailable."
         );
-        if let Some(account) = Account::remembered(origin)? {
+        if let Some(account) = Self::remembered(origin)? {
             let mut pipe = out.lock();
             pipe.write_all(account.0.as_bytes())?;
             pipe.flush()?;
@@ -376,8 +382,8 @@ pub(crate) mod tests {
         state.base().join("dexgram-vpn/config.toml")
     }
 
-    fn fake_tool(state: &StateDir) -> impl Fn() -> Command + use<> {
-        let dir = state.base().to_owned();
+    fn fake_tool(state: &StateDir) -> impl Fn() -> Command {
+        let dir = state.base();
         let script = r#"
 set -eu
 umask 077
@@ -400,7 +406,7 @@ esac
 "#;
         move || {
             let mut command = Command::new("sh");
-            command.args(["-c", script]).arg(&dir);
+            command.args(["-c", script]).arg(dir);
             command
         }
     }
@@ -602,6 +608,33 @@ esac
         assert!(!message.contains(ID));
         assert!(message.contains("Another process"));
         assert!(message.contains("keyring"), "{message}");
+    }
+
+    #[test]
+    fn invalid_keyring_output_never_returns_a_prefix_or_discloses_the_secret() {
+        let state = StateDir::new();
+        let base = state.base();
+        let tool = fake_tool(&state);
+        save(
+            base,
+            ORIGIN,
+            &Account::parse(ID).unwrap(),
+            Storage::Keyring,
+            &tool,
+        )
+        .unwrap();
+        let dir = PrivateDir::open(base, false).unwrap().unwrap();
+        let Profile::Keyring { ref key, .. } = Profile::read(&dir).unwrap().unwrap() else {
+            panic!("missing keyring profile");
+        };
+        for suffix in [vec![b' '; 49], vec![0xff]] {
+            let mut value = ID.as_bytes().to_vec();
+            value.extend(suffix);
+            fs::write(base.join(key), value).unwrap();
+            let error = load(base, ORIGIN, &tool).err().unwrap();
+            assert!(!format!("{error:#}").contains(ID));
+            assert!(error.to_string().contains("keyring"));
+        }
     }
 
     #[test]

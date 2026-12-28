@@ -35,11 +35,10 @@ impl DeviceFingerprint {
     }
 
     fn personal_base() -> Result<PathBuf> {
-        // The Rust 1.85 deprecation concerns Windows. On Linux, home_dir
-        // looks up the user database when HOME is unset.
-        #[allow(deprecated)]
-        let home = env::home_dir();
-        state_home(env::var_os("XDG_STATE_HOME").map(PathBuf::from), home)
+        state_home(
+            env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            crate::private::home_dir,
+        )
     }
 
     /// Reuse the original Python client's UUID or create it once.
@@ -102,12 +101,9 @@ impl DeviceFingerprint {
     }
 }
 
-fn state_home(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf> {
+fn state_home(xdg: Option<PathBuf>, home: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf> {
     xdg.filter(|p| p.is_absolute())
-        .or_else(|| {
-            home.filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/state"))
-        })
+        .or_else(|| home().map(|p| p.join(".local/state")))
         .context("Cannot locate the state directory. Check XDG_STATE_HOME or HOME.")
 }
 
@@ -149,7 +145,9 @@ pub(crate) mod tests {
 
     impl Drop for StateDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                eprintln!("Cannot remove test state {} — {error}", self.0.display());
+            }
         }
     }
 
@@ -157,16 +155,16 @@ pub(crate) mod tests {
     fn xdg_and_default_state_directories_are_absolute() {
         let home = || Some(PathBuf::from("/home/alice"));
         assert_eq!(
-            state_home(Some("/state".into()), home()).unwrap(),
+            state_home(Some("/state".into()), || panic!("unexpected home lookup")).unwrap(),
             Path::new("/state")
         );
         for xdg in [None, Some("".into()), Some("relative".into())] {
             assert_eq!(
-                state_home(xdg, home()).unwrap(),
+                state_home(xdg, home).unwrap(),
                 Path::new("/home/alice/.local/state")
             );
         }
-        assert!(state_home(None, None).is_err());
+        assert!(state_home(None, || None).is_err());
     }
 
     #[test]
