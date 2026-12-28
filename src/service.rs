@@ -295,8 +295,9 @@ fn save_system(
     let (dir, name) = directory(path, true)?;
     let dir = dir.lock()?;
     let current = dir.read(name, MAX_PROFILE)?;
-    let replace = current.is_some();
-    let mut text = current.unwrap_or_default();
+    // Keep the original until the device import completes. Editors need
+    // not take our advisory lock and may change the file in the meantime.
+    let mut text = current.clone().unwrap_or_default();
     update_profile(&mut text, &account, country).with_context(|| {
         format!(
             "Cannot configure {}. Check the service settings.",
@@ -304,8 +305,14 @@ fn save_system(
         )
     })?;
     DeviceFingerprint::import_if_absent(state, caller_device)?;
+    if current.is_some() {
+        ensure!(
+            dir.read(name, MAX_PROFILE)? == current,
+            "The service profile changed. Try again."
+        );
+    }
     ensure!(
-        dir.publish(name, text.as_bytes(), replace)?,
+        dir.publish(name, text.as_bytes(), current.is_some())?,
         "Another process created the service profile. Try again."
     );
     Ok(())
@@ -543,6 +550,31 @@ mod tests {
         assert!(format!("{error:#}").contains("startup failed"));
         assert!(format!("{error:#}").contains("profile changed"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "# manual edit\n");
+    }
+
+    #[test]
+    fn system_login_preserves_manual_edits_during_device_import() {
+        let etc = StateDir::new();
+        let state = StateDir::new();
+        let path = etc.base().join("config.toml");
+        let dir = PrivateDir::open_path(etc.base(), false).unwrap().unwrap();
+        dir.publish("config.toml", b"mode = 'tun'\n", false)
+            .unwrap();
+        let edited = "mode = 'tun'\n[killswitch]\nlockdown = true\n";
+        let error = save_system(
+            &Mock::default(),
+            &path,
+            state.base(),
+            Account::parse(ACCOUNT).unwrap(),
+            Some("FR"),
+            || {
+                fs::write(&path, edited)?;
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("profile changed"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 
     #[test]
