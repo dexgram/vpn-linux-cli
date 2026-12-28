@@ -123,6 +123,9 @@ fn connection_help_shows_how_to_reuse_a_profile() {
     let text = String::from_utf8(output.stdout).unwrap();
     for hint in [
         "sudo dexgram-vpn connect AT",
+        "dexgram-vpn connect Paris",
+        "dexgram-vpn connect Silicon Valley",
+        "dexgram-vpn connect vpn.example.org",
         "/etc/dexgram-vpn/config.toml",
         "--personal",
         "--system",
@@ -131,6 +134,61 @@ fn connection_help_shows_how_to_reuse_a_profile() {
     ] {
         assert!(text.contains(hint), "Missing {hint} from connect --help");
     }
+}
+
+fn assert_destination_error(command: &mut Command, message: &str) {
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{command:?}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(message), "{command:?} produced {error}");
+}
+
+#[test]
+fn connect_rejects_ambiguous_or_malformed_destinations_before_startup() {
+    for (args, message) in [
+        (&["Paris", "--city", "Lyon"][..], "city only once"),
+        (
+            &["one.test", "--server", "two.test"][..],
+            "server only once",
+        ),
+        (&["vpn.example.org:443"][..], "server must be a domain"),
+        (&[""][..], "Invalid city name"),
+    ] {
+        assert_destination_error(
+            client().arg("connect").args(args).args([
+                "--personal",
+                "--client",
+                "/missing/dexgram-vpn-test-client",
+            ]),
+            message,
+        );
+    }
+}
+
+#[test]
+fn list_rejects_invalid_filters_before_reading_the_account() {
+    assert_destination_error(
+        client().args(["list", "--city", "", "--account-stdin"]),
+        "Invalid city name",
+    );
+    assert_destination_error(
+        client().args(["servers", "--server", "bad..test", "--account-stdin"]),
+        "server must be a domain",
+    );
+}
+
+#[test]
+fn check_rejects_invalid_filters_before_preparing_the_engine() {
+    assert_destination_error(
+        client().args([
+            "check",
+            "--server",
+            "vpn.example.org:443",
+            "--client",
+            "/missing/dexgram-vpn-test-client",
+        ]),
+        "server must be a domain",
+    );
 }
 
 #[test]

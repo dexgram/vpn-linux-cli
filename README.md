@@ -319,14 +319,21 @@ sudo dexgram-vpn connect AT
 sudo dexgram-vpn status
 ```
 
-`sudo dexgram-vpn connect --country AT` is equivalent. To pick a city,
-use its exact name from `list`. To pin a server, replace `SERVER_DOMAIN`
-with its listed domain. Choose one command.
+`sudo dexgram-vpn connect --country AT` is equivalent. You can also pass
+a city or a server domain from `list` directly. Replace `vpn.example.org`
+with the exact domain of your server. Choose one command.
 
 ```sh
+sudo dexgram-vpn connect Vienna
+sudo dexgram-vpn connect Silicon Valley
+sudo dexgram-vpn connect vpn.example.org
 sudo dexgram-vpn connect AT --city "Vienna"
-sudo dexgram-vpn connect --server SERVER_DOMAIN
 ```
+
+Both `connect Silicon Valley` and `connect "Silicon Valley"` select the
+same city. Two letters select a country. A single word containing a dot
+selects a server. Use `--city "CITY_NAME"` or `--server SERVER_DOMAIN`
+to make the choice explicit. The same syntax works with a personal profile.
 
 The client chooses the least loaded eligible server matching your filters.
 The running service checks the destination against its cached server list
@@ -432,15 +439,18 @@ Ctrl+C or `dexgram-vpn disconnect`.
 
 ### Choose a server
 
+Run `dexgram-vpn list --country FR` to see available servers in France.
+Choose one of these commands to connect by city.
+
 ```sh
-dexgram-vpn list --country FR
+dexgram-vpn connect Paris
 dexgram-vpn connect FR --city Paris --port 1081
 ```
 
 Use `--ipv4-only` to reach a server over IPv4. The exit can still use IPv6.
 If the initial gateway probe fails, `check` and SOCKS5 `connect` can try
-one other matching server in the same country. Pinning a server with
-`--server` disables this fallback. TUN does not use it.
+one other matching server in the same country. Pinning a server by domain
+or with `--server` disables this fallback. TUN does not use it.
 
 ## Kill switch and recovery
 
@@ -492,6 +502,9 @@ before changing lockdown or removing the package.
   connectivity or confirm the exit country.
 
 ## Build and test
+
+See [Rust best practices](docs/rust-best-practices.md) for guidance on
+error handling, regression tests and code review.
 
 ### Try the CLI from a local checkout
 

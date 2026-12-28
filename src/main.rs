@@ -176,8 +176,8 @@ fn run(args: Cli) -> Result<()> {
             config,
             check_config,
         } => service(config, check_config, from_stdin),
-        Action::List { selection, profile } => list(&selection.into(), &profile, from_stdin),
-        Action::Check(opts) => check(opts, from_stdin),
+        Action::List { selection, profile } => list(&selection.resolve()?, &profile, from_stdin),
+        Action::Check { selection, tunnel } => check(&selection.resolve()?, &tunnel, from_stdin),
         Action::Connect(opts) => start_connection(opts, from_stdin),
     }
 }
@@ -283,23 +283,17 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool) -> Resu
     }
 }
 
-fn check(opts: cli::Tunnel, from_stdin: bool) -> Result<()> {
+fn check(selection: &Selection, opts: &cli::Tunnel, from_stdin: bool) -> Result<()> {
     let mode = Mode::Check(opts.port.unwrap_or(0));
     let tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
     let client = interactive_client()?;
     let (account, _) = resolve_account(&client.origin(), from_stdin, false)?;
-    connect(
-        &client,
-        account,
-        &opts.selection.into(),
-        tunnel,
-        RunMode::Check,
-    )
-    .map(drop)
+    connect(&client, account, selection, tunnel, RunMode::Check).map(drop)
 }
 
 fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
     let cli::Connect {
+        destination,
         tunnel: opts,
         profile,
         tun,
@@ -307,6 +301,7 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
         block_lan,
         dns,
     } = args;
+    let mut selection = destination.resolve()?;
     let location_only = opts.client.is_none()
         && opts.port.is_none()
         && !opts.ipv4_only
@@ -319,7 +314,7 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
             "The service manages its own engine, port, IP, firewall and DNS settings. Edit {} or use --personal.",
             ServiceConfig::PATH
         );
-        return systemd::connect(&opts.selection.into(), tun);
+        return systemd::connect(&selection, tun);
     }
     let (mode, tun_settings) = if tun {
         let policy = firewall_cli::interactive(no_killswitch, block_lan)?;
@@ -327,7 +322,6 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
     } else {
         (Mode::Socks(opts.port.unwrap_or(1080)), None)
     };
-    let mut selection: Selection = opts.selection.into();
     if location_only && !from_stdin {
         if let Some(message) = control::switch(&selection, mode == Mode::Tun)? {
             println!("{message}");
