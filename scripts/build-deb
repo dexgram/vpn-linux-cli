@@ -60,7 +60,7 @@ mkdir -p "$root/DEBIAN" "$doc/examples"
 cp packaging/debian/{control,changelog} "$work/debian/"
 
 # Do not embed Nix store overrides or pick up a cross-compiled binary.
-unset DEXGRAM_NFT DEXGRAM_IP DEXGRAM_SYSTEMCTL DEXGRAM_SYSTEMD_RUN DEXGRAM_LOGINCTL CARGO_BUILD_TARGET
+unset DEXGRAM_NFT DEXGRAM_IP DEXGRAM_SYSTEMCTL DEXGRAM_LOGINCTL CARGO_BUILD_TARGET
 cargo test --locked --target-dir target
 
 if [[ $bundled == yes ]]; then

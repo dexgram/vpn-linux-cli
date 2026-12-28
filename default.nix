@@ -27,7 +27,6 @@ pkgs.rustPlatform.buildRustPackage {
   DEXGRAM_NFT = "${pkgs.nftables}/bin/nft";
   DEXGRAM_IP = "${pkgs.iproute2}/bin/ip";
   DEXGRAM_SYSTEMCTL = "${pkgs.systemd}/bin/systemctl";
-  DEXGRAM_SYSTEMD_RUN = "${pkgs.systemd}/bin/systemd-run";
   DEXGRAM_LOGINCTL = "${pkgs.systemd}/bin/loginctl";
   nativeBuildInputs = [ pkgs.makeWrapper ];
   postInstall = ''

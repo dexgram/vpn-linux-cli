@@ -148,30 +148,51 @@ with the service or a protected foreground TUN. SOCKS5 is already opt-in
 per application. An unprotected TUN cannot grant exclusions.
 
 Run the launcher from a local login as your normal user, without `sudo`.
-It uses [systemd-run](https://man7.org/linux/man-pages/man1/systemd-run.1.html)
-with `--user --scope --no-ask-password`. The program keeps your identity,
-terminal, environment and working directory. If the user manager is
-unavailable, the launcher exits. It never requests system unit management
-for an ordinary user. A direct root login has its own separate system slice.
+The program keeps your identity, environment, terminal and working
+directory. The launcher uses the kernel's
+[network classifier](https://docs.kernel.org/admin-guide/cgroup-v1/net_cls.html).
+Its network class survives a change of systemd scope, including the move
+that [Chromium makes when it initializes desktop portals](https://github.com/chromium/chromium/blob/159.0.8154.113/components/dbus/xdg/systemd.cc#L282-L330).
+No application names or paths are configured.
 
-The supervisor gets the UID and PID from the kernel over a separate local
-socket. It checks the peer's cgroup and uses `loginctl` to verify that the
-account has an active local login. An SSH-only account or a lingering user
-manager does not qualify. The check applies to the account at launch and
-reconnect. Any process of that account can request an exclusion while the
-account is eligible. The supervisor never accepts a program name, arguments
-or target PID from the launcher. `dexgram-vpn-exclude --check` exercises
-the same setup with local route lookups. Test actual traffic separately.
+```sh
+grep -w net_cls /proc/cgroups
+dexgram-vpn-exclude --check
+dexgram-vpn-exclude cat /proc/self/cgroup
+```
 
-- Use systemd 254 or later, cgroup v2, iproute2 and nftables with
-  [socket cgroupv2 matching](https://netfilter.org/projects/nftables/manpage.html),
-  conntrack and masquerading. A regular user also needs systemd-logind
-  and a working user bus. Check `systemctl --user status` in the same shell.
-- Reserve `dexgramexclude.slice` in your user manager for this launcher.
-  All programs with the same UID in this slice share the exception. The
-  firewall checks both the socket owner and its cgroup under
-  `user.slice/user-UID.slice/user@UID.service/dexgramexclude.slice`.
-  Other processes of that user keep the VPN policy.
+The first command should show `net_cls` with a final `1`. A hierarchy
+number of `0` can mean the controller has yet to be mounted. The last
+command should include a `net_cls` line ending in
+`/dexgram-vpn-exclude-UID` with your numeric UID. The `0::` line describes
+the separate cgroup v2 hierarchy and can change freely.
+
+Only exclusions require `CONFIG_CGROUP_NET_CLASSID=y` and cgroup v1
+support for `net_cls`. The
+[boot options](https://docs.kernel.org/admin-guide/kernel-parameters.html)
+`cgroup_no_v1=all`, `cgroup_no_v1=net_cls` or `cgroup_disable=net_cls`
+prevent use of that controller. DexGram leaves boot settings alone.
+`--check` requires a protected TUN and checks the actual class assignment,
+[nftables `meta cgroup`](https://netfilter.org/projects/nftables/manpage.html),
+conntrack, masquerading and local routes. It sends no external test request.
+If any prerequisite is unavailable the launcher stops before running the
+requested program. The VPN can run without this feature.
+
+The supervisor obtains the UID and PID from the kernel over a separate
+local socket. It verifies the executable against the launcher installed
+beside the running client, checks credentials and uses `loginctl` to
+confirm an active local login for ordinary users. An SSH-only account
+or a lingering user manager does not qualify. This check applies at
+launch and reconnect. Any program of an eligible account can invoke
+the launcher. The supervisor never accepts a command, arguments or
+target PID from the client.
+
+- The supervisor uses an existing `net_cls` mount or mounts the controller
+  under `/run/dexgram-vpn/net_cls` on demand. It assigns only the launcher
+  to the user's network class before the launcher executes the program.
+  An existing unrelated network class causes an error. The firewall checks
+  both the socket UID and the associated class. Other applications of
+  the same user keep the VPN policy.
 - Public TCP and UDP flows use packet and connection mark `0x44475801`.
   IPv4 and IPv6 policy rules at priority `30799` consult the main table
   before [TrustTunnel's rules](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/os_tunnel_linux.cpp).
@@ -187,11 +208,12 @@ the same setup with local route lookups. Test actual traffic separately.
 - Loopback, LAN policy, TCP and UDP ports 53 and 853, and ICMP keep their
   normal rules. Use the system resolver for tunnel DNS. An application's
   own HTTPS resolver can see your direct IP. A proxy, an existing browser
-  instance or a separate service can make connections in a different scope.
+  instance or a separately started service can open sockets outside the
+  launched process tree. Verify the actual exit IP for your application.
 - A reported tunnel outage or restart withdraws the exception. On a
-  successful reconnect, DexGram tries to restore it for surviving scopes.
-  The root-only file `/run/dexgram-vpn/exclusions` records UIDs and kernel
-  cgroup IDs. A new slice with the same name needs a fresh launch request.
+  successful reconnect, DexGram tries to restore it for surviving classes.
+  The root-only file `/run/dexgram-vpn/network-classes` records UIDs and
+  kernel cgroup IDs. A recreated group needs a fresh launch request.
   Connections can break during a switch. Lockdown blocks direct Internet
   access while the VPN is down, including for previously excluded programs.
   A deliberate disconnect with lockdown off restores ordinary host routing.
@@ -253,15 +275,16 @@ On a NixOS machine with KVM, run the disposable VM test. It exercises the
 real CLI with a local API fixture and a test engine that creates a TUN device.
 It switches countries and servers and verifies that the device ID stays
 the same. An ordinary local user launches two programs with the same UID.
-Only the excluded program should reach the simulated uplink. The test
-checks TCP and UDP, both IP families, DNS, policy conflicts and cleanup.
-The VM also checks
-kernel packet filtering, firewall changes, a reboot
-with lockdown, local sockets and the official engine configuration.
+Only the excluded program should reach the simulated uplink, even after
+it changes systemd scopes. The test checks TCP and UDP, both IP families,
+DNS, policy conflicts, cleanup, a reboot with lockdown, local sockets
+and the official engine configuration. The second command boots a guest
+with `net_cls` disabled to check that exclusions fail and the VPN stays up.
 It never uses your account or the host's network configuration.
 
 ```sh
 nix-build tests/nixos-firewall.nix --no-out-link
+nix-build tests/nixos-firewall.nix --arg disableNetCls true --no-out-link
 ```
 
 Run the isolated packet test from a trusted checkout as an ordinary user.

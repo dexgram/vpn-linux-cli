@@ -31,6 +31,8 @@ free loopback port and does not require root.
 | Service inactive or failed | Run `sudo dexgram-vpn service --check-config` and see the [service guide](systemd.md). |
 | Disconnected while the service is running | Use `sudo dexgram-vpn status`. Personal and root connections use different control sockets. |
 | TUN setup stops before authentication | Run `sudo dexgram-vpn firewall check`. Check nftables, JSON support, Netfilter permissions, `iproute2` and `/dev/net/tun`. |
+| `dexgram-vpn-exclude` reports missing `net_cls` | Check `grep -w net_cls /proc/cgroups` and the [kernel requirements](firewall.md#application-exclusions). The VPN itself can still run. |
+| The browser still shows the VPN address | Close existing instances, including background processes. Run `dexgram-vpn-exclude --check` and [compare the two curl requests](../README.md#exclude-an-application). Check the `net_cls` line in `/proc/PID/cgroup` for the process opening the connection. |
 | Internet is blocked after an error | Check `sudo dexgram-vpn firewall status` and `sudo dexgram-vpn lockdown-mode get`. Follow [safe recovery](firewall.md#recover-after-a-failure). |
 | TUN is connected but names do not resolve | Direct DNS to a router is blocked even with LAN enabled. See [DNS recovery on NixOS](#recover-dns-on-nixos) and [DNS setup](firewall.md#dns). |
 | DNS-over-HTTPS bootstrap failed | Check the physical network, system clock and HTTPS connectivity to the bootstrap resolver. A captive portal may require signing in before enabling protection. |

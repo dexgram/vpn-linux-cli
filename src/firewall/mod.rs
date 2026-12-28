@@ -6,6 +6,7 @@ mod interface;
 mod lifecycle;
 mod linux;
 mod login;
+mod net_cls;
 #[cfg(all(test, feature = "netns-test"))]
 mod netns;
 mod policy;

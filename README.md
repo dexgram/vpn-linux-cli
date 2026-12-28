@@ -342,40 +342,43 @@ running `login` again.
 > VPN service before testing. Excluded applications expose your
 > **direct IP address** to the sites they contact.
 
-With a protected TUN connected, run `dexgram-vpn-exclude` from your local
-desktop session **without sudo**. It uses your own systemd user manager
-and does not ask for an administrator password. `--check` verifies the
-local rules and routes without starting an application.
+With a protected TUN connected, run `dexgram-vpn-exclude` from a local
+login **without sudo**. Start with `--check`. It checks the kernel network
+class, firewall and local routes without contacting an IP checker.
 
 ```sh
-dexgram-vpn --version
-dexgram-vpn-exclude --version
 dexgram-vpn-exclude --check
+```
+
+Only application exclusions require the Linux `net_cls` controller
+(`CONFIG_CGROUP_NET_CLASSID=y` and cgroup v1 enabled for `net_cls`).
+If it is missing or disabled, the launcher explains the requirement and
+stops before starting the program. The VPN itself still works. See the
+[kernel checks](docs/firewall.md#application-exclusions) and
+[Debian and Ubuntu notes](docs/debian.md#excluding-an-application).
+
+Run any new command with its usual arguments. For example, choose one
+of these browsers after closing existing instances and background processes.
+
+```sh
 dexgram-vpn-exclude brave
 dexgram-vpn-exclude firefox --no-remote -P
 ```
 
-Close existing browser instances first, including background processes.
-An existing instance can open a new window inside the VPN. Launchers such
-as Snap or Flatpak can also move the program to another scope. The exclusion
-applies to new TCP and UDP sockets opened by the program and children that
-stay in the dedicated slice. Other applications keep using the VPN.
-Close the excluded processes to end the exception. Start the application
+The kernel passes the network class to child processes even if the desktop
+moves them into a new systemd scope. Other applications of the same user
+keep using the VPN. An existing browser window, an external proxy or a
+service started separately can still make connections through the VPN.
+Close all excluded processes to end the exception. Start the application
 normally to use the VPN again.
-
-This feature requires a local login, a running user manager and systemd
-254 or newer. Check `systemctl --user status` from the same terminal. On
-Debian and Ubuntu see the [session requirements](docs/debian.md#excluding-an-application).
-If a previous build asks for permission to manage system units, cancel
-the prompt and update both the launcher and the running VPN service.
 
 To compare IPv4 addresses, these optional requests share both exit addresses
 with the same external IP checker. The second request should show your
 Internet provider's address.
 
 ```sh
-curl -4fsS --noproxy '*' https://api.ipify.org && echo
-dexgram-vpn-exclude curl -4fsS --noproxy '*' https://api.ipify.org && echo
+curl -q -4fsS --noproxy '*' --max-time 10 https://api.ipify.org && echo
+dexgram-vpn-exclude curl -q -4fsS --noproxy '*' --max-time 10 https://api.ipify.org && echo
 ```
 
 System DNS keeps using the tunnel. A browser's own DNS over HTTPS can

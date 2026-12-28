@@ -35,15 +35,19 @@ supervisor. From a local user session with a protected TUN connected, run
 the following commands without `sudo`.
 
 ```sh
-systemctl --user status
+grep -w net_cls /proc/cgroups
 dexgram-vpn-exclude --check
 ```
 
-The launcher uses `systemd-run --user --scope` and requires systemd 254
-or newer. Debian 13 and Ubuntu 24.04 LTS are test targets. On a minimal
-installation, check that `libpam-systemd` and `dbus-user-session` are
-installed and `systemd-logind` is running. Log out and back in after
-installing session support. An account with only a remote SSH session
+Only exclusions require `CONFIG_CGROUP_NET_CLASSID=y` and a usable cgroup
+v1 `net_cls` controller. A final `1` on the `net_cls` line is a preliminary
+check. The running service must also be able to use the controller and
+install the nftables rules. `--check` tests both. Kernel configurations
+vary across distributions and releases. An unsupported kernel can still
+run the VPN. Debian 13 and Ubuntu 24.04 LTS remain test targets.
+
+On a minimal installation check that `libpam-systemd` is installed and
+`systemd-logind` is running. An account with only a remote SSH session
 cannot request an exclusion. No system-wide polkit rule is needed.
 
 See [application exclusions](https://github.com/dexgram/vpn-linux-cli/blob/0.1.1/docs/firewall.md#application-exclusions)

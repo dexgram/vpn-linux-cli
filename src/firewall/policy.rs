@@ -1,10 +1,6 @@
 //! Render a single nft transaction from typed values. Never interpolate a
 //! host name, account, process argument or configuration string into a rule.
-use super::{
-    exclude::{Slices, slice_path},
-    interface::Link,
-    routing::MARK,
-};
+use super::{exclude::Classes, interface::Link, net_cls, routing::MARK};
 use std::fmt::Write;
 use std::net::SocketAddr;
 
@@ -19,7 +15,7 @@ pub(super) enum Phase<'a> {
     Api,
     Connecting,
     Connected(&'a Link),
-    Excluding(&'a Link, &'a Slices),
+    Excluding(&'a Link, &'a Classes),
 }
 
 impl Phase<'_> {
@@ -56,8 +52,8 @@ impl Policy<'_> {
             )
             .unwrap();
         }
-        if let Phase::Excluding(_, slices) = self.phase {
-            exclusion_rules(&mut batch, slices);
+        if let Phase::Excluding(_, classes) = self.phase {
+            exclusion_rules(&mut batch, classes);
         }
         let mut rule =
             |chain: &str, expr: &str| writeln!(batch, "add rule {TABLE} {chain} {expr}").unwrap();
@@ -159,11 +155,11 @@ impl Policy<'_> {
     }
 }
 
-// Match both the socket owner and that user's dedicated slice. A route
+// Match both the socket owner and its inherited network class. A route
 // hook triggers a second lookup after setting the packet mark.
 // The initial lookup may already have selected a TUN source address, so
 // masquerade those flows and accept only their conntracked replies.
-fn exclusion_rules(batch: &mut String, slices: &Slices) {
+fn exclusion_rules(batch: &mut String, classes: &Classes) {
     for (name, hook) in [
         ("split_route", "route hook output priority -160"),
         ("split_reply", "filter hook prerouting priority -160"),
@@ -188,10 +184,8 @@ fn exclusion_rules(batch: &mut String, slices: &Slices) {
     rule("split_route", "udp dport { 53, 853 } return");
     let direct =
         format!("meta mark {MARK} ct mark {MARK} ct direction original oifname != \"{INTERFACE}\"");
-    for &uid in slices.keys() {
-        let path = slice_path(uid);
-        let level = path.split('/').count();
-        let socket = format!("meta skuid {uid} socket cgroupv2 level {level} \"{path}\"");
+    for &uid in classes.keys() {
+        let socket = format!("meta skuid {uid} meta cgroup {:#x}", net_cls::class_id(uid));
         rule(
             "split_route",
             &format!(
@@ -222,7 +216,6 @@ fn exclusion_rules(batch: &mut String, slices: &Slices) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firewall::exclude::SLICE;
 
     #[test]
     fn only_a_connected_opt_in_can_exclude_a_socket() {
@@ -246,24 +239,23 @@ mod tests {
             Phase::Connected(&link),
         ] {
             let rules = batch(phase);
-            for value in [SLICE, MARK, "split_", "masquerade", "policy accept"] {
+            for value in ["meta cgroup", MARK, "split_", "masquerade", "policy accept"] {
                 assert!(!rules.contains(value));
             }
         }
-        let slices = Slices::from([(0, 40), (1000, 42), (1001, 77)]);
-        let rules = batch(Phase::Excluding(&link, &slices));
+        let classes = Classes::from([(0, 40), (1000, 42), (1001, 77)]);
+        let rules = batch(Phase::Excluding(&link, &classes));
         assert_eq!(rules.matches("policy drop").count(), 3);
         assert_eq!(rules.matches("policy accept").count(), 3);
         assert!(!rules.contains("forward accept"));
-        let socket = format!(
-            "meta skuid 1000 socket cgroupv2 level 4 \"user.slice/user-1000.slice/user@1000.service/{SLICE}\""
-        );
-        let other = socket.replace("1000", "1001");
-        let root = format!("meta skuid 0 socket cgroupv2 level 1 \"{SLICE}\"");
+        let socket = "meta skuid 1000 meta cgroup 0x444703e8".to_string();
+        let other = "meta skuid 1001 meta cgroup 0x444703e9".to_string();
+        let root = "meta skuid 0 meta cgroup 0x44470000".to_string();
         for expected in [&socket, &other, &root] {
             assert_eq!(rules.matches(expected).count(), 2);
         }
-        assert_eq!(rules.matches("socket cgroupv2").count(), 6);
+        assert_eq!(rules.matches("meta cgroup").count(), 6);
+        assert!(!rules.contains("socket cgroupv2"));
         assert_eq!(rules.matches("masquerade").count(), 1);
         assert!(!rules.contains("meta skuid 1002"));
         assert!(rules.contains(&format!(

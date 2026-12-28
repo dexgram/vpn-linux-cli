@@ -52,9 +52,14 @@ fn exclude_launcher_is_a_separate_binary_and_never_treats_flags_as_an_app() {
     );
     let output = Command::new(binary).arg("--help").output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("--check") && text.contains("direct IP"));
+    assert!(text.contains("--check") && text.contains("direct IP") && text.contains("net_cls"));
     assert!(!text.contains("--in-scope"));
-    for args in [vec![], vec!["--unknown"], vec!["--check", "true"]] {
+    for args in [
+        vec![],
+        vec!["--unknown"],
+        vec!["--in-scope", "true"],
+        vec!["--check", "true"],
+    ] {
         let output = Command::new(binary).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
     }

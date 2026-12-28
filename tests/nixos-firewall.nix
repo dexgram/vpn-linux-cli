@@ -1,6 +1,6 @@
 # Run with nix-build tests/nixos-firewall.nix --no-out-link on a KVM host.
 # The VM uses local test doubles for both services and no live account.
-{ pkgs ? import <nixpkgs> { } }:
+{ pkgs ? import <nixpkgs> { }, disableNetCls ? false }:
 
 let
   client = (import ../default.nix { inherit pkgs; }).overrideAttrs (old: {
@@ -57,6 +57,8 @@ let
   # The TUN table captures the same addresses, so a reply proves bypass,
   # correct address translation and return routing, without Internet access.
   peer = pkgs.writeText "dexgram-test-peer.py" ''
+    from pathlib import Path
+    import os
     import selectors
     import socket
     import sys
@@ -64,6 +66,19 @@ let
     links = [(socket.AF_INET, "198.51.100.1", "198.51.100.2"),
              (socket.AF_INET6, "2001:db8::1", "2001:db8::2")]
     kinds = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+    if sys.argv[1] == "untrusted":
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(4)
+            sock.connect("\x00dexgram-vpn.exclude.v3")
+            assert sock.recv(1024) != b"ready"
+        assert "dexgram-vpn-exclude-" not in Path("/proc/self/cgroup").read_text()
+        sys.exit(0)
+    if sys.argv[1] == "moved":
+        groups = Path("/proc/self/cgroup").read_text().splitlines()
+        assert os.getuid() == 1000
+        assert any(line.startswith("0::") and "/app.slice/app-test-moved.scope" in line for line in groups), groups
+        assert any("net_cls" in line and line.endswith(":/dexgram-vpn-exclude-1000") for line in groups), groups
+        sys.argv[1] = "excluded"
     if sys.argv[1] == "serve":
         selector = selectors.DefaultSelector()
         for family, address, _ in links:
@@ -137,7 +152,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "dexgram-vpn-firewall";
+  name = "dexgram-vpn-firewall" + pkgs.lib.optionalString disableNetCls "-without-net-cls";
 
   nodes.machine = {
     imports = [ ../nixos-module.nix ];
@@ -163,7 +178,8 @@ pkgs.testers.runNixOSTest {
       autoStart = false;
       package = client;
     };
-    boot.kernelModules = [ "dummy" "tun" "nf_tables" "nft_socket" "veth" ];
+    boot.kernelModules = [ "dummy" "tun" "nf_tables" "veth" ];
+    boot.kernelParams = pkgs.lib.optional disableNetCls "cgroup_no_v1=net_cls";
     boot.kernel.sysctl."net.ipv4.conf.all.src_valid_mark" = 1;
     environment.systemPackages = [
       pkgs.iproute2 pkgs.nftables pkgs.util-linux
@@ -232,49 +248,68 @@ pkgs.testers.runNixOSTest {
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.fail("dexgram-vpn status | grep 'only LAN DNS'")
     machine.succeed(probe + "blocked")
-    # A priority collision must not launch the command or disable the VPN.
-    # Fail on the second family to exercise rollback of the first.
-    machine.succeed("ip -6 rule add pref 30799 fwmark 123 table main")
-    machine.fail("dexgram-vpn-exclude touch /tmp/unexpected-execution")
-    machine.succeed("test ! -e /tmp/unexpected-execution")
-    machine.succeed("test -z \"$(ip -4 rule show pref 30799)\"")
-    machine.succeed("ip -6 rule del pref 30799 fwmark 123 table main")
-    machine.succeed("dexgram-vpn-exclude --check")
-    # A socket with a different owner in the root slice stays protected.
-    machine.succeed("dexgram-vpn-exclude setpriv --reuid=65534 --regid=65534 --clear-groups " + probe + "blocked")
-    machine.succeed("status=0; dexgram-vpn-exclude sh -c 'exit 47' || status=$?; test $status = 47")
-    machine.succeed("systemctl start dexgram-test-login")
-    machine.wait_for_unit("user@1000.service")
-    machine.wait_until_succeeds("loginctl show-user 1000 -p State --value | grep -Fx active")
-    alice = (
-        "setpriv --reuid=1000 --regid=users --clear-groups --no-new-privs "
-        "env HOME=/home/alice XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
-        "systemd-run --user --no-ask-password --quiet --pipe --wait --collect --expand-environment=no -- "
-    )
-    exclude = alice + "${client}/bin/dexgram-vpn-exclude "
-    machine.succeed(exclude + "--check </dev/null")
-    machine.succeed(exclude + "sh -c 'test $(id -u) = 1000 && exec " + probe + "excluded'")
-    # Keep one excluded process alive during concurrent traffic and switches.
-    pid = "/run/user/1000/excluded.pid"
-    machine.succeed(exclude + "sh -c 'echo $$ >" + pid + "; exec sleep 120' </dev/null >/tmp/exclude.log 2>&1 &")
-    machine.wait_until_succeeds("test -s " + pid)
-    machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
-    machine.succeed(alice + probe + "blocked")
-    machine.succeed(probe + "blocked")
-    machine.succeed(probe + "marked")
-    # A second terminal controls the existing session without its custom API
-    # or profile path. Only the original process reads the saved account.
     device = "/var/lib/dexgram-test/dexgram-vpn/device-id"
     original_id = machine.succeed(f"cat {device}")
-    machine.fail("dexgram-vpn connect --server missing.test")
-    machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
-    machine.succeed("dexgram-vpn connect AT")
-    machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
-    machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
-    machine.succeed(exclude + probe + "excluded")
-    machine.succeed("kill $(cat " + pid + ")")
-    machine.wait_until_succeeds("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
-    machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
+    if machine.execute("grep -qw cgroup_no_v1=net_cls /proc/cmdline")[0] == 0:
+        # A kernel without net_cls must still support the regular protected TUN.
+        machine.fail("dexgram-vpn-exclude --check >/tmp/exclude.log 2>&1")
+        machine.succeed("grep -F net_cls /tmp/exclude.log")
+        machine.fail("dexgram-vpn-exclude touch /tmp/unexpected-execution")
+        machine.succeed("test ! -e /tmp/unexpected-execution")
+        machine.succeed("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
+        machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
+        machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
+        machine.succeed(probe + "blocked")
+    else:
+        # A priority collision must not launch the command or disable the VPN.
+        # Fail on the second family to exercise rollback of the first.
+        machine.succeed("ip -6 rule add pref 30799 fwmark 123 table main")
+        machine.fail("dexgram-vpn-exclude touch /tmp/unexpected-execution")
+        machine.succeed("test ! -e /tmp/unexpected-execution")
+        machine.succeed("test -z \"$(ip -4 rule show pref 30799)\"")
+        machine.succeed("ip -6 rule del pref 30799 fwmark 123 table main")
+        machine.succeed("dexgram-vpn-exclude --check")
+        # A socket with a different owner in the root network class stays protected.
+        machine.succeed("dexgram-vpn-exclude setpriv --reuid=65534 --regid=65534 --clear-groups " + probe + "blocked")
+        machine.succeed("status=0; dexgram-vpn-exclude sh -c 'exit 47' || status=$?; test $status = 47")
+        machine.succeed("systemctl start dexgram-test-login")
+        machine.wait_for_unit("user@1000.service")
+        machine.wait_until_succeeds("loginctl show-user 1000 -p State --value | grep -Fx active")
+        alice = (
+            "setpriv --reuid=1000 --regid=users --clear-groups --no-new-privs "
+            "env HOME=/home/alice XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+            "systemd-run --user --no-ask-password --quiet --pipe --wait --collect --expand-environment=no -- "
+        )
+        exclude = alice + "${client}/bin/dexgram-vpn-exclude "
+        machine.succeed(alice + probe + "untrusted")
+        machine.succeed(exclude + "--check </dev/null | grep -F net_cls")
+        machine.succeed(exclude + "sh -c 'test $(id -u) = 1000 && exec " + probe + "excluded'")
+        # Simulate a desktop application creating a new systemd scope after exec.
+        # The unexcluded instance below runs the very same probe under the same UID.
+        moved = (
+            exclude + "${pkgs.systemd}/bin/systemd-run --user --scope --quiet --collect "
+            "--no-ask-password --expand-environment=no --slice=app.slice --unit=app-test-moved.scope -- "
+        )
+        machine.succeed(moved + probe + "moved")
+        # Keep one excluded process alive during concurrent traffic and switches.
+        pid = "/run/user/1000/excluded.pid"
+        machine.succeed(moved.replace("app-test-moved.scope", "app-test-survivor.scope") + "sh -c 'echo $$ >" + pid + "; exec sleep 120' </dev/null >/tmp/exclude.log 2>&1 &")
+        machine.wait_until_succeeds("test -s " + pid)
+        machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
+        machine.succeed(alice + probe + "blocked")
+        machine.succeed(probe + "blocked")
+        machine.succeed(probe + "marked")
+        # A second terminal controls the existing session without its custom API
+        # or profile path. Only the original process reads the saved account.
+        machine.fail("dexgram-vpn connect --server missing.test")
+        machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
+        machine.succeed("dexgram-vpn connect AT")
+        machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
+        machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
+        machine.succeed(exclude + probe + "excluded")
+        machine.succeed("kill $(cat " + pid + ")")
+        machine.wait_until_succeeds("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
+        machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.succeed("dexgram-vpn firewall status | grep connected")
     machine.succeed("dexgram-vpn connect --server paris.test")

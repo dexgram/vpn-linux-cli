@@ -1,62 +1,46 @@
-//! A separate, reply-only rendezvous for the application launcher. It can
-//! neither read the private VPN control socket nor send commands to root.
+//! Reply-only rendezvous. The supervisor gets the launcher's identity
+//! from the kernel. A client cannot supply a command, a PID or an account.
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rustix::net::sockopt::get_socket_peercred;
+use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
+use rustix::io::Errno;
+use rustix::net::{RecvFlags, recv, sockopt::get_socket_peercred};
 
-use super::{Phase, Policy, Protection, Runner, interface::Link, login, routing::Routes};
+use super::{
+    Phase, Policy, Protection, Runner,
+    interface::Link,
+    login,
+    net_cls::{self, Classifier},
+    routing::Routes,
+};
 use crate::private::PrivateDir;
 
-// A dash in a systemd slice name would introduce another ancestor.
-pub const SLICE: &str = "dexgramexclude.slice";
-const CGROUP: &str = "/sys/fs/cgroup";
 const READY: &str = "ready";
-const REGISTRY: &str = "exclusions";
+const REGISTRY: &str = "network-classes";
 
-// Each approved socket owner maps to the kernel ID of its current slice.
-pub(super) type Slices = BTreeMap<u32, u64>;
+// The kernel ID prevents reuse of an old grant after a group is recreated.
+pub(super) type Classes = BTreeMap<u32, u64>;
 
 fn address() -> std::io::Result<SocketAddr> {
-    SocketAddr::from_abstract_name(b"dexgram-vpn.exclude.v2")
+    SocketAddr::from_abstract_name(b"dexgram-vpn.exclude.v3")
 }
 
-pub(super) fn slice_path(uid: u32) -> String {
-    if uid == 0 {
-        return SLICE.to_owned();
-    }
-    format!("user.slice/user-{uid}.slice/user@{uid}.service/{SLICE}")
-}
-
-fn in_scope(cgroups: &str, uid: u32) -> bool {
-    let prefix = format!("0::/{}/", slice_path(uid));
-    cgroups.lines().any(|line| {
-        line.strip_prefix(&prefix)
-            .and_then(|path| path.split('/').next())
-            .and_then(|unit| unit.strip_suffix(".scope"))
-            .is_some_and(|name| !name.is_empty())
-    })
-}
-
-/// Check the root supervisor before starting a transient scope.
-/// Once in the scope, wait for the routing and firewall readback.
-pub fn ready() -> Result<bool> {
-    ensure!(
-        Path::new(CGROUP).join("cgroup.controllers").is_file(),
-        "Excluding an application requires cgroup v2."
-    );
+/// Check the actual class membership after the supervisor has installed and
+/// read back the firewall, before exec opens any application sockets.
+pub fn ready() -> Result<()> {
+    net_cls::check_kernel()?;
     let stream = match UnixStream::connect_addr(&address()?) {
         Ok(stream) => stream,
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             anyhow::bail!(
-                "Connect a protected TUN with the updated DexGram VPN client before excluding applications."
+                "Connect a protected TUN and make sure the launcher and running DexGram VPN service are both up to date."
             )
         }
         Err(error) => {
@@ -67,15 +51,14 @@ pub fn ready() -> Result<bool> {
         get_socket_peercred(&stream)?.uid.is_root(),
         "Untrusted application exclusion socket."
     );
-    if !in_scope(
-        &fs::read_to_string("/proc/self/cgroup")?,
-        rustix::process::getuid().as_raw(),
-    ) {
-        return Ok(false);
-    }
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     confirm(stream)?;
-    Ok(true)
+    let uid = rustix::process::getuid().as_raw();
+    ensure!(
+        net_cls::joined(&fs::read_to_string("/proc/self/cgroup")?, uid),
+        "The kernel did not confirm net_cls membership. No application was started."
+    );
+    Ok(())
 }
 
 fn confirm(stream: impl Read) -> Result<()> {
@@ -92,79 +75,152 @@ fn confirm(stream: impl Read) -> Result<()> {
     Ok(())
 }
 
-fn populated_slice(uid: u32) -> Option<u64> {
-    let path = Path::new(CGROUP).join(slice_path(uid));
-    let id = fs::metadata(&path).ok()?.ino();
-    let events = fs::read_to_string(path.join("cgroup.events")).ok()?;
-    events
-        .lines()
-        .any(|line| line == "populated 1")
-        .then_some(id)
+pub(super) struct Peer {
+    stream: UnixStream,
+    proc_dir: File,
+    uid: u32,
+    pid: i32,
 }
 
-// This root-only file lives under /run and shares the TUN session lease.
-// Never discover new exclusions by scanning user-controlled cgroup names.
-fn restore(dir: &PrivateDir, eligible: impl Fn(u32, u64) -> bool) -> Result<Slices> {
-    let Some(data) = dir.read(REGISTRY, 32 * 1024)? else {
-        return Ok(Slices::new());
-    };
-    let mut slices: Slices = serde_json::from_str(&data)?;
-    let previous = slices.len();
-    slices.retain(|&uid, id| eligible(uid, *id));
-    if slices.len() != previous {
-        // A later reconnect must not resurrect a previously retired grant.
-        remember(dir, &slices)?;
+impl Peer {
+    fn new(stream: UnixStream) -> Result<Self> {
+        stream.set_nonblocking(true)?;
+        let cred = get_socket_peercred(&stream)?;
+        let pid = cred.pid.as_raw_nonzero().get();
+        ensure!(pid > 1, "Invalid exclusion peer.");
+        // A directory descriptor stays bound to this task even if its PID
+        // is later recycled. Recheck it around the cgroup.procs write.
+        let proc_dir = File::open(format!("/proc/{pid}"))?;
+        Ok(Self {
+            stream,
+            proc_dir,
+            uid: cred.uid.as_raw(),
+            pid,
+        })
     }
-    Ok(slices)
+
+    pub(super) fn uid(&self) -> u32 {
+        self.uid
+    }
+    pub(super) fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    fn read(&self, name: &str) -> Result<String> {
+        let fd = openat(
+            &self.proc_dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        let mut data = String::new();
+        File::from(fd).read_to_string(&mut data)?;
+        Ok(data)
+    }
+
+    pub(super) fn verify(&self) -> Result<String> {
+        let launcher = std::env::current_exe()?.with_file_name("dexgram-vpn-exclude");
+        let expected =
+            fs::metadata(launcher).context("Install dexgram-vpn-exclude alongside dexgram-vpn.")?;
+        let actual = statat(&self.proc_dir, "exe", AtFlags::empty())?;
+        ensure!(
+            expected.dev() == actual.st_dev && expected.ino() == actual.st_ino,
+            "The launcher does not match the running service. Update both and restart the VPN."
+        );
+        ensure!(
+            same_user(&self.read("status")?, self.uid),
+            "The identity of the exclusion launcher changed."
+        );
+        let groups = self.read("cgroup")?;
+        // Never enroll an already closed peer or a client sending a payload.
+        ensure!(
+            matches!(
+                recv(
+                    &self.stream,
+                    &mut [0],
+                    RecvFlags::DONTWAIT | RecvFlags::PEEK
+                ),
+                Err(Errno::AGAIN)
+            ),
+            "The exclusion launcher is no longer waiting."
+        );
+        Ok(groups)
+    }
 }
 
-fn remember(dir: &PrivateDir, slices: &Slices) -> Result<()> {
-    dir.publish(REGISTRY, &serde_json::to_vec(slices)?, true)?;
+fn same_user(status: &str, uid: u32) -> bool {
+    let Some(ids) = status.lines().find_map(|line| line.strip_prefix("Uid:")) else {
+        return false;
+    };
+    ids.split_ascii_whitespace()
+        .map(|value| value.parse::<u32>().ok())
+        .eq([Some(uid); 4])
+}
+
+fn saved(dir: &PrivateDir) -> Result<Classes> {
+    let Some(data) = dir.read(REGISTRY, 32 * 1024)? else {
+        return Ok(Classes::new());
+    };
+    Ok(serde_json::from_str(&data)?)
+}
+
+fn remember(dir: &PrivateDir, classes: &Classes) -> Result<()> {
+    dir.publish(REGISTRY, &serde_json::to_vec(classes)?, true)?;
+    Ok(())
+}
+
+// Only restore previously granted classes that still have members and
+// the same kernel ID. Retire stale grants before installing any routes.
+fn revalidate(
+    dir: &PrivateDir,
+    classes: &mut Classes,
+    reconnect: bool,
+    populated: impl Fn(u32) -> Option<u64>,
+    authorize: impl Fn(u32) -> Result<()>,
+) -> Result<()> {
+    let previous = classes.len();
+    classes
+        .retain(|&uid, id| populated(uid) == Some(*id) && (!reconnect || authorize(uid).is_ok()));
+    if reconnect && classes.len() != previous {
+        remember(dir, classes)?;
+    }
     Ok(())
 }
 
 pub(super) struct Exclusions {
     link: Link,
     listener: UnixListener,
+    active: Classes,
     routes: Option<Routes>,
+    classifier: Option<Classifier>,
 }
 
 impl Exclusions {
-    pub fn listen(link: Link) -> Result<Self> {
+    fn listen(link: Link) -> Result<Self> {
         let listener = UnixListener::bind_addr(&address()?)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             link,
             listener,
+            active: Classes::new(),
             routes: None,
+            classifier: None,
         })
     }
 
-    // At most one request per supervisor iteration. Do not read even a
-    // single byte from the peer, move a PID or accept a caller-provided name.
-    pub fn request(&self) -> Option<(UnixStream, u32)> {
-        let (mut stream, _) = self.listener.accept().ok()?;
-        let peer = get_socket_peercred(&stream).ok()?;
-        let uid = peer.uid.as_raw();
-        let pid = peer.pid.as_raw_nonzero();
-        let cgroups = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-        stream.set_nonblocking(true).ok()?;
-        if !in_scope(&cgroups, uid) {
+    pub fn request(&self) -> Option<Peer> {
+        let (stream, _) = self.listener.accept().ok()?;
+        let mut peer = Peer::new(stream).ok()?;
+        if let Err(error) = peer.verify().and_then(|_| login::authorize(peer.uid)) {
+            let _ = peer.stream.write_all(error.to_string().as_bytes());
             return None;
         }
-        if let Err(error) = login::authorize(uid) {
-            let _ = stream.write_all(error.to_string().as_bytes());
-            return None;
-        }
-        Some((stream, uid))
+        Some(peer)
     }
 }
 
 impl<R: Runner> Protection<R> {
     pub(super) fn listen_for_exclusions(&mut self, link: Link) -> Result<()> {
-        if !Path::new(CGROUP).join("cgroup.controllers").is_file() {
-            return Ok(());
-        }
         match Exclusions::listen(link) {
             Ok(session) => self.exclusions = Some(session),
             Err(error) => {
@@ -172,19 +228,17 @@ impl<R: Runner> Protection<R> {
                 return Ok(());
             }
         }
-        // Existing scopes can outlive a network outage or a server switch.
         self.sync_exclusions(None, true)
     }
 
-    pub(super) fn sync_exclusions(
-        &mut self,
-        request: Option<(UnixStream, u32)>,
-        reconnect: bool,
-    ) -> Result<()> {
-        if !reconnect && request.is_none() && self.expected.slices.is_empty() {
+    pub(super) fn sync_exclusions(&mut self, request: Option<Peer>, reconnect: bool) -> Result<()> {
+        let Some(session) = self.exclusions.as_ref() else {
+            return Ok(());
+        };
+        if !reconnect && request.is_none() && session.active.is_empty() {
             return Ok(());
         }
-        let result = self.update_slices(request.as_ref().map(|(_, uid)| *uid), reconnect);
+        let result = self.update_classes(request.as_ref(), reconnect);
         if let Err(error) = &result {
             // A rejected transaction must leave the previous policy intact.
             // A failed readback after commit is a firewall integrity error.
@@ -195,34 +249,45 @@ impl<R: Runner> Protection<R> {
                 eprintln!("Warning — cannot update application exclusions. {error:#}");
             }
         }
-        if let Some((mut stream, _)) = request {
+        if let Some(mut peer) = request {
             let reply = result.map_or_else(|e| format!("{e:#}"), |_| READY.to_owned());
-            let _ = stream.write_all(reply.as_bytes());
+            let _ = peer.stream.write_all(reply.as_bytes());
         }
         Ok(())
     }
 
-    fn update_slices(&mut self, request: Option<u32>, reconnect: bool) -> Result<()> {
-        let Some(session) = self.exclusions.as_mut() else {
-            return Ok(());
-        };
-        let mut slices = if reconnect {
-            restore(&self.lease, |uid, id| {
-                populated_slice(uid) == Some(id) && login::authorize(uid).is_ok()
-            })?
+    fn update_classes(&mut self, request: Option<&Peer>, reconnect: bool) -> Result<()> {
+        let session = self
+            .exclusions
+            .as_mut()
+            .context("Application exclusions are unavailable.")?;
+        let mut classes = if reconnect {
+            saved(&self.lease)?
         } else {
-            let mut active = self.expected.slices.clone();
-            active.retain(|&uid, id| populated_slice(uid) == Some(*id));
-            active
+            session.active.clone()
         };
-        if let Some(uid) = request {
-            let id = populated_slice(uid).context("The application scope has disappeared.")?;
-            slices.insert(uid, id);
+        // No mount or kernel dependency for a normal VPN connection.
+        if request.is_none() && classes.is_empty() {
+            return Ok(());
+        }
+        let classifier = match &mut session.classifier {
+            Some(classifier) => classifier,
+            slot @ None => slot.insert(Classifier::open()?),
+        };
+        revalidate(
+            &self.lease,
+            &mut classes,
+            reconnect,
+            |uid| classifier.populated(uid),
+            login::authorize,
+        )?;
+        if let Some(peer) = request {
             if let Some(routes) = &session.routes {
                 routes.check()?;
             }
+            classes.insert(peer.uid, classifier.enroll(peer)?);
         }
-        if slices == self.expected.slices {
+        if classes == session.active {
             return Ok(());
         }
         let policy = |phase| Policy {
@@ -230,35 +295,31 @@ impl<R: Runner> Protection<R> {
             allow_lan: self.allow_lan,
             peers: &self.server,
         };
-        if slices.is_empty() {
+        if classes.is_empty() {
             self.expected = self.nft.apply(policy(Phase::Connected(&session.link)))?;
             session.routes = None;
         } else {
-            let split = || policy(Phase::Excluding(&session.link, &slices));
-            self.nft.check(split()).context("Application exclusions require nftables socket cgroupv2, conntrack and NAT support.")?;
+            let split = || policy(Phase::Excluding(&session.link, &classes));
+            self.nft.check(split()).context("Application exclusions require nftables meta cgroup (net_cls), conntrack and NAT support.")?;
             let new_routes = session.routes.is_none().then(Routes::install).transpose()?;
-            // nft resolves paths at load time. Reject an empty or recreated
-            // slice, including one that disappeared during the route checks.
-            let unchanged = || {
-                slices
+            ensure!(
+                classes
                     .iter()
-                    .all(|(&uid, &id)| populated_slice(uid) == Some(id))
-            };
-            ensure!(unchanged(), "The application scope changed during setup.");
-            let next = self.nft.apply(split())?;
-            if !unchanged() {
-                // A slice disappeared during the transaction. Revoke the
-                // direct path before reporting the failure to the launcher.
-                self.expected = self.nft.apply(policy(Phase::Connected(&session.link)))?;
-                session.routes = None;
-                anyhow::bail!("The application scope changed during setup. Try again.");
-            }
-            self.expected = next;
+                    .all(|(&uid, &id)| classifier.populated(uid) == Some(id)),
+                "The network class changed during setup. Try again."
+            );
+            self.expected = self.nft.apply(split())?;
             if let Some(routes) = new_routes {
                 session.routes = Some(routes);
             }
         }
-        if let Err(error) = remember(&self.lease, &slices) {
+        for &uid in session.active.keys() {
+            if !classes.contains_key(&uid) {
+                classifier.remove_empty(uid);
+            }
+        }
+        session.active = classes;
+        if let Err(error) = remember(&self.lease, &session.active) {
             eprintln!("Warning — cannot save application exclusions for reconnect. {error:#}");
         }
         Ok(())
@@ -286,59 +347,68 @@ mod tests {
     }
 
     #[test]
-    fn only_a_scope_in_the_peers_own_slice_qualifies() {
-        let system = "4:net_cls:/\n0::/dexgramexclude.slice/run-123.scope\n";
-        assert!(in_scope(system, 0));
-        assert!(!in_scope(system, 1000));
-        let user = "0::/user.slice/user-1000.slice/user@1000.service/dexgramexclude.slice";
-        for suffix in ["run-p123.scope", "other.scope/child"] {
-            let cgroup = format!("{user}/{suffix}\n");
-            assert!(in_scope(&cgroup, 1000));
-            assert!(!in_scope(&cgroup, 1001));
-            assert!(!in_scope(&cgroup, 0));
-        }
-        for suffix in [
+    fn require_consistent_real_effective_saved_and_filesystem_uids() {
+        assert!(same_user("Tgid:\t7\nUid:\t1000\t1000\t1000\t1000\n", 1000));
+        for invalid in [
             "",
-            "/",
-            "/.scope",
-            "/app.service",
-            "/app.slice/a.scope",
-            "2/app.scope",
+            "Uid: 0 0 0 0",
+            "Uid: 1000 0 1000 1000",
+            "Uid: 1000 1000",
+            "Uid: 1000 1000 1000 0",
+            "Uid: 1000 1000 999 1000",
         ] {
-            assert!(!in_scope(&format!("{user}{suffix}"), 1000));
-        }
-        for path in [
-            "0::/user.slice/user-1000.slice/dexgramexclude.slice/other.scope",
-            "0::/user.slice/user-1000.slice/user@1001.service/dexgramexclude.slice/other.scope",
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-123.scope",
-            "0::/dexgramexclude.slice/something.service",
-            "0::/dexgramexclude.slice2/other.scope",
-            "0::/dexgramexclude.slice",
-            "1:cpu:/dexgramexclude.slice/other.scope",
-        ] {
-            assert!(!in_scope(path, 0));
-            assert!(!in_scope(path, 1000));
+            assert!(!same_user(invalid, 1000));
         }
     }
 
     #[test]
-    fn restore_only_authorized_live_slices_with_the_same_id() {
+    fn registry_contains_only_uids_and_kernel_ids() {
         let temp = crate::device::tests::StateDir::new();
         let dir = PrivateDir::open(temp.base(), true).unwrap().unwrap();
-        let live = Slices::from([(1000, 7), (1001, 21), (1003, 42)]);
-        let eligible = |uid, id| live.get(&uid) == Some(&id);
-        assert!(restore(&dir, eligible).unwrap().is_empty());
-        // 1001 was recreated under its old name, 1002 exited and 1003
-        // created its own similarly named slice without a launch request.
-        remember(&dir, &Slices::from([(1000, 7), (1001, 20), (1002, 42)])).unwrap();
-        assert_eq!(restore(&dir, eligible).unwrap(), Slices::from([(1000, 7)]));
-        assert_eq!(
-            restore(&dir, |_, _| true).unwrap(),
-            Slices::from([(1000, 7)])
-        );
-        remember(&dir, &Slices::new()).unwrap();
-        assert!(restore(&dir, eligible).unwrap().is_empty());
+        let live = Classes::from([(1000, 7), (1001, 21), (1003, 42)]);
+        assert!(saved(&dir).unwrap().is_empty());
+        remember(&dir, &live).unwrap();
+        assert_eq!(saved(&dir).unwrap(), live);
+        remember(&dir, &Classes::new()).unwrap();
+        assert!(saved(&dir).unwrap().is_empty());
         dir.publish(REGISTRY, b"bad", true).unwrap();
-        assert!(restore(&dir, eligible).is_err());
+        assert!(saved(&dir).is_err());
+    }
+
+    #[test]
+    fn reconnect_retires_changed_empty_and_unauthorized_classes() {
+        let temp = crate::device::tests::StateDir::new();
+        let dir = PrivateDir::open(temp.base(), true).unwrap().unwrap();
+        let mut classes = Classes::from([(1000, 7), (1001, 21), (1002, 42), (1003, 55)]);
+        remember(&dir, &classes).unwrap();
+        // 1001 was recreated, 1002 exited, 1003 logged out and 1004 never
+        // requested exclusion. Only 1000 should get a direct path back.
+        let live = Classes::from([(1000, 7), (1001, 22), (1003, 55), (1004, 99)]);
+        revalidate(
+            &dir,
+            &mut classes,
+            true,
+            |uid| live.get(&uid).copied(),
+            |uid| {
+                ensure!(uid != 1003, "logged out");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(classes, Classes::from([(1000, 7)]));
+        assert_eq!(saved(&dir).unwrap(), classes);
+
+        // Periodic cleanup must not run loginctl or persist changes before
+        // the firewall transaction has succeeded.
+        revalidate(
+            &dir,
+            &mut classes,
+            false,
+            |_| None,
+            |_| panic!("unexpected login check"),
+        )
+        .unwrap();
+        assert!(classes.is_empty());
+        assert_eq!(saved(&dir).unwrap(), Classes::from([(1000, 7)]));
     }
 }
