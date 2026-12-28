@@ -5,7 +5,6 @@ use std::os::unix::fs::PermissionsExt;
 use anyhow::{Context, Result};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use serde::Serialize;
-use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::api::Access;
@@ -25,7 +24,21 @@ struct Settings<'a> {
     killswitch_enabled: bool,
     exclusions: [&'static str; 0],
     endpoint: Endpoint<'a>,
-    listener: Value,
+    listener: Listener,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Listener {
+    Socks {
+        address: String,
+    },
+    Tun {
+        device_name: &'static str,
+        included_routes: [&'static str; 2],
+        excluded_routes: [&'static str; 6],
+        change_system_dns: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -48,18 +61,22 @@ fn settings(
     dns: &[String],
 ) -> Result<Zeroizing<String>> {
     let listener = match mode {
-        Mode::Socks(port) | Mode::Check(port) => {
-            json!({"socks": {"address": format!("127.0.0.1:{port}")}})
-        }
-        Mode::Tun => json!({"tun": {
-            "device_name": crate::firewall::INTERFACE,
-            "included_routes": ["0.0.0.0/0", "2000::/3"],
-            "excluded_routes": [
-                "0.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-                "192.168.0.0/16", "224.0.0.0/3"
+        Mode::Socks(port) | Mode::Check(port) => Listener::Socks {
+            address: format!("127.0.0.1:{port}"),
+        },
+        Mode::Tun => Listener::Tun {
+            device_name: crate::firewall::INTERFACE,
+            included_routes: ["0.0.0.0/0", "2000::/3"],
+            excluded_routes: [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/3",
             ],
-            "change_system_dns": true
-        }}),
+            change_system_dns: true,
+        },
     };
     let config = Settings {
         // The engine only reports per-family probe details at debug
@@ -173,6 +190,19 @@ mod tests {
         );
         assert_eq!(tun["change_system_dns"].as_bool(), Some(true));
         assert_eq!(tun["included_routes"].as_array().unwrap().len(), 2);
+        let expected = r#"
+            device_name = "dexgram0"
+            included_routes = ["0.0.0.0/0", "2000::/3"]
+            excluded_routes = [
+                "0.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16",
+                "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3",
+            ]
+            change_system_dns = true
+        "#;
+        assert_eq!(
+            tun.as_table().unwrap(),
+            &expected.parse::<toml::Table>().unwrap()
+        );
         assert_eq!(doc["endpoint"]["addresses"].as_array().unwrap().len(), 1);
     }
 }
