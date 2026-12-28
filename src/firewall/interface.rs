@@ -90,33 +90,43 @@ pub(crate) fn preflight() -> Result<()> {
 }
 
 pub(super) fn ready(stop: &AtomicBool) -> Result<Link> {
-    let path = format!("/sys/class/net/{INTERFACE}");
+    let path = Path::new("/sys/class/net").join(INTERFACE);
+    wait_for_tun(&path, stop, Duration::from_secs(5))
+}
+
+fn wait_for_tun(path: &Path, stop: &AtomicBool, timeout: Duration) -> Result<Link> {
     let start = Instant::now();
+    let flags_path = path.join("tun_flags");
+    let index_path = path.join("ifindex");
     loop {
         check_stop(stop)?;
         // Endpoint readiness can precede completion of interface setup.
-        if let Ok(flags) = std::fs::read_to_string(format!("{path}/tun_flags")) {
-            let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)?;
-            ensure!(flags & 1 == 1, "The DexGram interface is not a TUN device.");
-            let index = std::fs::read_to_string(format!("{path}/ifindex"))?
-                .trim()
-                .parse::<u32>()?;
-            let output = Command::new(ip()?)
-                .env_clear()
-                .current_dir("/")
-                .args(["-j", "address", "show", "dev", INTERFACE])
-                .output()?;
-            ensure!(
-                output.status.success(),
-                "Cannot read TUN addresses with iproute2."
-            );
-            let parsed = parse(&output.stdout, index);
-            if parsed.is_ok() || start.elapsed() >= Duration::from_secs(5) {
-                return parsed;
+        match std::fs::read_to_string(&flags_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Cannot read the TUN flags."),
+            Ok(flags) => {
+                let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)?;
+                ensure!(flags & 1 == 1, "The DexGram interface is not a TUN device.");
+                let index = std::fs::read_to_string(&index_path)?
+                    .trim()
+                    .parse::<u32>()?;
+                let output = Command::new(ip()?)
+                    .env_clear()
+                    .current_dir("/")
+                    .args(["-j", "address", "show", "dev", INTERFACE])
+                    .output()?;
+                ensure!(
+                    output.status.success(),
+                    "Cannot read TUN addresses with iproute2."
+                );
+                let parsed = parse(&output.stdout, index);
+                if parsed.is_ok() || start.elapsed() >= timeout {
+                    return parsed;
+                }
             }
         }
         ensure!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < timeout,
             "Cannot confirm the dexgram0 TUN interface."
         );
         std::thread::sleep(Duration::from_millis(100));
@@ -126,6 +136,41 @@ pub(super) fn ready(stop: &AtomicBool) -> Result<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_ipv4_and_excessive_addresses_cannot_mark_an_interface_ready() {
+        let address = |ip| serde_json::json!({ "local": ip });
+        for entries in [
+            vec![],
+            vec![address("fd01::2")],
+            vec![address("172.16.0.2"); 33],
+        ] {
+            let device = serde_json::json!([{
+                "ifname": "dexgram0", "ifindex": 8, "addr_info": entries,
+            }]);
+            assert!(parse(&serde_json::to_vec(&device).unwrap(), 8).is_err());
+        }
+        let stop = AtomicBool::new(true);
+        assert!(ready(&stop).unwrap_err().is::<crate::StopRequested>());
+    }
+
+    #[test]
+    fn only_a_missing_tun_flag_file_is_treated_as_pending() {
+        let temp = crate::device::tests::StateDir::new();
+        let stop = AtomicBool::new(false);
+        let probe = || wait_for_tun(temp.base(), &stop, Duration::ZERO).unwrap_err();
+        assert!(probe().to_string().contains("Cannot confirm"));
+        let flags = temp.base().join("tun_flags");
+        std::fs::write(&flags, "0x0002").unwrap();
+        assert!(probe().to_string().contains("not a TUN"));
+        std::fs::write(flags, [0xff]).unwrap();
+        assert_eq!(
+            probe()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::InvalidData)
+        );
+    }
 
     #[test]
     fn address_data_must_match_the_expected_device() {
