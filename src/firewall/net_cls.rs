@@ -50,9 +50,12 @@ fn require_controller(controllers: &str, boot: &str) -> Result<()> {
 
 fn enabled(controllers: &str) -> bool {
     controllers.lines().any(|line| {
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        matches!(fields.as_slice(), ["net_cls", hierarchy, groups, "1"]
-            if hierarchy.parse::<u32>().is_ok() && groups.parse::<u32>().is_ok())
+        let mut fields = line.split_ascii_whitespace();
+        fields.next() == Some("net_cls")
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next() == Some("1")
+            && fields.next().is_none()
     })
 }
 
@@ -339,6 +342,9 @@ mod tests {
             "#subsys_name hierarchy num_cgroups enabled\nnet_cls\t0\t1\t1\n"
         ));
         assert!(!enabled("net_cls 0 1 0\nnet_cls_fake 0 1 1\n"));
+        assert!(!enabled("net_cls 0 1 1 extra"));
+        assert!(!enabled("net_cls 0 1"));
+        assert!(!enabled("net_cls 0 invalid 1"));
         let mount = "99 41 0:34 / /sys/fs/cgroup/net_cls rw - cgroup none rw,net_cls";
         assert_eq!(
             existing_mount(mount).unwrap(),
