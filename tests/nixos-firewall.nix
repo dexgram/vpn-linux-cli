@@ -61,6 +61,7 @@ let
     import os
     import selectors
     import socket
+    import subprocess
     import sys
 
     links = [(socket.AF_INET, "198.51.100.1", "198.51.100.2"),
@@ -79,6 +80,27 @@ let
         assert any(line.startswith("0::") and "/app.slice/app-test-moved.scope" in line for line in groups), groups
         assert any("net_cls" in line and line.endswith(":/dexgram-vpn-exclude-1000") for line in groups), groups
         sys.argv[1] = "excluded"
+    if sys.argv[1] == "fallback":
+        # Keep the same socket and conntrack entry throughout. Once the
+        # first reply arrives, the NAT chain will no longer see this flow.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2)
+            sock.connect(("198.51.100.1", 17894))
+            sock.send(b"before")
+            assert sock.recv(128) == b"198.51.100.2"
+            rule = ["pref", "30798", "to", "198.51.100.1/32", "fwmark", "0x44475801", "lookup", "880"]
+            subprocess.run(["ip", "-4", "rule", "add", *rule], check=True)
+            try:
+                # The guest's observer chains verify where this packet stops.
+                try:
+                    sock.send(b"during")
+                except PermissionError:
+                    pass
+            finally:
+                subprocess.run(["ip", "-4", "rule", "del", *rule], check=True)
+            sock.send(b"after")
+            assert sock.recv(128) == b"198.51.100.2"
+        sys.exit(0)
     if sys.argv[1] == "serve":
         selector = selectors.DefaultSelector()
         for family, address, _ in links:
@@ -257,7 +279,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("dexgram-vpn-exclude touch /tmp/unexpected-execution")
         machine.succeed("test ! -e /tmp/unexpected-execution")
         machine.succeed("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
-        machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
+        machine.succeed("! nft list table inet dexgram_vpn | grep -q split_")
         machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
         machine.succeed(probe + "blocked")
     else:
@@ -269,6 +291,15 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -z \"$(ip -4 rule show pref 30799)\"")
         machine.succeed("ip -6 rule del pref 30799 fwmark 123 table main")
         machine.succeed("dexgram-vpn-exclude --check")
+        # An unmarked connection initially selects the TUN. Check the actual
+        # egress on both sides of the postrouting guard, outside DexGram's table.
+        machine.succeed("ip -4 route get 198.51.100.1 | grep -w dexgram0")
+        for chain, priority in [("before_guard", -1), ("after_guard", 1)]:
+            machine.succeed(f"nft 'add chain inet unrelated {chain} {{ type filter hook postrouting priority {priority}; policy accept; }}'")
+            machine.succeed(f"nft 'add rule inet unrelated {chain} oifname \"dexgram0\" ip daddr 198.51.100.1 udp dport 17894 ct state established ct mark 0x44475801 counter'")
+        machine.succeed("dexgram-vpn-exclude " + probe + "fallback")
+        machine.succeed("nft list chain inet unrelated before_guard | grep -E 'counter packets [1-9]'")
+        machine.succeed("nft list chain inet unrelated after_guard | grep -F 'counter packets 0 '")
         # A socket with a different owner in the root network class stays protected.
         machine.succeed("dexgram-vpn-exclude setpriv --reuid=65534 --regid=65534 --clear-groups " + probe + "blocked")
         machine.succeed("status=0; dexgram-vpn-exclude sh -c 'exit 47' || status=$?; test $status = 47")
@@ -309,7 +340,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(exclude + probe + "excluded")
         machine.succeed("kill $(cat " + pid + ")")
         machine.wait_until_succeeds("test -z \"$(ip -4 rule show pref 30799)$(ip -6 rule show pref 30799)\"")
-        machine.succeed("! nft list table inet dexgram_vpn | grep -q split_route")
+        machine.succeed("! nft list table inet dexgram_vpn | grep -q split_")
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.succeed("dexgram-vpn firewall status | grep connected")
     machine.succeed("dexgram-vpn connect --server paris.test")

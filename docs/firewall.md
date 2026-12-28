@@ -196,10 +196,14 @@ target PID from the client.
 - Public TCP and UDP flows use packet and connection mark `0x44475801`.
   IPv4 and IPv6 policy rules at priority `30799` consult the main table
   before [TrustTunnel's rules](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/os_tunnel_linux.cpp).
-  Direct output also requires a matching socket. Only tracked replies
-  receive the return exception. A marked packet routed back to the TUN
-  is dropped. A host without native IPv6 may need an IPv4-only application
-  setting. Host firewall rules still apply.
+  At `output`, the firewall checks both marks, the socket owner and its
+  network class. Linux can still report the original TUN device at this
+  point. The `split_egress` filter checks the final interface at
+  [`postrouting`](https://netfilter.org/projects/nftables/manpage.html)
+  before source NAT. If the route changes back to the TUN, the filter
+  drops the packet, even on an established connection. Only tracked
+  replies receive the return exception. A host without native IPv6 may
+  need an IPv4-only application setting. Host firewall rules still apply.
 - On hosts with strict kernel reverse path filtering, check
   [`src_valid_mark`](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html)
   on the uplink and under `net.ipv4.conf.all`. One of them must be `1` so
@@ -276,8 +280,10 @@ real CLI with a local API fixture and a test engine that creates a TUN device.
 It switches countries and servers and verifies that the device ID stays
 the same. An ordinary local user launches two programs with the same UID.
 Only the excluded program should reach the simulated uplink, even after
-it changes systemd scopes. The test checks TCP and UDP, both IP families,
-DNS, policy conflicts, cleanup, a reboot with lockdown, local sockets
+it changes systemd scopes. A separate probe changes the route of an
+established UDP flow and checks that no marked packet enters the tunnel.
+The test checks TCP and UDP, both IP families, DNS, policy conflicts,
+cleanup, a reboot with lockdown, local sockets
 and the official engine configuration. The second command boots a guest
 with `net_cls` disabled to check that exclusions fail and the VPN stays up.
 It never uses your account or the host's network configuration.

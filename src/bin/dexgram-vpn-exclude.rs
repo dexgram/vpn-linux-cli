@@ -39,7 +39,7 @@ fn run(args: Args) -> Result<ExitCode> {
     exclude::ready()?;
     if args.check {
         println!(
-            "Application exclusion ready (net_cls, nftables and policy routing). Public IP not tested."
+            "Local checks passed (net_cls, nftables and policy routing). Internet access and public IP were not tested."
         );
         return Ok(ExitCode::SUCCESS);
     }

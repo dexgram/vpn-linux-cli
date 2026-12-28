@@ -173,6 +173,7 @@ impl<R: Runner> Firewall<R> {
             ensure!(
                 current.has_hook("split_route", "route", "output", "accept")
                     && current.has_hook("split_reply", "filter", "prerouting", "accept")
+                    && current.has_hook("split_egress", "filter", "postrouting", "accept")
                     && current.has_hook("split_nat", "nat", "postrouting", "accept"),
                 "Missing application exclusion hooks."
             );
@@ -369,6 +370,50 @@ mod tests {
         ]);
         assert!(nft.apply(blocked()).is_err());
         assert!(nft.0.0.borrow().is_empty()); // no retry with relaxed rules
+    }
+
+    #[test]
+    fn exclusion_readback_requires_a_postrouting_filter_separate_from_nat() {
+        let link = crate::firewall::interface::Link {
+            index: 12,
+            addresses: vec!["172.16.0.2".parse().unwrap()],
+        };
+        let classes = crate::firewall::exclude::Classes::from([(1000, 42)]);
+        let policy = || Policy {
+            phase: Phase::Excluding(&link, &classes),
+            allow_lan: false,
+            peers: &[],
+        };
+        let batch = policy().batch(false);
+        let mut table = rules("dexgram_v1_connected");
+        let objects = table["nftables"].as_array_mut().unwrap();
+        objects.retain(|entry| entry.get("rule").is_none());
+        objects
+            .extend((0..batch.matches("add rule ").count()).map(|i| json!({"rule":{"handle":i}})));
+        for (name, kind, hook) in [
+            ("split_route", "route", "output"),
+            ("split_reply", "filter", "prerouting"),
+            ("split_nat", "nat", "postrouting"),
+        ] {
+            objects
+                .push(json!({"chain":{"name":name, "hook":hook, "type":kind, "policy":"accept"}}));
+        }
+        let apply = |output| {
+            script(vec![
+                absent(),
+                Step(WRITE, Some(batch.clone()), Some(Value::Null)),
+                Step(READ, None, Some(output)),
+            ])
+            .apply(policy())
+        };
+        assert!(apply(table.clone()).is_err());
+        for hook in ["output", "postrouting"] {
+            let mut observed = table.clone();
+            observed["nftables"].as_array_mut().unwrap().push(json!({
+                "chain":{"name":"split_egress", "hook":hook, "type":"filter", "policy":"accept"}
+            }));
+            assert_eq!(apply(observed).is_ok(), hook == "postrouting");
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ free loopback port and does not require root.
 | Disconnected while the service is running | Use `sudo dexgram-vpn status`. Personal and root connections use different control sockets. |
 | TUN setup stops before authentication | Run `sudo dexgram-vpn firewall check`. Check nftables, JSON support, Netfilter permissions, `iproute2` and `/dev/net/tun`. |
 | `dexgram-vpn-exclude` reports missing `net_cls` | Check `grep -w net_cls /proc/cgroups` and the [kernel requirements](firewall.md#application-exclusions). The VPN itself can still run. |
+| Local exclusion checks pass but the application times out | [Test direct connectivity](#test-direct-connectivity) separately from DNS. Update the running VPN service together with the launcher. |
 | The browser still shows the VPN address | Close existing instances, including background processes. Run `dexgram-vpn-exclude --check` and [compare the two curl requests](../README.md#exclude-an-application). Check the `net_cls` line in `/proc/PID/cgroup` for the process opening the connection. |
 | Internet is blocked after an error | Check `sudo dexgram-vpn firewall status` and `sudo dexgram-vpn lockdown-mode get`. Follow [safe recovery](firewall.md#recover-after-a-failure). |
 | TUN is connected but names do not resolve | Direct DNS to a router is blocked even with LAN enabled. See [DNS recovery on NixOS](#recover-dns-on-nixos) and [DNS setup](firewall.md#dns). |
@@ -49,6 +50,25 @@ The engine has 40 seconds per server to confirm the connection. If the
 local proxy listener is still starting, the CLI briefly retries `/health`
 without repeating authentication or device registration. Engine logs can
 contain secrets. Keep raw logs, account numbers and configuration files private.
+
+## Test direct connectivity
+
+`dexgram-vpn-exclude --check` performs local checks only. These optional
+HTTPS requests send the VPN and direct addresses to Cloudflare. They print
+the HTTP status code without displaying either address.
+
+```sh
+curl -q -4sS --noproxy '*' --max-time 8 -o /dev/null -w 'VPN HTTP %{http_code}\n' https://1.1.1.1/
+dexgram-vpn-exclude curl -q -4sS --noproxy '*' --max-time 8 -o /dev/null -w 'Direct HTTP %{http_code}\n' https://1.1.1.1/
+dexgram-vpn-exclude curl -q -4sS --noproxy '*' --max-time 8 -o /dev/null -w 'Direct DNS HTTP %{http_code}\n' https://one.one.one.one/
+```
+
+An HTTP response, including a redirect such as `301`, confirms that the
+server replied. If the second request times out, the failure also affects
+traffic to a numeric address. Check the [direct routing requirements](firewall.md#application-exclusions).
+If only the third fails with a name resolution error, check the system
+resolver. To confirm which public IP the server sees, [compare the exit
+addresses](../README.md#exclude-an-application).
 
 ## Recover DNS on NixOS
 

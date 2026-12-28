@@ -52,8 +52,8 @@ impl Policy<'_> {
             )
             .unwrap();
         }
-        if let Phase::Excluding(_, classes) = self.phase {
-            exclusion_rules(&mut batch, classes);
+        if let Phase::Excluding(link, classes) = self.phase {
+            exclusion_rules(&mut batch, link, classes);
         }
         let mut rule =
             |chain: &str, expr: &str| writeln!(batch, "add rule {TABLE} {chain} {expr}").unwrap();
@@ -159,10 +159,11 @@ impl Policy<'_> {
 // hook triggers a second lookup after setting the packet mark.
 // The initial lookup may already have selected a TUN source address, so
 // masquerade those flows and accept only their conntracked replies.
-fn exclusion_rules(batch: &mut String, classes: &Classes) {
+fn exclusion_rules(batch: &mut String, link: &Link, classes: &Classes) {
     for (name, hook) in [
         ("split_route", "route hook output priority -160"),
         ("split_reply", "filter hook prerouting priority -160"),
+        ("split_egress", "filter hook postrouting priority filter"),
         ("split_nat", "nat hook postrouting priority srcnat"),
     ] {
         writeln!(
@@ -182,8 +183,8 @@ fn exclusion_rules(batch: &mut String, classes: &Classes) {
     rule("split_route", "ip6 daddr != 2000::/3 return");
     rule("split_route", "tcp dport { 53, 853 } return");
     rule("split_route", "udp dport { 53, 853 } return");
-    let direct =
-        format!("meta mark {MARK} ct mark {MARK} ct direction original oifname != \"{INTERFACE}\"");
+    let outbound = format!("ct mark {MARK} ct direction original");
+    let direct = format!("meta mark {MARK} {outbound}");
     for &uid in classes.keys() {
         let socket = format!("meta skuid {uid} meta cgroup {:#x}", net_cls::class_id(uid));
         rule(
@@ -192,10 +193,29 @@ fn exclusion_rules(batch: &mut String, classes: &Classes) {
                 "meta l4proto {{ tcp, udp }} ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
             ),
         );
-        // Recheck the socket after rerouting. A packet or connection mark
-        // alone must never grant access to the physical network.
+        // Check the socket and both marks here. LOCAL_OUT still exposes
+        // the original output device even after a new route was selected.
         rule("output", &format!("{direct} {socket} accept"));
     }
+    rule("output", &format!("meta mark {MARK} drop"));
+
+    // POST_ROUTING sees the final device. Use a filter before source NAT
+    // so the guard also runs for established connections after a route
+    // change. The NAT chain only processes the first packet of each flow.
+    rule(
+        "split_egress",
+        &format!("{outbound} meta mark != {MARK} drop"),
+    );
+    rule(
+        "split_egress",
+        &format!("{outbound} meta oif {} drop", link.index),
+    );
+    rule(
+        "split_egress",
+        &format!("{outbound} oifname {{ \"{INTERFACE}\", \"lo\" }} drop"),
+    );
+    rule("split_nat", &format!("{direct} masquerade"));
+
     // Restore the mark before host reverse path filtering, including on NixOS.
     rule(
         "split_reply",
@@ -203,8 +223,6 @@ fn exclusion_rules(batch: &mut String, classes: &Classes) {
             "iifname != \"{INTERFACE}\" ct direction reply ct mark {MARK} meta mark set {MARK}"
         ),
     );
-    rule("split_nat", &format!("{direct} masquerade"));
-    rule("output", &format!("meta mark {MARK} drop"));
     rule(
         "input",
         &format!(
@@ -246,7 +264,7 @@ mod tests {
         let classes = Classes::from([(0, 40), (1000, 42), (1001, 77)]);
         let rules = batch(Phase::Excluding(&link, &classes));
         assert_eq!(rules.matches("policy drop").count(), 3);
-        assert_eq!(rules.matches("policy accept").count(), 3);
+        assert_eq!(rules.matches("policy accept").count(), 4);
         assert!(!rules.contains("forward accept"));
         let socket = "meta skuid 1000 meta cgroup 0x444703e8".to_string();
         let other = "meta skuid 1001 meta cgroup 0x444703e9".to_string();
@@ -261,7 +279,9 @@ mod tests {
         assert!(rules.contains(&format!(
             "ct direction original {socket} ct mark set {MARK} meta mark set {MARK}"
         )));
-        assert!(rules.contains(&format!("output meta mark {MARK} ct mark {MARK} ct direction original oifname != \"dexgram0\" {socket} accept")));
+        assert!(rules.contains(&format!(
+            "output meta mark {MARK} ct mark {MARK} ct direction original {socket} accept"
+        )));
         assert!(rules.contains(&format!(
             "ct direction reply ct mark {MARK} ct state established accept"
         )));
@@ -277,7 +297,7 @@ mod tests {
         ] {
             assert!(rules.find(skip).unwrap() < rules.find(&socket).unwrap());
         }
-        // Never allow a packet marked for direct access to fall back into the VPN.
+        // A forged packet mark must not reach the normal TUN allow rule.
         assert!(
             rules
                 .find(&format!("output meta mark {MARK} drop"))
@@ -286,6 +306,43 @@ mod tests {
                     .find("meta oif 9 oifname \"dexgram0\" accept")
                     .unwrap()
         );
+    }
+
+    #[test]
+    fn check_the_final_interface_after_rerouting_on_every_packet() {
+        let link = Link {
+            index: 27,
+            addresses: vec!["172.16.0.2".parse().unwrap()],
+        };
+        let classes = Classes::from([(1000, 7)]);
+        let rules = Policy {
+            phase: Phase::Excluding(&link, &classes),
+            allow_lan: false,
+            peers: &[],
+        }
+        .batch(false);
+
+        // LOCAL_OUT can still report dexgram0 after the mark has changed
+        // the route. An oif check here would drop the first outbound SYN.
+        let output = rules
+            .lines()
+            .find(|line| {
+                line.contains(" output ")
+                    && line.contains("meta cgroup")
+                    && line.ends_with(" accept")
+            })
+            .unwrap();
+        assert!(!output.contains("oif"), "{output}");
+        assert!(rules.contains(
+            "split_egress { type filter hook postrouting priority filter; policy accept; }"
+        ));
+        let guard = format!("split_egress ct mark {MARK} ct direction original");
+        assert!(rules.contains(&format!("{guard} meta oif 27 drop")));
+        assert!(rules.contains(&format!("{guard} oifname {{ \"dexgram0\", \"lo\" }} drop")));
+        assert!(rules.contains(&format!("{guard} meta mark != {MARK} drop")));
+        assert!(rules.contains(&format!(
+            "split_nat meta mark {MARK} ct mark {MARK} ct direction original masquerade"
+        )));
     }
 
     #[test]
