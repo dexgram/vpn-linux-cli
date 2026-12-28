@@ -230,22 +230,33 @@ fn missing_client_fails_before_login() {
     assert!(!error.contains("DexGram API"));
 }
 
-#[test]
-fn invalid_account_is_not_echoed() {
+fn list_from_pipe(input: &[u8]) -> std::process::Output {
     let mut child = client()
+        .env("DEXGRAM_BACKEND_URL", "http://127.0.0.1:0")
         .args(["list", "--account-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"private-input\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn an_overlong_account_line_cannot_authenticate_with_a_truncated_prefix() {
+    let input = format!("0123456789012345{}extra\n", " ".repeat(112));
+    let output = list_from_pipe(input.as_bytes());
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("too long"), "{error}");
+    assert!(!error.contains("0123456789012345"));
+    assert!(!error.contains("/v1/auth"));
+}
+
+#[test]
+fn invalid_account_is_not_echoed() {
+    let output = list_from_pipe(b"private-input\n");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();

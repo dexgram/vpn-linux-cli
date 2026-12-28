@@ -212,8 +212,16 @@ pub fn account_id(from_stdin: bool) -> Result<Account> {
             !io::stdin().is_terminal(),
             "Omit --account-stdin to use the hidden prompt."
         );
+        const MAX_ACCOUNT_LINE: u64 = 128;
         let mut line = Zeroizing::new(String::new());
-        io::stdin().lock().take(128).read_line(&mut line)?;
+        let bytes = io::stdin()
+            .lock()
+            .take(MAX_ACCOUNT_LINE + 1)
+            .read_line(&mut line)?;
+        ensure!(
+            bytes as u64 <= MAX_ACCOUNT_LINE || line.ends_with('\n'),
+            "Account input too long. Provide a single 16-digit account number."
+        );
         line
     } else {
         Zeroizing::new(

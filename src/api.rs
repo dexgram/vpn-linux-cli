@@ -37,10 +37,15 @@ pub struct Access {
 
 fn parse_origin(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).context("Invalid DexGram API origin.")?;
+    // Url normalizes dot segments and missing or extra slashes during parsing.
+    let origin_only = raw
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.strip_suffix('/').unwrap_or(rest).contains('/'));
     let secure =
         url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
     ensure!(
         secure
+            && origin_only
             && url.has_host()
             && url.username().is_empty()
             && url.password().is_none()
@@ -48,7 +53,7 @@ fn parse_origin(raw: &str) -> Result<Url> {
             && url.fragment().is_none()
             && url.path() == "/"
             && !raw.contains(['@', '\\'])
-            && !raw.chars().any(char::is_whitespace),
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control()),
         "DEXGRAM_BACKEND_URL must be an HTTPS origin without a path. HTTP is only allowed on 127.0.0.1."
     );
     Ok(url)
@@ -810,12 +815,16 @@ mod tests {
             "http://vpn.test",
             "https://user:pass@vpn.test",
             "https://vpn.test/a",
+            "https://vpn.test/a/..",
+            "https://vpn.test/.",
+            "https://vpn.test/\u{1b}",
+            "https:///vpn.test",
             "https://vpn.test?data",
             "https://vpn.test/#bad",
             "file:///etc/hosts",
             "http://127.0.0.1.example.org",
         ] {
-            assert!(parse_origin(bad).is_err());
+            assert!(parse_origin(bad).is_err(), "{bad:?}");
         }
     }
 }
