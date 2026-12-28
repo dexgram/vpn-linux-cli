@@ -177,12 +177,10 @@ fn remove_rules(
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        use std::io::Write;
         if let Err(error) = remove_rules(self.owned.drain(..), remove_owned) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "Warning — cannot remove DexGram exclusion rules. {error}"
-            );
+            crate::warn(format_args!(
+                "cannot remove DexGram exclusion rules. {error}"
+            ));
         }
     }
 }

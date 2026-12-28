@@ -74,7 +74,9 @@ fn idle_firewall() -> Result<Firewall<Nft>> {
     let nft = firewall()?;
     if nft.inspect()?.is_some_and(|snapshot| snapshot.exclusions()) {
         if let Err(error) = routing::Routes::recover() {
-            eprintln!("Warning — cannot clean up previous application exclusions. {error}");
+            crate::warn(format_args!(
+                "cannot clean up previous application exclusions. {error}"
+            ));
         }
     }
     Ok(nft)

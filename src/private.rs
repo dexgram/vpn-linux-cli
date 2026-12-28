@@ -58,10 +58,7 @@ impl Drop for LockedDir {
         // Explicitly unlock this open file description before closing our
         // descriptor so a finished TUN cannot be mistaken for a live one.
         if let Err(error) = retry_on_intr(|| flock(&self.dir.0, FlockOperation::Unlock)) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "Warning — cannot unlock the private directory. {error}"
-            );
+            crate::warn(format_args!("cannot unlock the private directory. {error}"));
         }
     }
 }

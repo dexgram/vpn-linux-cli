@@ -462,7 +462,7 @@ impl<T: Transport> Drop for Session<'_, T> {
             .send(LOGOUT, Some(&self.bearer), Some(json!({})))
             .is_err()
         {
-            eprintln!("Warning — API logout was not confirmed.");
+            crate::warn("API logout was not confirmed.");
         }
     }
 }

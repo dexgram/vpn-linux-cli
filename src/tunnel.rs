@@ -464,7 +464,7 @@ impl Running {
             // SIGTERM lets the client restore routes and DNS in TUN mode.
             if let Err(error) = kill_process(Pid::from_child(&self.child), Signal::Term) {
                 if error != rustix::io::Errno::SRCH {
-                    eprintln!("Warning — cannot send SIGTERM to TrustTunnel. {error}");
+                    crate::warn(format_args!("cannot send SIGTERM to TrustTunnel. {error}"));
                 }
             }
             let limit = Instant::now() + Duration::from_secs(8);
@@ -487,11 +487,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "Warning — TrustTunnel cleanup failed. {error:#}"
-            );
+            crate::warn(format_args!("TrustTunnel cleanup failed. {error:#}"));
         }
     }
 }

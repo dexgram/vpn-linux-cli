@@ -58,6 +58,12 @@ impl std::fmt::Display for StopRequested {
 
 impl std::error::Error for StopRequested {}
 
+// Cleanup can run during unwinding or with a closed stderr.
+fn warn(message: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "Warning — {message}");
+}
+
 fn check_stop(stop: &AtomicBool) -> Result<()> {
     ensure!(!stop.load(Ordering::Relaxed), StopRequested);
     Ok(())

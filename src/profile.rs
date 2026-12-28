@@ -171,7 +171,7 @@ fn secret_command(
     })();
     if transfer.is_err() {
         if let Err(error) = child.kill() {
-            eprintln!("Warning — cannot stop secret-tool. {error}");
+            crate::warn(format_args!("cannot stop secret-tool. {error}"));
         }
     }
     let status = child.wait().context(TOOL_ERROR)?;
