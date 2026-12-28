@@ -38,6 +38,15 @@ fn interactive_client() -> Result<Client> {
     Ok(client)
 }
 
+fn system_profile_exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        // Even a dangling link is a configured profile. Let the private reader reject it.
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Cannot inspect the system profile."),
+    }
+}
+
 impl cli::Profile {
     fn use_system(&self, from_stdin: bool) -> Result<bool> {
         self.choose(
@@ -59,11 +68,7 @@ impl cli::Profile {
         if !root || self.personal || from_stdin {
             return Ok(false);
         }
-        let configured = match path.symlink_metadata() {
-            Ok(_) => true, // The private reader rejects links and unsafe permissions.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error).context("Cannot inspect the system profile."),
-        };
+        let configured = system_profile_exists(path)?;
         ensure!(
             !self.system || configured,
             "Run 'sudo dexgram-vpn login --system' first."

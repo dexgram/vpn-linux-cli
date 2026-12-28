@@ -11,8 +11,11 @@ fn system_policy() -> Result<Option<KillSwitch>> {
         geteuid().is_root(),
         "System firewall management requires root privileges."
     );
-    let path = Path::new(ServiceConfig::PATH);
-    if !path.try_exists()? {
+    load_policy(Path::new(ServiceConfig::PATH))
+}
+
+fn load_policy(path: &Path) -> Result<Option<KillSwitch>> {
+    if !crate::system_profile_exists(path)? {
         return Ok(None);
     }
     let config = ServiceConfig::load(path)?;
@@ -44,11 +47,19 @@ pub fn manage(command: Firewall) -> Result<()> {
             println!("DexGram firewall rules removed.");
         }
         Firewall::EarlyBoot => {
-            let policy = system_policy();
             // An explicit persistent lockdown must survive a missing or
             // malformed service profile. Report the profile error afterwards.
-            firewall::early_boot(policy.as_ref().ok().copied().flatten())?;
-            policy?;
+            match system_policy() {
+                Ok(settings) => firewall::early_boot(settings)?,
+                Err(error) => {
+                    if let Err(boot) = firewall::early_boot(None) {
+                        return Err(
+                            error.context(format!("Cannot restore early protection. {boot:#}"))
+                        );
+                    }
+                    return Err(error);
+                }
+            }
         }
     }
     Ok(())
@@ -68,4 +79,38 @@ pub fn lockdown(command: Lockdown) -> Result<()> {
     };
     println!("Lockdown mode  {}", if enabled { "on" } else { "off" });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    #[test]
+    fn a_damaged_service_profile_is_never_treated_as_no_tun_policy() {
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let dir = std::env::temp_dir().join(format!("dexgram-policy-{}", uuid.trim()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let absent = load_policy(&path);
+        symlink("missing", &path).unwrap();
+        let damaged = load_policy(&path);
+        fs::remove_file(&path).unwrap();
+        let account = "account_id = '0123456789012345'";
+        fs::write(&path, format!("{account}\nmode = 'socks'")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let socks = load_policy(&path);
+        fs::write(
+            &path,
+            format!("{account}\nmode = 'tun'\n[killswitch]\nlockdown = true"),
+        )
+        .unwrap();
+        let tun = load_policy(&path);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(absent.unwrap().is_none());
+        assert!(socks.unwrap().is_none());
+        assert!(tun.unwrap().unwrap().lockdown);
+        assert!(damaged.is_err());
+    }
 }
