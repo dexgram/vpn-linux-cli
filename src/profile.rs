@@ -5,13 +5,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{DEFAULT_ORIGIN, Session, Transport};
-use crate::private::PrivateDir;
+use crate::private::{MAX_PROFILE, PrivateDir, PublishedButNotSynced};
 use crate::{Account, Client};
 
 const CONFIG: &str = "config.toml";
@@ -63,7 +63,7 @@ impl Drop for Profile {
 
 impl Profile {
     fn read(dir: &PrivateDir) -> Result<Option<Self>> {
-        let Some(text) = dir.read(CONFIG, 8192)? else {
+        let Some(text) = dir.read(CONFIG, MAX_PROFILE)? else {
             return Ok(None);
         };
         // A TOML error could include the line containing the secret.
@@ -102,7 +102,7 @@ impl Profile {
 
     fn serialize_private(&self) -> Result<Zeroizing<String>> {
         let text = Zeroizing::new(toml::to_string(self).map_err(|_| anyhow::anyhow!(INVALID))?);
-        ensure!(text.len() <= 8192, "Configuration too large.");
+        ensure!(text.len() as u64 <= MAX_PROFILE, "Configuration too large.");
         Ok(text)
     }
 
@@ -226,11 +226,21 @@ fn save(
             )
         })?;
     }
-    let published = dir.publish(CONFIG, text.as_bytes(), old.is_some());
-    if !matches!(published, Ok(true)) {
-        let _ = profile.clear_key(tool);
-        published.context("Cannot write config.toml.")?;
-        bail!("Another process created config.toml.");
+    let published = dir
+        .publish(CONFIG, text.as_bytes(), old.is_some())
+        .context("Cannot write config.toml.")
+        .and_then(|installed| {
+            ensure!(installed, "Another process created config.toml.");
+            Ok(())
+        });
+    if let Err(failure) = published {
+        if failure.is::<PublishedButNotSynced>() {
+            return Err(failure);
+        }
+        if let Err(error) = profile.clear_key(tool) {
+            return Err(failure.context(format!("Cannot remove the new keyring entry. {error}")));
+        }
+        return Err(failure);
     }
     if let Some(previous) = old {
         previous
@@ -348,7 +358,7 @@ pub(crate) mod tests {
                 "/v1/auth/account-id" => {
                     assert!(bearer.is_none());
                     if body != Some(json!({"accountId": ID})) {
-                        bail!("Account rejected");
+                        anyhow::bail!("Account rejected");
                     }
                     json!({"token":"demo.fake.token","expiresInSeconds":3600})
                 }
@@ -558,6 +568,40 @@ esac
         );
         assert_eq!(fs::read_to_string(config(&state)).unwrap(), text);
         assert_eq!(load(base, ORIGIN, &tool).unwrap().unwrap().0.as_str(), ID);
+    }
+
+    #[test]
+    fn a_failed_profile_publish_reports_keyring_cleanup_failure_without_the_account() {
+        let state = StateDir::new();
+        let tool = || {
+            let mut command = Command::new("sh");
+            command.current_dir(state.base()).args([
+                "-c",
+                r#"
+                case "$1" in
+                    store) cat > stored; printf competing > dexgram-vpn/config.toml ;;
+                    clear) exit 1 ;;
+                    *) exit 2 ;;
+                esac
+            "#,
+                "secret-tool",
+            ]);
+            command
+        };
+        let error = save(
+            state.base(),
+            ORIGIN,
+            &Account::parse(ID).unwrap(),
+            Storage::Keyring,
+            &tool,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert_eq!(fs::read_to_string(config(&state)).unwrap(), "competing");
+        assert_eq!(fs::read_to_string(state.base().join("stored")).unwrap(), ID);
+        assert!(!message.contains(ID));
+        assert!(message.contains("Another process"));
+        assert!(message.contains("keyring"), "{message}");
     }
 
     #[test]

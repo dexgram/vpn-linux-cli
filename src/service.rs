@@ -11,10 +11,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{Session, Transport};
 use crate::catalog::valid_country;
-use crate::private::PrivateDir;
+use crate::private::{MAX_PROFILE, PrivateDir};
 use crate::{Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, Selection};
 
-const MAX_PROFILE: u64 = 8192;
 const DEFAULT_TUN: &str = r#"mode = "tun"
 
 [killswitch]
@@ -221,20 +220,25 @@ fn apply_destination(
         "The service profile changed. Try again."
     );
     dir.publish(name, updated.as_bytes(), true)?;
-    if let Err(failure) = activate() {
-        // A manual edit during startup must not be overwritten on rollback.
+    let Err(failure) = activate() else {
+        return Ok(());
+    };
+
+    // A manual edit during startup must not be overwritten on rollback.
+    let restore = || -> Result<()> {
         ensure!(
             read()? == updated,
-            "The connection failed and the profile changed. Check the service settings."
+            "The service profile changed. Check the service settings."
         );
         dir.publish(name, original.as_bytes(), true)
-            .context("Connection failed. Cannot restore the previous service profile.")?;
-        recover().context(
-            "Previous profile restored. Check 'sudo dexgram-vpn status' before retrying.",
-        )?;
-        return Err(failure.context("Connection failed. Restored the previous service profile."));
+            .context("Cannot restore the previous service profile.")?;
+        recover()
+            .context("Previous profile restored. Check 'sudo dexgram-vpn status' before retrying.")
+    };
+    match restore() {
+        Ok(()) => Err(failure.context("Connection failed. Restored the previous service profile.")),
+        Err(error) => Err(failure.context(format!("Connection failed. {error:#}"))),
     }
-    Ok(())
 }
 
 /// A new destination replaces all three filters together. Reuse TOML byte
@@ -488,6 +492,24 @@ mod tests {
         .unwrap_err();
         assert!(recovered.get());
         assert!(!format!("{error:#}").contains(ACCOUNT));
+        assert!(format!("{error:#}").contains("startup failed"));
+
+        let error = apply_destination(
+            &path,
+            &country("AT"),
+            |_| Ok(()),
+            || anyhow::bail!("failure starting the new unit"),
+            || anyhow::bail!("failure restarting the old unit"),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(message.contains("failure restarting the old unit"));
+        assert!(
+            message.contains("failure starting the new unit"),
+            "{message}"
+        );
+        assert!(!message.contains(ACCOUNT));
     }
 
     #[test]
@@ -517,7 +539,9 @@ mod tests {
         assert!(switch().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), valid);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(switch().is_err());
+        let error = switch().unwrap_err();
+        assert!(format!("{error:#}").contains("startup failed"));
+        assert!(format!("{error:#}").contains("profile changed"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "# manual edit\n");
     }
 
