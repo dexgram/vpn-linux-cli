@@ -9,7 +9,8 @@ trap 'rm -rf -- "$src"' EXIT
 # Include local edits and new sources, without mounting the checkout, the Git
 # database, user profiles, credentials or binaries compiled on the host.
 shopt -s globstar nullglob
-cp --parents -- Cargo.toml Cargo.lock README.md LICENSE src/**/*.rs tests/*.rs \
+cp --parents -- Cargo.toml Cargo.lock README.md LICENSE \
+    crates/*/Cargo.toml crates/*/src/**/*.rs crates/*/tests/**/*.rs \
     tests/deb.sh scripts/{build-deb,fetch-engine} examples/config.toml.example \
     docs/debian.md packaging/debian/{changelog,control,prerm,reload-systemd} \
     systemd/dexgram-vpn{,-early}.service "$src/"

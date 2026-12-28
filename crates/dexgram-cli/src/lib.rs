@@ -3,7 +3,6 @@
 //! without handling the tunnel password.
 
 mod api;
-mod catalog;
 mod config;
 mod device;
 mod diagnostic;
@@ -17,13 +16,12 @@ mod tunnel;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
-use zeroize::Zeroizing;
+use dexgram_core::{Session, Transport};
 
-use api::Session;
-pub use api::{AccountRejected, Backend as Client};
-pub use catalog::{Catalog, Selection, Server};
+pub use api::Backend as Client;
 pub use config::Mode;
 pub use device::DeviceFingerprint;
+pub use dexgram_core::{AccountRejected, Catalog, Selection, Server};
 pub use dns::{DnsSettings, system_dns_is_lan_only};
 pub use firewall::KillSwitch;
 pub use profile::Storage;
@@ -69,21 +67,20 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-/// A validated account number that is cleared on drop.
-pub struct Account(Zeroizing<String>);
+/// A validated account with Linux profile and keyring support.
+pub struct Account(dexgram_core::Account);
 
 impl Account {
-    /// Accept a formatted account number.
+    /// Parse an account before using it with a personal or system profile.
     ///
     /// # Errors
-    /// Requires 16 ASCII digits after trimming and removing spaces and hyphens.
+    /// Requires 16 digits, optionally formatted with spaces and hyphens.
     pub fn parse(input: &str) -> Result<Self> {
-        let number = Zeroizing::new(input.trim().replace([' ', '-'], ""));
-        ensure!(
-            number.len() == 16 && number.bytes().all(|c| c.is_ascii_digit()),
-            "The DexGram account number must contain 16 digits."
-        );
-        Ok(Self(number))
+        dexgram_core::Account::parse(input).map(Self)
+    }
+
+    fn login<'a, T: Transport>(&self, api: &'a T) -> Result<Session<'a, T>> {
+        Session::login(api, &self.0, &|message| warn(message))
     }
 }
 
@@ -94,7 +91,7 @@ impl Client {
     /// # Errors
     /// Fails on login, an invalid API response or an empty selection result.
     pub fn check_destination(&self, account: &Account, selection: &Selection) -> Result<()> {
-        let session = Session::login(self, &account.0)?;
+        let session = account.login(self)?;
         session.catalog(selection).map(drop)
     }
 
@@ -104,7 +101,7 @@ impl Client {
     /// Fails if authentication or the catalog request fails, or no usable server
     /// matches.
     pub fn list(&self, account: Account, selection: &Selection) -> Result<Vec<Server>> {
-        let session = Session::login(self, &account.0)?;
+        let session = account.login(self)?;
         drop(account);
         Ok(session.catalog(selection)?.into_servers())
     }
@@ -158,51 +155,26 @@ impl Client {
                 .map(|guard| self.protected(guard, prepared.ipv4_only))
                 .transpose()?;
             check_stop(stop)?;
-            let session = Session::login(backend.as_ref().unwrap_or(self), &account.0)?;
+            let session = account.login(backend.as_ref().unwrap_or(self))?;
             drop(account);
             check_stop(stop)?;
             if let Some(guard) = guard.as_deref_mut() {
                 guard.verify()?;
             }
-            // Keep the entire list for later switches. Filter before provisioning
-            // so an invalid destination never registers a device.
-            let catalog = session.catalog(&Selection::default())?;
-            let matches = catalog.candidates(selection)?;
-            check_stop(stop)?;
-            if let Some(guard) = guard.as_deref_mut() {
-                guard.verify()?;
-            }
-            let access = session.provision(matches, device)?;
-            drop(session);
+            let (catalog, access) = session.provision(selection, || {
+                check_stop(stop)?;
+                if let Some(guard) = guard.as_deref_mut() {
+                    guard.verify()?;
+                }
+                Ok(device()?.0)
+            })?;
             drop(backend);
             check_stop(stop)?;
             notify(Event::Catalog(catalog));
             if let Some(guard) = guard.as_deref_mut() {
-                guard.connecting(access.server.sockets(prepared.ipv4_only).collect())?;
+                guard.connecting(access.server().sockets(prepared.ipv4_only).collect())?;
             }
             prepared.run(access, stop, |port| self.check_proxy(port), notify, guard)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_format_preserves_leading_zero() {
-        assert_eq!(
-            &*Account::parse("0123-4567 8901-2345\n").unwrap().0,
-            "0123456789012345"
-        );
-        for bad in [
-            "",
-            "012345678901234",
-            "01234567890123456",
-            "0123a456789012345",
-            "１２３４５６７８９０１２３４５６",
-        ] {
-            assert!(Account::parse(bad).is_err());
-        }
     }
 }

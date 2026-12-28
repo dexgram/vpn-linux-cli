@@ -1,3 +1,5 @@
+//! HTTP transport and Linux network policy for the shared `DexGram` API.
+
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -5,34 +7,18 @@ use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use dexgram_core::{Request, Transport, check_health};
 use reqwest::{Proxy, Url, blocking::Client, redirect::Policy};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use zeroize::Zeroizing;
 
-use crate::catalog::{Catalog, Credentials, Server};
 use crate::dns::bootstrap;
 use crate::firewall::Protection;
-use crate::{DeviceFingerprint, Selection};
 
 pub(crate) const DEFAULT_ORIGIN: &str = "https://prod-internalapi.dexgram.app";
-const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
-const LOGIN: &str = "/v1/auth/account-id";
-const SERVERS: &str = "/v1/vpn/servers";
-const TOKEN: &str = "/v1/vpn/token";
-const LOGOUT: &str = "/v1/auth/logout";
-const HEALTH: &str = "/health";
 
 #[derive(Clone)]
 pub struct Backend {
     origin: Url,
     client: Client,
-}
-
-pub struct Access {
-    pub server: Server,
-    pub alternate: Option<Server>,
-    pub credentials: Credentials,
 }
 
 fn parse_origin(raw: &str) -> Result<Url> {
@@ -167,13 +153,7 @@ impl Backend {
             origin: self.origin.clone(),
             client: http_client(Some(port))?,
         };
-        let body = probe_health(|| probe.send(HEALTH, None, None))?;
-        let health: Health = decode(&body, HEALTH)?;
-        ensure!(
-            health.status == "ok",
-            "DexGram /health returned an unexpected status."
-        );
-        Ok(())
+        probe_health(|| check_health(&probe))
     }
 }
 
@@ -290,29 +270,15 @@ fn connection_issue(error: &(dyn Error + 'static), proxy: bool) -> NetworkIssue 
     }
 }
 
-// A body indicates POST. Only the catalog and /health use GET.
-pub trait Transport {
-    fn send(
-        &self,
-        path: &str,
-        bearer: Option<&str>,
-        body: Option<Value>,
-    ) -> Result<Zeroizing<Vec<u8>>>;
-}
-
 impl Backend {
-    fn request(
-        &self,
-        path: &str,
-        bearer: Option<&str>,
-        body: Option<Value>,
-    ) -> Result<reqwest::blocking::Request> {
+    fn request(&self, request: &Request<'_>) -> Result<reqwest::blocking::Request> {
+        let path = request.path();
         let url = self.origin.join(path)?;
-        let mut req = match body {
+        let mut req = match request.body() {
             Some(body) => self.client.post(url).json(&body),
             None => self.client.get(url),
         };
-        if let Some(token) = bearer {
+        if let Some(token) = request.bearer() {
             req = req.bearer_auth(token);
         }
         req.build()
@@ -321,13 +287,8 @@ impl Backend {
 }
 
 impl Transport for Backend {
-    fn send(
-        &self,
-        path: &str,
-        bearer: Option<&str>,
-        body: Option<Value>,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let req = self.request(path, bearer, body)?;
+    fn send(&self, request: &Request<'_>) -> Result<(u16, impl Read)> {
+        let req = self.request(request)?;
         let response = self
             .client
             .execute(req)
@@ -335,176 +296,29 @@ impl Transport for Backend {
                 if error.is_timeout() {
                     NetworkIssue::Message("request timed out")
                 } else if error.is_connect() {
-                    connection_issue(&error, path == HEALTH)
+                    connection_issue(&error, matches!(request, Request::Health))
                 } else {
                     NetworkIssue::Message("HTTP request failed")
                 }
             })
-            .with_context(|| format!("Request to {path}"))?;
-        read_response(path, response.status().as_u16(), response)
-    }
-}
-
-/// A persistent account or device problem. Retrying in a loop can trigger
-/// rate limits and cannot correct the supplied credentials.
-#[derive(Debug)]
-pub struct AccountRejected(String);
-
-impl fmt::Display for AccountRejected {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(&self.0)
-    }
-}
-
-impl Error for AccountRejected {}
-
-fn read_response(path: &str, status: u16, response: impl Read) -> Result<Zeroizing<Vec<u8>>> {
-    if status != 200 {
-        let reason = match status {
-            300..=399 => "redirect rejected",
-            401 => "account rejected or session expired",
-            402 => "an active DexGram subscription is required",
-            403 => "access denied",
-            404 => "endpoint not found",
-            409 => "device registration conflict",
-            422 => "request format rejected",
-            429 => "too many requests, try again later",
-            502 => "VPN provider unavailable",
-            503 => "service unavailable",
-            _ => "unexpected response",
-        };
-        let message = format!("{path} — HTTP {status} — {reason}.");
-        if (status == 401 && path == LOGIN) || matches!(status, 402 | 403 | 409 | 422) {
-            return Err(AccountRejected(message).into());
-        }
-        bail!(message);
-    }
-    let mut data = Zeroizing::new(Vec::new());
-    response
-        .take(MAX_RESPONSE + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| anyhow::anyhow!("{path} — incomplete response."))?;
-    ensure!(
-        (data.len() as u64) <= MAX_RESPONSE,
-        "{path} — response too large."
-    );
-    Ok(data)
-}
-
-fn decode<T: DeserializeOwned>(bytes: &[u8], route: &str) -> Result<T> {
-    // Deserialization errors can contain values supplied by the server.
-    serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("{route} — invalid JSON response."))
-}
-
-#[derive(Deserialize)]
-struct Login {
-    token: String,
-}
-
-#[derive(Deserialize)]
-struct Servers {
-    servers: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-struct VpnToken {
-    status: String,
-    plan: Option<String>,
-    credentials: Credentials,
-}
-
-#[derive(Deserialize)]
-struct Health {
-    status: String,
-}
-
-pub struct Session<'a, T: Transport> {
-    api: &'a T,
-    bearer: Zeroizing<String>,
-}
-
-impl<'a, T: Transport> Session<'a, T> {
-    pub fn login(api: &'a T, account: &str) -> Result<Self> {
-        let body = json!({"accountId": account});
-        let login: Login = decode(&api.send(LOGIN, None, Some(body))?, LOGIN)?;
-        let bearer = Zeroizing::new(login.token);
-        ensure!(
-            !bearer.is_empty()
-                && bearer
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c)),
-            "Invalid DexGram session token."
-        );
-        Ok(Self { api, bearer })
-    }
-
-    pub fn catalog(&self, selection: &Selection) -> Result<Catalog> {
-        let data = self.api.send(SERVERS, Some(&self.bearer), None)?;
-        let response: Servers = decode(&data, SERVERS)?;
-        Catalog::parse(response.servers, selection)
-    }
-
-    pub fn provision<'s>(
-        &self,
-        candidates: impl Iterator<Item = &'s Server>,
-        load_device: impl FnOnce() -> Result<DeviceFingerprint>,
-    ) -> Result<Access> {
-        // /token registers or updates the device in a single request.
-        let device = load_device()?;
-        let body = json!({"deviceFingerprint": device.as_str()});
-        let data = self.api.send(TOKEN, Some(&self.bearer), Some(body))?;
-        let vpn: VpnToken = decode(&data, TOKEN)?;
-        ensure!(
-            vpn.status.eq_ignore_ascii_case("active"),
-            AccountRejected("Inactive VPN credentials.".into())
-        );
-        vpn.credentials.validate()?;
-        let full = vpn.plan.is_some_and(|p| p.eq_ignore_ascii_case("full"));
-        let (server, alternate) = Catalog::choose(candidates, full)?;
-        Ok(Access {
-            server,
-            alternate,
-            credentials: vpn.credentials,
-        })
-    }
-}
-
-impl<T: Transport> Drop for Session<'_, T> {
-    fn drop(&mut self) {
-        // Only close this API session. VPN credentials are shared.
-        if self
-            .api
-            .send(LOGOUT, Some(&self.bearer), Some(json!({})))
-            .is_err()
-        {
-            crate::warn("API logout was not confirmed.");
-        }
+            .with_context(|| format!("Request to {}", request.path()))?;
+        Ok((response.status().as_u16(), response))
     }
 }
 
 #[cfg(test)]
-pub fn test_access() -> Access {
-    let server = serde_json::from_value(json!({
-        "country": "FR", "city": "Paris", "domain": "paris.test",
-        "ipv4": "192.0.2.1", "ipv6": "2001:db8::1"
-    }))
-    .unwrap();
-    Access {
-        server,
-        alternate: None,
-        credentials: Credentials {
-            username: "user-example".into(),
-            password: "p@ss\"word\\#_test".into(),
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
 
     use super::*;
     use crate::device::tests::StateDir;
+    use dexgram_core::{Access, Account, DeviceFingerprint, Selection, Session};
+    use serde_json::{Value, json};
+
+    const LOGIN: &str = "/v1/auth/account-id";
+    const SERVERS: &str = "/v1/vpn/servers";
+    const TOKEN: &str = "/v1/vpn/token";
+    const LOGOUT: &str = "/v1/auth/logout";
 
     const ACCOUNT: &str = "0123456789012345";
     const JWT: &str = "demo.fake.signature";
@@ -512,6 +326,7 @@ mod tests {
     struct Mock {
         history: RefCell<Vec<String>>,
         devices: RefCell<Vec<String>>,
+        servers: Value,
         token: Value,
     }
 
@@ -520,6 +335,10 @@ mod tests {
             Self {
                 history: RefCell::default(),
                 devices: RefCell::default(),
+                servers: json!([{
+                    "country":"FR","city":"Paris","domain":"paris.test",
+                    "ipv4":"192.0.2.1","ipv6":null,"loadRate":7,"premiumOnly":true
+                }]),
                 token: json!({
                     "status": "active", "plan": "full", "tokenId": 1,
                     "credentials": {"username":"test-user","password":"test-pass","hash":"sdk-only"}
@@ -529,12 +348,10 @@ mod tests {
     }
 
     impl Transport for Mock {
-        fn send(
-            &self,
-            path: &str,
-            bearer: Option<&str>,
-            body: Option<Value>,
-        ) -> Result<Zeroizing<Vec<u8>>> {
+        fn send(&self, request: &Request<'_>) -> Result<(u16, impl Read)> {
+            let path = request.path();
+            let bearer = request.bearer();
+            let body = request.body().map(serde_json::to_value).transpose()?;
             self.history.borrow_mut().push(path.into());
             assert_eq!(bearer, (path != LOGIN).then_some(JWT));
             let reply = match path {
@@ -544,8 +361,7 @@ mod tests {
                 }
                 SERVERS => {
                     assert!(body.is_none());
-                    json!({"servers":[{"country":"FR","city":"Paris","domain":"paris.test",
-                        "ipv4":"192.0.2.1","ipv6":null,"loadRate":7,"premiumOnly":true}]})
+                    json!({"servers": self.servers})
                 }
                 TOKEN => {
                     let body = body.unwrap();
@@ -561,22 +377,46 @@ mod tests {
                 }
                 _ => panic!("Unexpected route {path}"),
             };
-            Ok(Zeroizing::new(serde_json::to_vec(&reply)?))
+            Ok((200, std::io::Cursor::new(serde_json::to_vec(&reply)?)))
         }
     }
 
+    fn login(api: &Mock) -> Session<'_, Mock> {
+        crate::Account::parse(ACCOUNT).unwrap().login(api).unwrap()
+    }
+
+    pub(crate) fn test_access() -> Access {
+        let api = Mock {
+            servers: json!([
+                {"country":"FR", "city":"Paris", "domain":"paris.test",
+                 "ipv4":"192.0.2.1", "ipv6":"2001:db8::1", "loadRate":1},
+                {"country":"FR", "city":"Lyon", "domain":"lyon.test",
+                 "ipv4":"192.0.2.2", "loadRate":2}
+            ]),
+            token: json!({
+                "status": "active", "plan": "full",
+                "credentials": {"username":"user-example","password":"p@ss\"word\\#_test"}
+            }),
+            ..Mock::default()
+        };
+        let (_, access) = login(&api)
+            .provision(&Selection::default(), || {
+                DeviceFingerprint::parse("ffa81a79-4059-4a56-a4bc-1a66e9bd73fd")
+            })
+            .unwrap();
+        access
+    }
+
     fn provision(api: &Mock, state: &StateDir) -> Result<Access> {
-        let session = Session::login(api, ACCOUNT)?;
-        let all = Selection::default();
-        let catalog = session.catalog(&all)?;
-        session.provision(catalog.candidates(&all)?, || state.load())
+        let (_, access) = login(api).provision(&Selection::default(), || Ok(state.load()?.0))?;
+        Ok(access)
     }
 
     #[test]
     fn list_and_empty_selection_never_issue_credentials() {
         for country in ["FR", "DE"] {
             let api = Mock::default();
-            let session = Session::login(&api, ACCOUNT).unwrap();
+            let session = login(&api);
             let selection = Selection {
                 country: Some(country.into()),
                 ..Default::default()
@@ -593,9 +433,9 @@ mod tests {
         let api = Mock::default();
         let state = StateDir::new();
         let access = provision(&api, &state).unwrap();
-        assert_eq!(access.server.domain, "paris.test");
-        assert_eq!(access.credentials.username, "test-user");
-        assert_eq!(access.credentials.password, "test-pass");
+        assert_eq!(access.server().domain, "paris.test");
+        assert_eq!(access.username(), "test-user");
+        assert_eq!(access.password(), "test-pass");
         assert_eq!(*api.history.borrow(), [LOGIN, SERVERS, TOKEN, LOGOUT]);
         provision(&api, &state).unwrap();
         assert_eq!(
@@ -611,15 +451,12 @@ mod tests {
     #[test]
     fn no_device_lookup_or_token_request_for_a_missing_destination() {
         let api = Mock::default();
-        let session = Session::login(&api, ACCOUNT).unwrap();
-        let catalog = session.catalog(&Selection::default()).unwrap();
+        let session = login(&api);
         let absent = Selection {
             country: Some("DE".into()),
             ..Default::default()
         };
-        let result = catalog
-            .candidates(&absent)
-            .and_then(|matches| session.provision(matches, || panic!("unexpected device lookup")));
+        let result = session.provision(&absent, || panic!("unexpected device lookup"));
         assert!(
             result
                 .err()
@@ -627,8 +464,18 @@ mod tests {
                 .to_string()
                 .contains("No matching servers")
         );
-        drop(session);
         assert_eq!(*api.history.borrow(), [LOGIN, SERVERS, LOGOUT]);
+    }
+
+    #[test]
+    fn a_failed_preflight_closes_the_session_before_device_registration() {
+        let api = Mock::default();
+        let session = login(&api);
+        let all = Selection::default();
+        let result = session.provision(&all, || Err(crate::StopRequested.into()));
+        assert!(result.err().unwrap().is::<crate::StopRequested>());
+        assert_eq!(*api.history.borrow(), [LOGIN, SERVERS, LOGOUT]);
+        assert!(api.devices.borrow().is_empty());
     }
 
     #[test]
@@ -670,7 +517,7 @@ mod tests {
             client: http_client(None).unwrap(),
         };
         let login = api
-            .request(LOGIN, None, Some(json!({"accountId":ACCOUNT})))
+            .request(&Request::Login(&Account::parse(ACCOUNT).unwrap()))
             .unwrap();
         assert_eq!(login.method(), reqwest::Method::POST);
         assert_eq!(login.url().as_str(), "https://api.test/v1/auth/account-id");
@@ -681,17 +528,20 @@ mod tests {
             serde_json::from_slice::<Value>(body).unwrap(),
             json!({"accountId":ACCOUNT})
         );
-        let list = api.request(SERVERS, Some(JWT), None).unwrap();
+        let list = api.request(&Request::Servers { bearer: JWT }).unwrap();
         assert_eq!(list.method(), reqwest::Method::GET);
         assert_eq!(list.headers()["authorization"], format!("Bearer {JWT}"));
         assert!(list.headers()["authorization"].is_sensitive());
         assert!(list.url().query().is_none());
-        let health = api.request(HEALTH, None, None).unwrap();
+        let health = api.request(&Request::Health).unwrap();
         assert!(health.body().is_none());
         assert!(!health.headers().contains_key("authorization"));
         assert!(
-            api.request(TOKEN, Some("bad\nvalue"), Some(json!({})))
-                .is_err()
+            api.request(&Request::Token {
+                bearer: "bad\nvalue",
+                device: &DeviceFingerprint::parse("ffa81a79-4059-4a56-a4bc-1a66e9bd73fd").unwrap(),
+            })
+            .is_err()
         );
     }
 
@@ -769,37 +619,6 @@ mod tests {
         });
         assert!(reply.is_err());
         assert_eq!(attempts, 1);
-    }
-
-    #[test]
-    fn service_retries_network_errors_but_not_account_rejections() {
-        for (path, status, permanent) in [
-            (LOGIN, 401, true),
-            (TOKEN, 401, false),
-            (TOKEN, 402, true),
-            (LOGIN, 429, false),
-            (SERVERS, 503, false),
-        ] {
-            let err = read_response(path, status, b"private".as_slice())
-                .unwrap_err()
-                .context("test");
-            assert_eq!(err.is::<AccountRejected>(), permanent);
-            assert!(!format!("{err:#}").contains("private"));
-        }
-    }
-
-    #[test]
-    fn invalid_or_oversized_replies_are_not_echoed() {
-        for code in [301, 401, 402, 403, 429, 502, 503] {
-            let err = read_response(TOKEN, code, b"secret".as_slice())
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(&code.to_string()));
-            assert!(!err.contains("secret"));
-        }
-        let big = std::io::repeat(0).take(MAX_RESPONSE + 1);
-        assert!(read_response(SERVERS, 200, big).is_err());
-        assert!(read_response(SERVERS, 200, std::io::repeat(0).take(MAX_RESPONSE)).is_ok());
     }
 
     #[test]

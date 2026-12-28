@@ -28,7 +28,7 @@ without them.
 
 ### Excluding an application
 
-Development packages built from `main` (0.1.3) also install
+Packages from 0.1.3 onward also install
 `/usr/bin/dexgram-vpn-exclude`. The published 0.1.0 package predates this
 feature. After upgrading, restart the VPN service to load the matching
 supervisor. From a local user session with a protected TUN connected, run
@@ -61,8 +61,8 @@ and verify the pinned archive as your normal user. The personal client
 can use this directory directly.
 
 ```sh
-sha256sum -c dexgram-vpn_0.1.3~external1-1_amd64.deb.sha256 &&
-sudo apt install curl ./dexgram-vpn_0.1.3~external1-1_amd64.deb
+sha256sum -c dexgram-vpn_0.1.4~external1-1_amd64.deb.sha256 &&
+sudo apt install curl ./dexgram-vpn_0.1.4~external1-1_amd64.deb
 engine="$HOME/.local/opt/trusttunnel_client"
 /usr/libexec/dexgram-vpn/fetch-engine --output "$engine"
 ```

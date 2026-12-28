@@ -1,0 +1,38 @@
+[package]
+name = "dexgram-cli"
+default-run = "dexgram-vpn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Linux command-line client for DexGram VPN using TrustTunnel"
+license.workspace = true
+publish.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "dexgram_vpn"
+
+[[bin]]
+name = "dexgram-vpn"
+path = "src/main.rs"
+
+[features]
+# Opt in to the isolated kernel packet test. No effect on the CLI.
+netns-test = []
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+dexgram-core = { path = "../dexgram-core" }
+reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "rustls-tls", "socks"] }
+ring = "0.17"
+rpassword = "7.2"
+rustix = { version = "0.38.37", features = ["fs", "process", "net", "mount"] }
+serde.workspace = true
+serde_json.workspace = true
+signal-hook = { version = "0.3", default-features = false }
+toml = "0.8"
+zeroize.workspace = true
+
+[lints]
+workspace = true

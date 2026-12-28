@@ -4,11 +4,12 @@ let
   inherit (pkgs) lib;
   client = pkgs.callPackage ./trusttunnel.nix { };
   runtime = [ client pkgs.iproute2 pkgs.systemd ] ++ lib.optional withKeyring pkgs.libsecret;
-  manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+  workspace = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace;
+  cli = (builtins.fromTOML (builtins.readFile ./crates/dexgram-cli/Cargo.toml)).package;
 in
 pkgs.rustPlatform.buildRustPackage {
-  pname = manifest.package.name;
-  inherit (manifest.package) version;
+  pname = "dexgram-vpn";
+  inherit (workspace.package) version;
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -16,7 +17,7 @@ pkgs.rustPlatform.buildRustPackage {
       ./Cargo.lock
       ./LICENSE
       ./README.md
-      ./src
+      ./crates
       ./tests
       ./examples/config.toml.example
       ./systemd
@@ -43,7 +44,7 @@ pkgs.rustPlatform.buildRustPackage {
       --prefix PATH : ${lib.makeBinPath runtime}
   '';
   meta = {
-    inherit (manifest.package) description;
+    inherit (cli) description;
     license = lib.licenses.asl20;
     mainProgram = "dexgram-vpn";
     platforms = client.meta.platforms;

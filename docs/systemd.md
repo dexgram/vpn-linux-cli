@@ -148,7 +148,7 @@ kernel modules and `/dev/net/tun`. TrustTunnel uses `resolvectl` for system
 DNS. Use a trusted checkout. Build and download as an ordinary user.
 
 ```sh
-cargo build --locked --release
+cargo build --locked --release -p dexgram-cli
 ./scripts/fetch-engine
 sudo install -Dm755 target/release/dexgram-vpn /usr/local/bin/dexgram-vpn
 sudo install -Dm755 target/release/dexgram-vpn-exclude /usr/local/bin/dexgram-vpn-exclude

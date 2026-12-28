@@ -60,13 +60,14 @@ before connecting. The release builder always uses the bundled package.
 
 The [Release workflow](../.github/workflows/release.yml) runs for new
 tags matching `vX.Y.Z` or `X.Y.Z`. Use the `v` prefix for new releases to
-avoid ambiguity with branches such as `0.1.3`. Push only one tag per
+avoid ambiguity with branches such as `0.1.4`. Push only one tag per
 version. Branches, tag updates, deletions and prerelease tags such as
-`v0.1.3-rc.1` do not publish.
+`v0.1.4-rc.1` do not publish.
 
-1. Match `Cargo.toml`, `Cargo.lock` and the upstream version in
-   `packaging/debian/changelog`. For example, `0.1.3-1` packages Rust version
-   `0.1.3`.
+1. Set the version once in `[workspace.package]` in the root `Cargo.toml`.
+   Both `dexgram-cli` and `dexgram-core` inherit it. Run `cargo check --workspace`
+   to refresh their entries in `Cargo.lock`. Match the upstream version in
+   `packaging/debian/changelog`. For example, `0.1.4-1` packages version `0.1.4`.
 2. To write custom release notes, commit `docs/releases/vX.Y.Z.md` for
    either tag format. When this file is missing or empty, GitHub
    [generates the notes](https://cli.github.com/manual/gh_release_create).
@@ -74,19 +75,21 @@ version. Branches, tag updates, deletions and prerelease tags such as
    and [firewall tests](firewall.md#verify-the-target-host) on a disposable
    system. The tag selects the exact commit to publish, even on a release
    branch. Restrict permission to create release tags to trusted maintainers.
-4. From the reviewed commit, create and push the tag. Replace `v0.1.3`
+4. From the reviewed commit, create and push the tag. Replace `v0.1.4`
    with the version you are releasing.
 
 ```sh
-git tag -a v0.1.3 -m "DexGram VPN 0.1.3"
-git push origin refs/tags/v0.1.3
+git tag -a v0.1.4 -m "DexGram VPN 0.1.4"
+git push origin refs/tags/v0.1.4
 ```
 
 Follow **Actions → Release**. The build job runs on Debian 13 amd64 and
 checks the version, formatting and Clippy before running
 `./scripts/build-release`. This runs the Rust tests, checks the official
 TrustTunnel engine, tests the package and builds the NixOS source archive.
-The workflow verifies both SHA-256 files and checks the archive layout.
+The workflow verifies both SHA-256 files and checks that the archive
+contains the workspace manifest, lockfile and both crates. The Debian
+package and NixOS package keep the name `dexgram-vpn`.
 
 Only the publish job has [`contents: write`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions).
 It downloads the artifact from that build and checks that the tag still
@@ -104,7 +107,7 @@ If the code needs a fix, prepare a new version and tag.
 
 1. Match the version in `Cargo.toml`, `Cargo.lock` and
    `packaging/debian/changelog`. The Debian revision follows a hyphen,
-   for example `0.1.0-1`. The manual draft command also requires notes in
+   for example `0.1.4-1`. The manual draft command also requires notes in
    `docs/releases/vX.Y.Z.md`.
 2. Commit the changes. The release builder exports `HEAD`, so local
    edits and ignored files stay out of the release.
@@ -135,7 +138,7 @@ the [installation](debian.md) and [firewall behaviour](firewall.md)
 on a disposable system. NixOS users can build the source archive locally.
 
 ```sh
-cd target/dist/v0.1.0
+cd target/dist/v0.1.4
 sha256sum -c ./*.sha256
 nix-build --expr 'import (builtins.fetchTarball ("file://" + toString ./dexgram-vpn-nixos.tar.gz)) {}'
 ```
@@ -161,9 +164,9 @@ the release. Choose **Set as the latest release** for a stable version.
 A draft or prerelease does not advance the NixOS latest-release URL.
 
 After publication, check that the latest asset matches the local archive
-from the same build. Run this from the repository root for `v0.1.0`.
+from the same build. Run this from the repository root for `v0.1.4`.
 
 ```sh
 curl -fsSL https://github.com/dexgram/vpn-linux-cli/releases/latest/download/dexgram-vpn-nixos.tar.gz |
-  cmp - target/dist/v0.1.0/dexgram-vpn-nixos.tar.gz
+  cmp - target/dist/v0.1.4/dexgram-vpn-nixos.tar.gz
 ```

@@ -44,7 +44,7 @@ jobs:
         id: version
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "dexgram-vpn") | .version')
+            jq -er '.packages[] | select(.name == "dexgram-cli") | .version')
           deb=$(dpkg-parsechangelog -lpackaging/debian/changelog -SVersion)
           if [[ ${GITHUB_REF_NAME#v} != "$version" || $deb != "$version"-* ]]; then
             echo "::error::Version mismatch (tag $GITHUB_REF_NAME, Cargo $version, Debian $deb)"
@@ -77,7 +77,9 @@ jobs:
           cd "$dist"
           sha256sum --check --strict "$PACKAGE.sha256" dexgram-vpn-nixos.tar.gz.sha256
           tar -tzf dexgram-vpn-nixos.tar.gz \
-            "dexgram-vpn-$VERSION"/{default.nix,nixos-module.nix,Cargo.lock,src/main.rs}
+            "dexgram-vpn-$VERSION"/{default.nix,nixos-module.nix,Cargo.toml,Cargo.lock} \
+            "dexgram-vpn-$VERSION"/crates/dexgram-core/{Cargo.toml,src/lib.rs} \
+            "dexgram-vpn-$VERSION"/crates/dexgram-cli/{Cargo.toml,src/main.rs,src/bin/dexgram-vpn-exclude.rs}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload

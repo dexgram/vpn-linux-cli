@@ -3,11 +3,10 @@ use std::io::{Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
+use dexgram_core::Access;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use serde::Serialize;
 use zeroize::Zeroizing;
-
-use crate::api::Access;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -90,10 +89,10 @@ fn settings(
         killswitch_enabled: true,
         exclusions: [],
         endpoint: Endpoint {
-            hostname: &access.server.domain,
-            addresses: access.server.addresses(ipv4_only),
-            username: &access.credentials.username,
-            password: &access.credentials.password,
+            hostname: &access.server().domain,
+            addresses: access.server().addresses(ipv4_only),
+            username: access.username(),
+            password: access.password(),
             upstream_protocol: "http2",
             skip_verification: false,
             has_ipv6: true,
@@ -126,7 +125,7 @@ pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool, dns: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::test_access;
+    use crate::api::tests::test_access;
     use std::io::Read;
 
     #[test]
@@ -145,14 +144,8 @@ mod tests {
         assert_eq!(endpoint["upstream_protocol"].as_str(), Some("http2"));
         assert_eq!(endpoint["skip_verification"].as_bool(), Some(false));
         assert_eq!(endpoint["addresses"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            endpoint["username"].as_str(),
-            Some(access.credentials.username.as_str())
-        );
-        assert_eq!(
-            endpoint["password"].as_str(),
-            Some(access.credentials.password.as_str())
-        );
+        assert_eq!(endpoint["username"].as_str(), Some(access.username()));
+        assert_eq!(endpoint["password"].as_str(), Some(access.password()));
         assert!(endpoint.get("hash").is_none());
         assert!(endpoint.get("dns_upstreams").is_none());
         assert_eq!(

@@ -7,10 +7,10 @@ for the whole machine. You need an active subscription and your 16-digit
 DexGram account number.
 
 > [!NOTE]
-> **Development version 0.1.3 on `main`.** The latest published version is
-> **0.1.0**. To try [per-application exclusions](#exclude-an-application)
-> before the next release, [build the Debian or Ubuntu package](#test-main-on-debian-or-ubuntu)
-> or [follow `main` on NixOS](#test-main-on-nixos).
+> **Development version 0.1.4.** The Linux CLI now uses
+> [`dexgram-core`](#rust-workspace). This is the first step toward sharing
+> the same Rust code with future Windows and macOS clients. The VPN
+> commands and packages in this repository still target Linux.
 
 | Distribution | Installation | Testing status |
 | --- | --- | --- |
@@ -30,14 +30,16 @@ Already installed? [Check the connection](#first-connection),
 > test machine with systemd. On both distributions, we still need to verify
 > a live tunnel, DNS, recovery after a network outage and startup at boot.
 
-### Install stable 0.1.0
+### Install a published release
 
-The [0.1.0 release](https://github.com/dexgram/vpn-linux-cli/releases/tag/0.1.0)
-includes an `amd64` package built on Debian 13. Check that
+Choose a [published release](https://github.com/dexgram/vpn-linux-cli/releases/latest)
+and download the `amd64` package built on Debian 13. Check that
 `dpkg --print-architecture` prints `amd64`. This build requires glibc 2.39
 or newer. Do not force installation on Debian 12 or Ubuntu 22.04.
 
-Download both files to the same directory.
+Download both files to the same directory. The example below uses
+[0.1.0](https://github.com/dexgram/vpn-linux-cli/releases/tag/0.1.0).
+Use the filenames from your release.
 
 - [dexgram-vpn_0.1.0-1_amd64.deb](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb)
 - [dexgram-vpn_0.1.0-1_amd64.deb.sha256](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb.sha256)
@@ -59,20 +61,20 @@ For a [SOCKS5 proxy](#use-a-local-socks5-proxy), you can skip system DNS
 setup. For a system-wide VPN, check the resolver on [Debian 13](#debian-13)
 or [Ubuntu 24.04 LTS](#ubuntu-2404-lts) before connecting.
 
-### Test `main` on Debian or Ubuntu
+### Test a local build on Debian or Ubuntu
 
-From a checkout of `main`, [build the package](docs/releasing.md#test-a-local-debian-build)
-and install it locally. For the 0.1.3 development build on amd64, run
+From the workspace root, [build the package](docs/releasing.md#test-a-local-debian-build)
+and install it locally. For the 0.1.4 development build on amd64, run
 
 ```sh
 ./scripts/build-deb
 cd target/dist
-sha256sum --check dexgram-vpn_0.1.3-1_amd64.deb.sha256 &&
-sudo apt install ./dexgram-vpn_0.1.3-1_amd64.deb
+sha256sum --check dexgram-vpn_0.1.4-1_amd64.deb.sha256 &&
+sudo apt install ./dexgram-vpn_0.1.4-1_amd64.deb
 ```
 
 If you already installed another test build with the same version, run
-`sudo apt install --reinstall ./dexgram-vpn_0.1.3-1_amd64.deb` instead.
+`sudo apt install --reinstall ./dexgram-vpn_0.1.4-1_amd64.deb` instead.
 If upgrading a running service, restart it from a local console with
 `sudo systemctl restart dexgram-vpn`. This interrupts the connection.
 
@@ -345,7 +347,7 @@ running `login` again.
 ## Exclude an application
 
 > [!WARNING]
-> **Experimental in 0.1.3.** Update both the launcher and the running
+> **Experimental since 0.1.3.** Update both the launcher and the running
 > VPN service before testing. Excluded applications expose your
 > **direct IP address** to the sites they contact.
 
@@ -501,6 +503,30 @@ before changing lockdown or removing the package.
   reports local state and can warn about LAN-only DNS. It does not probe
   connectivity or confirm the exit country.
 
+## Rust workspace
+
+The workspace has two packages. The dependency goes from `dexgram-cli`
+to `dexgram-core`.
+
+- [`dexgram-core`](crates/dexgram-core) validates accounts and device IDs,
+  manages API sessions, filters the server catalog and selects gateways
+  according to the subscription. Its tests run without a VPN or a network.
+- [`dexgram-cli`](crates/dexgram-cli) builds `dexgram-vpn` and
+  `dexgram-vpn-exclude`. It supplies the HTTP transport, stores profiles
+  and device IDs, and manages TrustTunnel, systemd, DNS and the firewall
+  on Linux.
+
+For example, when you run `dexgram-vpn connect Paris`, the CLI parses
+the command and the core finds eligible servers. Only after a match
+does the CLI load the device ID. The core requests VPN credentials and
+closes the API session before Linux starts TrustTunnel.
+
+A future Windows or macOS client can reuse the same core by implementing
+`Transport` and supplying the installation ID. See the
+[session tests](crates/dexgram-core/tests/session.rs) for a working example
+that runs in memory. Each client will still need its own storage, tunnel
+and operating system integration. The core is compiled into the client.
+
 ## Build and test
 
 See [Rust best practices](docs/rust-best-practices.md) for guidance on
@@ -514,7 +540,7 @@ verifies the archive checksum and extracts the engine and license under
 `target/libexec/dexgram-vpn/`.
 
 ```sh
-cargo build --locked --release
+cargo build --locked --release -p dexgram-cli
 ./scripts/fetch-engine
 ./target/release/dexgram-vpn check FR
 ```
@@ -527,12 +553,13 @@ On NixOS, `nix-build` provides both executables. Run
 ### Run the tests
 
 ```sh
-cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
-After fetching the engine, run `cargo test --locked -- --include-ignored`
+To test just the shared library, run `cargo test --locked -p dexgram-core`.
+After fetching the engine, run `cargo test --locked --workspace -- --include-ignored`
 to include the engine and local socket tests. Set `TRUSTTUNNEL_TEST_CLIENT`
 to use another engine. See the [firewall test checklist](docs/firewall.md#verify-the-target-host)
 for isolated kernel tests and checks on a real machine.

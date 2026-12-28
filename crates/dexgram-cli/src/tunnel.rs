@@ -12,9 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use dexgram_core::Access;
 use rustix::process::{Pid, Signal, geteuid, kill_process};
 
-use crate::api::Access;
 use crate::config::{Mode, memory_file};
 use crate::diagnostic::Diagnostic;
 use crate::firewall::Protection;
@@ -199,7 +199,7 @@ impl Prepared {
         loop {
             check_stop(stop)?;
             let file = memory_file(&access, self.mode, self.ipv4_only, &self.dns.upstreams)?;
-            notify(Event::Connecting(&access.server));
+            notify(Event::Connecting(access.server()));
             // Release the port reserved during authentication.
             drop(self.port_guard.take());
             let mut child = start(&self.client, file)?;
@@ -216,7 +216,7 @@ impl Prepared {
                 return Err(error);
             };
             if retryable && matches!(self.mode, Mode::Check(_)) {
-                for address in access.server.sockets(self.ipv4_only) {
+                for address in access.server().sockets(self.ipv4_only) {
                     check_stop(stop)?;
                     notify(Event::Gateway {
                         ipv6: address.is_ipv6(),
@@ -225,17 +225,14 @@ impl Prepared {
                 }
             }
             check_stop(stop)?;
-            if retryable && self.mode != Mode::Tun {
-                if let Some(next) = access.alternate.take() {
-                    notify(Event::Retrying(&reason));
-                    access.server = next;
-                    continue;
-                }
+            if retryable && self.mode != Mode::Tun && access.switch_to_alternate() {
+                notify(Event::Retrying(&reason));
+                continue;
             }
             if retryable && matches!(self.mode, Mode::Socks(_)) {
                 bail!(
                     "TrustTunnel — {reason}. For details, run dexgram-vpn check --server {}.",
-                    access.server.domain
+                    access.server().domain
                 );
             }
             bail!("TrustTunnel — {reason}.");
@@ -506,7 +503,7 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::test_access;
+    use crate::api::tests::test_access;
 
     fn launch(script: &str) -> Running {
         let file = memory_file(&test_access(), Mode::Socks(19876), false, &[]).unwrap();
@@ -529,17 +526,6 @@ mod tests {
             dns: DnsSettings::default(),
             preserve: Arc::default(),
         }
-    }
-
-    fn two_servers() -> Access {
-        let mut access = test_access();
-        access.alternate = Some(
-            serde_json::from_value(serde_json::json!({
-                "country":"FR", "city":"Lyon", "domain":"lyon.test", "ipv4":"192.0.2.2"
-            }))
-            .unwrap(),
-        );
-        access
     }
 
     const READY: &str = r#"
@@ -570,7 +556,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut child = for_test(Mode::Check(19876))
             .open(
-                two_servers(),
+                test_access(),
                 &stop,
                 None,
                 |event| match event {
@@ -637,7 +623,7 @@ mod tests {
         let mut launches = 0;
         let mut child = for_test(mode)
             .open(
-                two_servers(),
+                test_access(),
                 &stop,
                 None,
                 |event| match event {
@@ -691,7 +677,7 @@ mod tests {
         let mut checks = vec![];
         let error = prepared
             .open(
-                two_servers(),
+                test_access(),
                 &AtomicBool::new(false),
                 None,
                 |_| {},
@@ -722,7 +708,7 @@ mod tests {
             let mut attempts = 0;
             let error = for_test(mode)
                 .open(
-                    two_servers(),
+                    test_access(),
                     &AtomicBool::new(false),
                     None,
                     |event| assert!(matches!(event, Event::Connecting(_))),
@@ -744,7 +730,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let error = for_test(Mode::Check(19876))
             .open(
-                two_servers(),
+                test_access(),
                 &stop,
                 None,
                 |event| {
@@ -771,7 +757,7 @@ mod tests {
             .map(PathBuf::from)
             .or_else(|| {
                 let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("target/libexec/dexgram-vpn")
+                    .join("../../target/libexec/dexgram-vpn")
                     .join(CLIENT);
                 bundled.is_file().then_some(bundled)
             });
@@ -914,7 +900,7 @@ mod tests {
 
         let state = StateDir::new();
         let path = state.base().join("config.toml");
-        let example = include_str!("../examples/config.toml.example")
+        let example = include_str!("../../../examples/config.toml.example")
             .replace("REPLACE_WITH_16_DIGITS", "0123456789012345");
         fs::write(&path, example).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

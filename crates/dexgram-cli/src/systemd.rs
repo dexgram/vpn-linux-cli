@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use dexgram_vpn::{Client, Mode, Selection, ServiceConfig};
+use dexgram_core::Selection;
+use dexgram_vpn::{Client, Mode, ServiceConfig};
 
 use crate::control::ServiceCatalog;
 
@@ -202,7 +203,8 @@ mod tests {
     #[test]
     fn a_switch_is_checked_locally_even_when_the_api_is_unreachable() {
         let rows = br#"[{"domain":"at.test","city":"Vienna","country":"AT","ipv4":"192.0.2.1"}]"#;
-        let snapshot = || ServiceCatalog::Ready(dexgram_vpn::Catalog::from_snapshot(rows).unwrap());
+        let snapshot =
+            || ServiceCatalog::Ready(dexgram_core::Catalog::from_snapshot(rows).unwrap());
         let mut selection = Selection {
             country: Some("AT".into()),
             ..Default::default()

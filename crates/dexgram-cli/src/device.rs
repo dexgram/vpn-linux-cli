@@ -3,40 +3,29 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 use crate::private::PrivateDir;
 
 const DEVICE: &str = "device-id";
 const INVALID: &str = "Invalid device-id file. Restore this installation's UUID before continuing.";
 
-/// A stable UUID v4 shared across connections for one Linux user.
-pub struct DeviceFingerprint(String);
+/// A validated installation ID with Linux persistence and import support.
+pub struct DeviceFingerprint(pub(crate) dexgram_core::DeviceFingerprint);
 
 impl DeviceFingerprint {
-    /// Read an installation ID in the on-disk format.
+    /// Read the UUID from the on-disk format.
     ///
     /// # Errors
-    /// Rejects anything other than a lowercase UUID v4, optionally followed by
-    /// one newline.
+    /// Rejects a malformed ID without exposing the contents of the file.
     pub fn parse(raw: &str) -> Result<Self> {
-        let id = raw.strip_suffix('\n').unwrap_or(raw);
-        let bytes = id.as_bytes();
-        ensure!(
-            bytes.len() == 36
-                && bytes[14] == b'4'
-                && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
-                && bytes.iter().enumerate().all(|(i, b)| match i {
-                    8 | 13 | 18 | 23 => *b == b'-',
-                    _ => b.is_ascii_hexdigit() && !b.is_ascii_uppercase(),
-                }),
-            INVALID
-        );
-        Ok(Self(id.to_owned()))
+        dexgram_core::DeviceFingerprint::parse(raw)
+            .map(Self)
+            .map_err(|_| anyhow::anyhow!(INVALID))
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     fn personal_base() -> Result<PathBuf> {

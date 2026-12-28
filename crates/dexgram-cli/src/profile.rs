@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use dexgram_core::Transport;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::api::{DEFAULT_ORIGIN, Session, Transport};
+use crate::api::DEFAULT_ORIGIN;
 use crate::private::{MAX_PROFILE, PrivateDir, PublishedButNotSynced};
 use crate::{Account, Client};
 
@@ -157,7 +158,7 @@ fn secret_command(
                 .stdin
                 .take()
                 .context(TOOL_ERROR)?
-                .write_all(account.0.as_bytes())?;
+                .write_all(account.0.expose_number().as_bytes())?;
         }
         let mut output = Zeroizing::new(String::new());
         child
@@ -213,7 +214,7 @@ fn save(
     let profile = match storage {
         Storage::File => Profile::File {
             api_id,
-            account_id: account.0.to_string(),
+            account_id: account.0.expose_number().to_owned(),
         },
         Storage::Keyring => {
             // The keyring entry name is independent of the account and device ID.
@@ -277,7 +278,7 @@ fn remember(
     storage: Storage,
     tool: &dyn Fn() -> Command,
 ) -> Result<()> {
-    drop(Session::login(api, &account.0)?);
+    drop(account.login(api)?);
     save(base, origin, &account, storage, tool)
 }
 
@@ -348,7 +349,7 @@ impl Account {
         );
         if let Some(account) = Self::remembered(origin)? {
             let mut pipe = out.lock();
-            pipe.write_all(account.0.as_bytes())?;
+            pipe.write_all(account.0.expose_number().as_bytes())?;
             pipe.flush()?;
         }
         Ok(())
@@ -359,7 +360,8 @@ impl Account {
 pub(crate) mod tests {
     use super::*;
     use crate::device::tests::StateDir;
-    use serde_json::{Value, json};
+    use dexgram_core::Request;
+    use serde_json::json;
     use std::cell::RefCell;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -372,12 +374,10 @@ pub(crate) mod tests {
     pub(crate) struct Mock(pub(crate) RefCell<Vec<String>>);
 
     impl Transport for Mock {
-        fn send(
-            &self,
-            path: &str,
-            bearer: Option<&str>,
-            body: Option<Value>,
-        ) -> Result<Zeroizing<Vec<u8>>> {
+        fn send(&self, request: &Request<'_>) -> Result<(u16, impl Read)> {
+            let path = request.path();
+            let bearer = request.bearer();
+            let body = request.body().map(serde_json::to_value).transpose()?;
             self.0.borrow_mut().push(path.into());
             let response = match path {
                 "/v1/auth/account-id" => {
@@ -393,7 +393,7 @@ pub(crate) mod tests {
                 }
                 _ => panic!("Login must never create a device or a tunnel"),
             };
-            Ok(Zeroizing::new(serde_json::to_vec(&response)?))
+            Ok((200, std::io::Cursor::new(serde_json::to_vec(&response)?)))
         }
     }
 
@@ -441,7 +441,14 @@ esac
                 let text = fs::read_to_string(config(&state)).unwrap();
                 assert!(!text.contains("://") && !text.contains("origin"));
                 assert_eq!(text.contains("api_id"), origin != DEFAULT_ORIGIN);
-                assert_eq!(load(base, origin, &tool).unwrap().unwrap().0.as_str(), ID);
+                assert_eq!(
+                    load(base, origin, &tool)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .expose_number(),
+                    ID
+                );
                 for other in [DEFAULT_ORIGIN, ORIGIN, "https://different.invalid"] {
                     if other != origin {
                         assert!(load(base, other, &tool).is_err());
@@ -468,11 +475,25 @@ esac
                 fs::write(&path, &legacy).unwrap();
                 assert!(load(base, "https://different.invalid", &tool).is_err());
                 assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
-                assert_eq!(load(base, origin, &tool).unwrap().unwrap().0.as_str(), ID);
+                assert_eq!(
+                    load(base, origin, &tool)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .expose_number(),
+                    ID
+                );
                 assert_eq!(fs::read_to_string(&path).unwrap(), clean);
                 let info = fs::metadata(&path).unwrap();
                 assert_eq!(info.mode() & 0o777, 0o600);
-                assert_eq!(load(base, origin, &tool).unwrap().unwrap().0.as_str(), ID);
+                assert_eq!(
+                    load(base, origin, &tool)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .expose_number(),
+                    ID
+                );
                 assert_eq!(fs::metadata(&path).unwrap().ino(), info.ino());
             }
         }
@@ -519,7 +540,10 @@ esac
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         for _ in 0..2 {
-            assert_eq!(load(base, ORIGIN, tool).unwrap().unwrap().0.as_str(), ID);
+            assert_eq!(
+                load(base, ORIGIN, tool).unwrap().unwrap().0.expose_number(),
+                ID
+            );
         }
         let device = state.load().unwrap();
         assert!(forget(base, tool).unwrap());
@@ -558,7 +582,14 @@ esac
                 .count(),
             1
         );
-        assert_eq!(load(base, ORIGIN, &tool).unwrap().unwrap().0.as_str(), ID);
+        assert_eq!(
+            load(base, ORIGIN, &tool)
+                .unwrap()
+                .unwrap()
+                .0
+                .expose_number(),
+            ID
+        );
         assert!(forget(base, &tool).unwrap());
         assert!(!base.join(key).exists());
         assert!(
@@ -592,7 +623,14 @@ esac
             .is_err()
         );
         assert_eq!(fs::read_to_string(config(&state)).unwrap(), text);
-        assert_eq!(load(base, ORIGIN, &tool).unwrap().unwrap().0.as_str(), ID);
+        assert_eq!(
+            load(base, ORIGIN, &tool)
+                .unwrap()
+                .unwrap()
+                .0
+                .expose_number(),
+            ID
+        );
     }
 
     #[test]
@@ -679,7 +717,14 @@ esac
         )
         .unwrap();
         assert!(!base.join(key).exists());
-        assert_eq!(load(base, ORIGIN, &tool).unwrap().unwrap().0.as_str(), BAD);
+        assert_eq!(
+            load(base, ORIGIN, &tool)
+                .unwrap()
+                .unwrap()
+                .0
+                .expose_number(),
+            BAD
+        );
     }
 
     #[test]

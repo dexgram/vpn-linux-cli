@@ -3,7 +3,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroize;
 
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +13,8 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.country.is_none() && self.city.is_none() && self.server.is_none()
     }
 
@@ -73,7 +73,9 @@ pub struct Server {
     pub premium_only: bool,
 }
 
-pub(crate) fn valid_domain(domain: &str) -> bool {
+/// Check the DNS label and hostname limits used by the catalog.
+#[must_use]
+pub fn valid_domain(domain: &str) -> bool {
     domain.len() <= 253
         && domain.split('.').all(|label| {
             (1..=63).contains(&label.len())
@@ -85,7 +87,9 @@ pub(crate) fn valid_domain(domain: &str) -> bool {
         })
 }
 
-pub(crate) fn valid_country(country: &str) -> bool {
+/// Country filters accept two ASCII letters in either case.
+#[must_use]
+pub fn valid_country(country: &str) -> bool {
     country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic())
 }
 
@@ -97,7 +101,8 @@ impl Server {
             && self.load_rate <= 100
     }
 
-    pub(crate) fn sockets(&self, ipv4_only: bool) -> impl Iterator<Item = SocketAddr> {
+    /// Return the gateway addresses in connection order.
+    pub fn sockets(&self, ipv4_only: bool) -> impl Iterator<Item = SocketAddr> {
         let v6 = self
             .ipv6
             .as_deref()
@@ -109,6 +114,7 @@ impl Server {
             .map(|ip| SocketAddr::new(ip, 443))
     }
 
+    #[must_use]
     pub fn addresses(&self, ipv4_only: bool) -> Vec<String> {
         self.sockets(ipv4_only)
             .map(|addr| addr.to_string())
@@ -117,11 +123,21 @@ impl Server {
 }
 
 /// Server records only. Authentication, device and tunnel credentials are
-/// never part of the catalog shared with the local CLI.
+/// never part of a shared catalog snapshot.
 #[derive(Serialize)]
 pub struct Catalog(Vec<Server>);
 
-const NO_MATCH: &str = "No matching servers. Run dexgram-vpn list to see available servers.";
+/// No usable server survived validation and filtering.
+#[derive(Debug)]
+pub struct NoMatchingServers;
+
+impl std::fmt::Display for NoMatchingServers {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("No matching servers.")
+    }
+}
+
+impl std::error::Error for NoMatchingServers {}
 
 impl Catalog {
     pub(crate) fn parse(rows: Vec<Value>, selection: &Selection) -> Result<Self> {
@@ -132,7 +148,7 @@ impl Catalog {
             .filter_map(|row| serde_json::from_value::<Server>(row).ok())
             .filter(|s| s.valid() && matches(s))
             .collect();
-        ensure!(!servers.is_empty(), NO_MATCH);
+        ensure!(!servers.is_empty(), NoMatchingServers);
         servers.sort_unstable_by(|a, b| {
             a.load_rate
                 .cmp(&b.load_rate)
@@ -160,7 +176,7 @@ impl Catalog {
         selection.validate()?;
         let matches = selection.predicate();
         let mut servers = self.0.iter().filter(move |s| matches(s)).peekable();
-        ensure!(servers.peek().is_some(), NO_MATCH);
+        ensure!(servers.peek().is_some(), NoMatchingServers);
         Ok(servers)
     }
 
@@ -180,6 +196,7 @@ impl Catalog {
         Ok(Self(self.candidates(selection)?.cloned().collect()))
     }
 
+    #[must_use]
     pub fn into_servers(self) -> Vec<Server> {
         self.0
     }
@@ -200,32 +217,6 @@ impl Catalog {
                 && s.ipv4 != first.ipv4
         });
         Ok((first.clone(), next.cloned()))
-    }
-}
-
-// Only the VPN username and password are used for TrustTunnel authentication.
-#[derive(Deserialize)]
-pub struct Credentials {
-    pub username: String,
-    pub password: String,
-}
-
-impl Credentials {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            [&self.username, &self.password]
-                .iter()
-                .all(|s| !s.is_empty() && !s.chars().any(char::is_control)),
-            "Missing or invalid VPN credentials."
-        );
-        Ok(())
-    }
-}
-
-impl Drop for Credentials {
-    fn drop(&mut self) {
-        self.username.zeroize();
-        self.password.zeroize();
     }
 }
 

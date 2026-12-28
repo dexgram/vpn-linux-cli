@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use dexgram_vpn::{Catalog, Selection};
+use dexgram_core::{Catalog, Selection};
 use rustix::{net::sockopt::get_socket_peercred, process::geteuid};
 
 const STATUS: u8 = b'S';
@@ -217,7 +217,7 @@ fn serve(
                     let result = handler(selection, action[0] == SWITCH_TUN);
                     let message = match result {
                         Ok(()) => ACCEPTED.to_owned(),
-                        Err(error) => error.to_string(),
+                        Err(error) => format!("{error}{}", crate::cli::server_list_hint(&error)),
                     };
                     if let Err(error) = stream.write_all(message.as_bytes()) {
                         eprintln!("Warning — cannot deliver the switch response. {error}");

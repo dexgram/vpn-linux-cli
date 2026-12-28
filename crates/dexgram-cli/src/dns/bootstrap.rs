@@ -5,10 +5,10 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, Result, bail, ensure};
+use dexgram_core::valid_domain;
 use reqwest::blocking::Client;
 
 use crate::api::http_builder;
-use crate::catalog::valid_domain;
 use crate::firewall::Protection;
 
 const RESOLVER: &str = "unfiltered.adguard-dns.com";

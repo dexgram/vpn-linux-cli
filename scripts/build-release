@@ -49,7 +49,8 @@ trap 'rm -rf -- "$work"' EXIT
 archive=dexgram-vpn-nixos.tar.gz
 git archive --prefix="dexgram-vpn-$version/" "$commit" -- \
     Cargo.toml Cargo.lock LICENSE README.md default.nix nixos-module.nix \
-    shell.nix trusttunnel.nix 'src/*.rs' 'tests/*.rs' 'tests/*.nix' \
+    shell.nix trusttunnel.nix 'crates/*/Cargo.toml' 'crates/*/src/*.rs' \
+    'crates/*/tests/*.rs' 'tests/*.nix' \
     examples/config.toml.example 'systemd/*.service' | gzip -n >"$work/$archive"
 assets=("$archive")
 

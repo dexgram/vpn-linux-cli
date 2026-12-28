@@ -18,9 +18,9 @@ use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
 use cli::{Action, Cli};
+use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
-    Account, Catalog, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, Selection,
-    ServiceConfig, Storage,
+    Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ServiceConfig, Storage,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -568,7 +568,7 @@ fn main() -> ExitCode {
         // A disconnect during startup must not trigger Restart=on-failure.
         Err(error) if service && error.is::<dexgram_vpn::StopRequested>() => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error — {error:#}");
+            eprintln!("Error — {error:#}{}", cli::server_list_hint(&error));
             if error.is::<systemd::ConfigError>() {
                 ExitCode::from(78)
             } else if service && error.is::<dexgram_vpn::AccountRejected>() {

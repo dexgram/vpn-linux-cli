@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use dexgram_vpn::{Account, Server, ServiceConfig};
+use dexgram_core::{NoMatchingServers, Selection, Server, valid_country};
+use dexgram_vpn::{Account, ServiceConfig};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -225,7 +226,7 @@ pub struct Tunnel {
 }
 
 fn country_code(value: &str) -> Result<String, &'static str> {
-    if value.len() == 2 && value.bytes().all(|c| c.is_ascii_alphabetic()) {
+    if valid_country(value) {
         Ok(value.to_ascii_uppercase())
     } else {
         Err("the country code must contain two letters")
@@ -260,8 +261,8 @@ pub fn account_id(from_stdin: bool) -> Result<Account> {
 }
 
 impl Filters {
-    fn resolve(self) -> Result<dexgram_vpn::Selection> {
-        let selection = dexgram_vpn::Selection {
+    fn resolve(self) -> Result<Selection> {
+        let selection = Selection {
             country: self.country,
             city: self.city,
             server: self.server,
@@ -272,14 +273,14 @@ impl Filters {
 }
 
 impl CountrySelection {
-    pub fn resolve(mut self) -> Result<dexgram_vpn::Selection> {
+    pub fn resolve(mut self) -> Result<Selection> {
         self.filters.country = self.code.or(self.filters.country);
         self.filters.resolve()
     }
 }
 
 impl Destination {
-    pub fn resolve(self) -> Result<dexgram_vpn::Selection> {
+    pub fn resolve(self) -> Result<Selection> {
         let Self { words, mut filters } = self;
         if words.is_empty() {
             return filters.resolve();
@@ -299,6 +300,14 @@ impl Destination {
             filters.city = Some(value);
         }
         filters.resolve()
+    }
+}
+
+pub fn server_list_hint(error: &anyhow::Error) -> &'static str {
+    if error.is::<NoMatchingServers>() {
+        " Run dexgram-vpn list to see available servers."
+    } else {
+        ""
     }
 }
 
@@ -325,6 +334,20 @@ pub fn display(servers: &[Server]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_missing_match_suggests_listing_servers() {
+        let error = dexgram_core::Catalog::from_snapshot(b"[]").err().unwrap();
+        assert_eq!(
+            format!("{error}{}", server_list_hint(&error)),
+            "No matching servers. Run dexgram-vpn list to see available servers."
+        );
+        assert!(server_list_hint(&error.context("Switch failed")).contains("dexgram-vpn list"));
+        let malformed = dexgram_core::Catalog::from_snapshot(b"not JSON")
+            .err()
+            .unwrap();
+        assert_eq!(server_list_hint(&malformed), "");
+    }
+
     fn parse_connect(args: &[&str]) -> Connect {
         let command = Cli::try_parse_from(
             ["dexgram-vpn", "connect"]
@@ -338,7 +361,7 @@ mod tests {
         connect
     }
 
-    fn connect_selection(args: &[&str]) -> dexgram_vpn::Selection {
+    fn connect_selection(args: &[&str]) -> Selection {
         parse_connect(args).destination.resolve().unwrap()
     }
 

@@ -300,7 +300,7 @@ network namespace and refuses to change a populated one. It uses no account,
 real uplink, TUN device or persistent profile.
 
 ```sh
-nix-shell --run 'cargo test --locked --features netns-test --lib firewall::netns::isolated_firewall -- --exact --ignored --nocapture'
+nix-shell --run 'cargo test --locked -p dexgram-cli --features netns-test --lib firewall::netns::isolated_firewall -- --exact --ignored --nocapture'
 ```
 
 On other distributions run the same Cargo command with the prerequisites

@@ -36,15 +36,27 @@ secrets out of conversations and examples.
 
 ### Where to look
 
-| Topic | Start in `src/` | Shortcut to avoid |
-|---|---|---|
-| [Destinations](#arguments-and-server-selection) | `cli.rs`, `catalog.rs`, `main.rs` | Hardcoding an exception for one city. |
-| [Types and ownership](#rust-style-and-readability) | `lib.rs`, `config.rs` | Cloning a collection to get past the borrow checker. |
-| [Errors](#error-handling) | `api.rs`, `diagnostic.rs` | Turning an error into an empty result. |
-| [Accounts and profiles](#accounts-and-profiles) | `profile.rs`, `private.rs`, `service.rs` | Treating an unreadable file as missing. |
-| [Networking](#tunnels-dns-and-the-firewall) | `tunnel.rs`, `dns/`, `firewall/` | Reporting a connection as soon as the process starts. |
-| [Shutdown and cleanup](#processes-threads-and-cleanup) | `control.rs`, `systemd.rs`, `tunnel.rs` | Cleaning up only on success. |
-| [Maintenance](#repository-maintenance) | Both binaries and the library | Suppressing warnings or deleting code without checking build configurations. |
+The [workspace](../README.md#rust-workspace) separates the shared library
+in [`crates/dexgram-core`](../crates/dexgram-core) from the Linux client in
+[`crates/dexgram-cli`](../crates/dexgram-cli). Paths in the table are relative
+to the corresponding crate's `src/` directory.
+
+| Topic | Shared core | Linux CLI | Shortcut to avoid |
+|---|---|---|---|
+| [Destinations](#arguments-and-server-selection) | `catalog.rs` | `cli.rs`, `main.rs` | Hardcoding an exception for one city. |
+| [Types and ownership](#rust-style-and-readability) | `lib.rs` | `config.rs` | Cloning a collection to get past the borrow checker. |
+| [Errors](#error-handling) | `api.rs` | `api.rs`, `diagnostic.rs` | Turning an error into an empty result. |
+| [Accounts and profiles](#accounts-and-profiles) | `lib.rs`, `api.rs` | `profile.rs`, `private.rs`, `service.rs` | Treating an unreadable file as missing. |
+| [Networking](#tunnels-dns-and-the-firewall) | `api.rs` | `tunnel.rs`, `dns/`, `firewall/` | Reporting a connection as soon as the process starts. |
+| [Shutdown and cleanup](#processes-threads-and-cleanup) | `Session` in `api.rs` | `control.rs`, `systemd.rs`, `tunnel.rs` | Cleaning up only on success. |
+| [Maintenance](#repository-maintenance) | Library and tests | Both binaries, library and tests | Suppressing warnings or deleting code without checking build configurations. |
+
+Keep `dexgram-core` portable. The core owns the API contract, account and
+device validation, and server selection. The host implements `Transport`,
+supplies the device ID and decides how to present errors. Keep command
+syntax, environment variables, storage paths, OS APIs and privileged
+operations in the client. A change to a shared rule belongs in the core
+with a test that can run independently of the Linux packages.
 
 ## Forbidden practices
 
@@ -73,7 +85,7 @@ uses of some of the same Rust constructs.
 
 Suppose a caller needs the exact spelling of a domain as it appears in
 the catalog. The two examples below isolate that lookup. In the client,
-reuse the matching logic in `src/catalog.rs`.
+reuse the matching logic in `crates/dexgram-core/src/catalog.rs`.
 
 **Reject this implementation.** The name hides the purpose. The signature
 requires two specific container types. Each comparison allocates two
@@ -136,7 +148,7 @@ let enabled = state.preference()?.unwrap_or(default.lockdown);
 ```
 
 Startup and shutdown also have to preserve protection on failure. Follow
-the ordering in `src/firewall/mod.rs` when handling those failures.
+the ordering in `crates/dexgram-cli/src/firewall/mod.rs` on both paths.
 
 ### Bypassing Rust's guarantees
 
@@ -281,10 +293,11 @@ and dependency updates so reviewers can assess each on its own.
 
 ## Arguments and server selection
 
-`src/cli.rs` parses arguments. `src/catalog.rs` defines valid filters and
-finds matching servers. `src/main.rs` chooses a profile and either starts
-a connection or sends the selection to a running tunnel. Apply the same
-validation rules on both paths.
+`crates/dexgram-cli/src/cli.rs` parses arguments. The core defines valid
+filters and finds matching servers in `crates/dexgram-core/src/catalog.rs`.
+The CLI chooses a profile in `crates/dexgram-cli/src/main.rs` and either
+starts a connection or sends the selection to a running tunnel. Apply the
+same validation rules on both paths.
 
 | Command after `dexgram-vpn` | Expected behavior |
 |---|---|
@@ -397,8 +410,9 @@ the same allocation for every server in a catalog warrants a closer look.
 
 When choosing a profile automatically as root, distinguish a missing system
 profile from an unreadable file or a dangling symlink. Only a missing profile
-allows the client to fall back to the personal profile. In `src/main.rs`,
-we inspect the path without following symlinks.
+allows the client to fall back to the personal profile.
+In `crates/dexgram-cli/src/main.rs`, we inspect the path without following
+symlinks.
 
 ```rust
 fn system_profile_exists(path: &Path) -> Result<bool> {
@@ -447,8 +461,8 @@ step fails.
   their API origin.
 - Respect the privilege boundaries between a regular user, the original
   caller under `sudo`, and the system service. Keep the ownership,
-  permission, and link checks in `src/private.rs`. Verify the identity of
-  the Unix socket peer before accepting a command.
+  permission, and link checks in `crates/dexgram-cli/src/private.rs`.
+  Verify the identity of the Unix socket peer before accepting a command.
 - Protect profile reads and replacements against concurrent writes. If you
   detect an intervening edit, preserve it. Once a rename succeeds, the new
   profile is visible. If syncing the directory then fails, deleting the
@@ -515,9 +529,10 @@ step fails.
 
 For `check --server vpn.example.org:443`, checking that the command fails
 would miss a regression. A missing engine would also cause the command to
-fail. In `tests/cli.rs`, we deliberately supply a nonexistent engine path
-and assert **both the exit code and the domain error**. This tells us
-that the client validates the domain before looking for the engine.
+fail. In `crates/dexgram-cli/tests/cli.rs`, we deliberately supply a
+nonexistent engine path and assert **both the exit code and the domain
+error**. This tells us that the client validates the domain before looking
+for the engine.
 
 - Test a rule in its module and its observable effects in an integration
   test when each catches a different failure. Check what must *not* happen
@@ -535,9 +550,9 @@ that the client validates the domain before looking for the engine.
 
 ## Checks
 
-Run commands from the repository root. Start with the tests closest to
-your change. For a change to `connect`, try
-`cargo test --locked --workspace connect` before running the full suite.
+Run commands from the repository root. Test the core independently with
+`cargo test --locked -p dexgram-core`. For changes to `connect`, try
+`cargo test --locked -p dexgram-cli connect` before running the full suite.
 
 ```sh
 cargo fmt --all -- --check
@@ -551,6 +566,20 @@ cargo build --locked --workspace --release
 ```
 
 ### Additional checks
+
+For changes to the portable API, check the core and its tests against
+the Windows and macOS targets you have installed.
+
+```sh
+cargo check --locked -p dexgram-core --all-targets --target x86_64-pc-windows-gnu
+cargo check --locked -p dexgram-core --all-targets --target x86_64-pc-windows-msvc
+cargo check --locked -p dexgram-core --all-targets --target aarch64-pc-windows-msvc
+cargo check --locked -p dexgram-core --all-targets --target x86_64-apple-darwin
+cargo check --locked -p dexgram-core --all-targets --target aarch64-apple-darwin
+```
+
+These checks cover compilation only. Test platform behavior on the
+target system when a native client is available.
 
 | When | What to run |
 |---|---|

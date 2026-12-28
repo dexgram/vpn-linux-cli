@@ -4,13 +4,12 @@ use std::cmp::Reverse;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use dexgram_core::{Transport, valid_country};
 use rustix::process::geteuid;
 use serde::Deserialize;
 use toml::Spanned;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::api::{Session, Transport};
-use crate::catalog::valid_country;
 use crate::private::{MAX_PROFILE, PrivateDir};
 use crate::{Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, Selection};
 
@@ -303,7 +302,7 @@ fn save_system(
     caller_device: impl FnOnce() -> Result<Option<DeviceFingerprint>>,
 ) -> Result<()> {
     // Validate without requesting a VPN token or touching either profile.
-    drop(Session::login(api, &account.0)?);
+    drop(account.login(api)?);
     let (dir, name) = directory(path, true)?;
     let dir = dir.lock()?;
     let current = dir.read(name, MAX_PROFILE)?;
@@ -371,7 +370,11 @@ fn update_profile(
             &code.to_ascii_uppercase(),
         );
     }
-    set("account_id", fields.account_id.as_ref(), &account.0);
+    set(
+        "account_id",
+        fields.account_id.as_ref(),
+        account.0.expose_number(),
+    );
     // Work backwards so earlier byte offsets remain valid after each edit.
     edits.sort_by_key(|(range, _)| Reverse(range.start));
     for (range, replacement) in edits {
@@ -394,7 +397,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-    const EXAMPLE: &str = include_str!("../examples/config.toml.example");
+    const EXAMPLE: &str = include_str!("../../../examples/config.toml.example");
     const ACCOUNT: &str = "0123456789012345";
 
     fn country(code: &str) -> Selection {
@@ -428,7 +431,7 @@ mod tests {
                 &path,
                 &selection,
                 |current| {
-                    assert_eq!(*current.account.0, ACCOUNT);
+                    assert_eq!(current.account.0.expose_number(), ACCOUNT);
                     Ok(())
                 },
                 || {
@@ -609,7 +612,7 @@ mod tests {
         login(ACCOUNT).unwrap();
         assert_eq!(*api.0.borrow(), ["/v1/auth/account-id", "/v1/auth/logout"]);
         let config = ServiceConfig::load(&path).unwrap();
-        assert_eq!(*config.account.0, ACCOUNT);
+        assert_eq!(config.account.0.expose_number(), ACCOUNT);
         assert!(config.mode == Mode::Tun && config.selection.country.is_none());
         assert!(config.killswitch.enabled && !config.killswitch.lockdown);
         assert!(config.dns.upstreams.is_empty());
@@ -731,7 +734,7 @@ mod tests {
         assert!(ServiceConfig::parse(EXAMPLE).is_err());
         let text = EXAMPLE.replace("REPLACE_WITH_16_DIGITS", ACCOUNT);
         let config = ServiceConfig::parse(&text).unwrap();
-        assert_eq!(config.account.0.as_str(), ACCOUNT);
+        assert_eq!(config.account.0.expose_number(), ACCOUNT);
         assert!(config.mode == Mode::Tun);
         assert_eq!(config.selection.country.as_deref(), Some("FR"));
         assert!(!config.ipv4_only);

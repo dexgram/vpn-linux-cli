@@ -5,7 +5,7 @@
 let
   client = (import ../default.nix { inherit pkgs; }).overrideAttrs (old: {
     postInstall = old.postInstall + ''
-      cargo test --locked --offline --release --lib --bin dexgram-vpn --features netns-test \
+      cargo test --locked --offline --release -p dexgram-cli --lib --bin dexgram-vpn --features netns-test \
         --no-run --message-format json | ${pkgs.jq}/bin/jq -r \
         'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
          | [.target.kind[0], .executable] | @tsv' |

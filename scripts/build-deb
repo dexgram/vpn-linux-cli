@@ -61,13 +61,13 @@ cp packaging/debian/{control,changelog} "$work/debian/"
 
 # Do not embed Nix store overrides or pick up a cross-compiled binary.
 unset DEXGRAM_NFT DEXGRAM_IP DEXGRAM_SYSTEMCTL DEXGRAM_LOGINCTL CARGO_BUILD_TARGET
-cargo test --locked --target-dir target
+cargo test --locked --workspace --target-dir target
 
 if [[ $bundled == yes ]]; then
     ./scripts/fetch-engine
     engine=target/libexec/dexgram-vpn
     TRUSTTUNNEL_TEST_CLIENT="$PWD/$engine/trusttunnel_client" \
-        cargo test --locked --target-dir target --lib tunnel::tests::official_client_parses_memory_file -- --exact --ignored
+        cargo test --locked -p dexgram-cli --target-dir target --lib tunnel::tests::official_client_parses_memory_file -- --exact --ignored
     install -Dm755 "$engine/trusttunnel_client" "$root/usr/libexec/dexgram-vpn/trusttunnel_client"
     install -m644 "$engine/LICENSE" "$doc/TrustTunnel-LICENSE"
     description='The official TrustTunnel client is included.'
@@ -87,7 +87,7 @@ flags=${RUSTFLAGS:-}
 flags=${CARGO_ENCODED_RUSTFLAGS-${flags// /$'\x1f'}}
 flags+="${flags:+$'\x1f'}--remap-path-prefix=$(pwd -P)=/usr/src/dexgram-vpn"
 flags+=$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/share/cargo"
-CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked --release --target-dir target --bins
+CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked -p dexgram-cli --release --target-dir target --bins
 cli=target/release/dexgram-vpn
 if [[ $("$cli" --version) != "dexgram-vpn $upstream" ]]; then
     echo "Update packaging/debian/changelog to match Cargo.toml." >&2
