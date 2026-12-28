@@ -165,9 +165,8 @@ fn run(args: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Action::Status | Action::Disconnect => {
-            show_status(matches!(args.action, Action::Disconnect))
-        }
+        Action::Status => control::status().map(show_status),
+        Action::Disconnect => control::disconnect().map(show_status),
         Action::Service {
             config,
             check_config,
@@ -214,10 +213,10 @@ fn personal_login(file: bool, from_stdin: bool) -> Result<()> {
     Ok(())
 }
 
-fn show_status(disconnect: bool) -> Result<()> {
-    if let Some(message) = control::request(disconnect)? {
+fn show_status(message: Option<String>) {
+    if let Some(message) = message {
         println!("{message}");
-        return Ok(());
+        return;
     }
     println!("Disconnected.");
     if geteuid().is_root() {
@@ -229,7 +228,6 @@ fn show_status(disconnect: bool) -> Result<()> {
             Err(error) => eprintln!("Warning — cannot confirm the firewall status. {error:#}"),
         }
     }
-    Ok(())
 }
 
 fn service(config: std::path::PathBuf, check_config: bool, from_stdin: bool) -> Result<()> {

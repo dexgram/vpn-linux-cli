@@ -116,7 +116,7 @@ pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
             previous.set(state);
             if state != State::Active {
                 ensure!(
-                    crate::control::request(false)?.is_none(),
+                    crate::control::status()?.is_none(),
                     "A foreground VPN is running as root. Stop it before starting the service."
                 );
             } else if switching {
@@ -145,7 +145,7 @@ pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
             run(program, &[action]).map(drop)
         },
     )?;
-    match crate::control::request(false) {
+    match crate::control::status() {
         Ok(Some(status)) => println!("{status}"),
         Ok(None) | Err(_) => eprintln!(
             "systemctl completed, but the VPN status is unavailable. Check 'sudo dexgram-vpn status'."
