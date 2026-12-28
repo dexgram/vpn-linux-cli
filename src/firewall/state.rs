@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::process::geteuid;
 
-use crate::private::PrivateDir;
+use crate::private::{LockedDir, PrivateDir};
 
 const LOCKDOWN: &str = "lockdown";
 
@@ -19,7 +19,7 @@ pub(super) fn root() -> Result<()> {
 }
 
 pub(super) struct State {
-    persistent: PrivateDir,
+    persistent: LockedDir,
     runtime: PathBuf,
 }
 
@@ -30,10 +30,8 @@ impl State {
     }
 
     pub(super) fn open(base: &Path, runtime: &Path) -> Result<Self> {
-        let dir = directory(base)?;
-        dir.lock()?;
         Ok(Self {
-            persistent: dir,
+            persistent: directory(base)?.lock()?,
             runtime: runtime.to_owned(),
         })
     }
@@ -62,7 +60,7 @@ impl State {
         Ok(())
     }
 
-    pub fn lease(&self) -> Result<Option<PrivateDir>> {
+    pub fn lease(&self) -> Result<Option<LockedDir>> {
         try_lease(&self.runtime)
     }
 }
@@ -71,9 +69,8 @@ fn directory(base: &Path) -> Result<PrivateDir> {
     PrivateDir::open(base, true)?.context("Cannot open the private firewall directory.")
 }
 
-fn try_lease(base: &Path) -> Result<Option<PrivateDir>> {
-    let lease = directory(base)?;
-    Ok(lease.try_lock()?.then_some(lease))
+fn try_lease(base: &Path) -> Result<Option<LockedDir>> {
+    directory(base)?.try_lock()
 }
 
 #[cfg(test)]

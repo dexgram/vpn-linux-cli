@@ -203,7 +203,7 @@ fn apply_destination(
 ) -> Result<()> {
     destination.validate()?;
     let (dir, name) = directory(path, false)?;
-    dir.lock()?;
+    let dir = dir.lock()?;
     let read = || {
         dir.read(name, MAX_PROFILE)?
             .with_context(|| missing(path, "file"))
@@ -289,7 +289,7 @@ fn save_system(
     // Validate without requesting a VPN token or touching either profile.
     drop(Session::login(api, &account.0)?);
     let (dir, name) = directory(path, true)?;
-    dir.lock()?;
+    let dir = dir.lock()?;
     let current = dir.read(name, MAX_PROFILE)?;
     let replace = current.is_some();
     let mut text = current.unwrap_or_default();

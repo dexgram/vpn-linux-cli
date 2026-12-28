@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::{StopRequested, private::PrivateDir};
+use crate::{StopRequested, private::LockedDir};
 pub(crate) use interface::preflight as check_interface;
 use linux::{Firewall, Nft, Runner, Snapshot};
 pub(crate) use policy::INTERFACE;
@@ -114,26 +114,27 @@ pub fn lockdown(default: KillSwitch) -> Result<bool> {
 /// Persist a machine-wide override. None restores the system profile's value.
 /// Never tear down a live session's policy, even when switching lockdown off.
 pub fn set_lockdown(default: KillSwitch, preference: Option<bool>) -> Result<bool> {
-    let state = State::lock()?;
-    let nft = if let Some(_idle) = state.lease()? {
+    update_lockdown(State::lock()?, default, preference, |idle| {
+        if !idle {
+            return firewall();
+        }
         if !preference.unwrap_or(default.lockdown) {
             interface::ensure_free()?;
         }
-        idle_firewall()?
-    } else {
-        firewall()?
-    };
-    update_lockdown(state, nft, default, preference)
+        idle_firewall()
+    })
 }
 
-fn update_lockdown(
+fn update_lockdown<R: Runner>(
     state: State,
-    nft: Firewall<impl Runner>,
     default: KillSwitch,
     preference: Option<bool>,
+    open_firewall: impl FnOnce(bool) -> Result<Firewall<R>>,
 ) -> Result<bool> {
     let enabled = preference.unwrap_or(default.lockdown);
+    // Keep a single lease through the idle checks and the policy change.
     let lease = state.lease()?;
+    let nft = open_firewall(lease.is_some())?;
     if enabled {
         ensure!(
             default.enabled,
@@ -206,7 +207,7 @@ pub(crate) struct Protection<R = Nft> {
     server: Vec<SocketAddr>,
     exclusions: Option<exclude::Exclusions>,
     // Drop the routing rules before releasing the runtime directory lock.
-    lease: PrivateDir,
+    lease: LockedDir,
 }
 
 impl<R: Runner> Protection<R> {

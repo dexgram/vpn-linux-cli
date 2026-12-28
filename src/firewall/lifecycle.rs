@@ -50,9 +50,9 @@ impl Host {
     fn set(&self, value: bool) {
         update_lockdown(
             self.lock().unwrap(),
-            Firewall(self),
             KillSwitch::default(),
             Some(value),
+            |_| Ok(Firewall(self)),
         )
         .unwrap();
     }
@@ -150,6 +150,37 @@ fn lockdown_changes_never_remove_live_rules_and_apply_on_clean_stop() {
     assert_eq!(host.phase().as_deref(), Some("blocked"));
     host.set(false);
     assert!(host.phase().is_none());
+}
+
+#[test]
+fn enabling_lockdown_rejects_an_actual_unprotected_session_until_it_stops() {
+    let host = Host::new();
+    let stop = AtomicBool::new(false);
+    tun_session(
+        KillSwitch {
+            enabled: false,
+            ..KillSwitch::default()
+        },
+        &stop,
+        &stop,
+        || host.lock(),
+        || Ok(Firewall(&host)),
+        |guard| {
+            assert!(guard.is_none());
+            let err = update_lockdown(host.lock()?, KillSwitch::default(), Some(true), |idle| {
+                assert!(!idle);
+                Ok(Firewall(&host))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("The active TUN is not protected"));
+            assert_eq!(host.lock()?.preference()?, None);
+            assert!(host.phase().is_none());
+            Ok(())
+        },
+    )
+    .unwrap();
+    host.set(true);
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
 }
 
 #[test]

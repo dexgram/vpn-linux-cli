@@ -11,13 +11,35 @@ use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, RenameFlags, flock, open, openat, renameat_with,
     unlinkat,
 };
-use rustix::io::Errno;
+use rustix::io::{Errno, retry_on_intr};
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
 
 const NO_LINK: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);
 
 pub(crate) struct PrivateDir(File);
+
+#[must_use = "keep the directory lock for the entire protected operation"]
+pub(crate) struct LockedDir {
+    dir: PrivateDir,
+}
+
+impl std::ops::Deref for LockedDir {
+    type Target = PrivateDir;
+
+    fn deref(&self) -> &PrivateDir {
+        &self.dir
+    }
+}
+
+impl Drop for LockedDir {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a copy until exec, even with CLOEXEC.
+        // Explicitly unlock this open file description before closing our
+        // descriptor so a finished TUN cannot be mistaken for a live one.
+        let _ = retry_on_intr(|| flock(&self.dir.0, FlockOperation::Unlock));
+    }
+}
 
 impl PrivateDir {
     pub fn open(base: &Path, create: bool) -> Result<Option<Self>> {
@@ -53,14 +75,15 @@ impl PrivateDir {
         Ok(Some(Self(dir)))
     }
 
-    pub fn lock(&self) -> Result<()> {
-        flock(&self.0, FlockOperation::LockExclusive).context("Cannot lock the directory.")
+    pub fn lock(self) -> Result<LockedDir> {
+        flock(&self.0, FlockOperation::LockExclusive).context("Cannot lock the directory.")?;
+        Ok(LockedDir { dir: self })
     }
 
-    pub fn try_lock(&self) -> Result<bool> {
+    pub fn try_lock(self) -> Result<Option<LockedDir>> {
         match flock(&self.0, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(true),
-            Err(Errno::AGAIN) => Ok(false),
+            Ok(()) => Ok(Some(LockedDir { dir: self })),
+            Err(Errno::AGAIN) => Ok(None),
             Err(error) => Err(error).context("Cannot acquire the TUN session lock."),
         }
     }
@@ -138,5 +161,31 @@ impl PrivateDir {
         unlinkat(&self.0, name, AtFlags::empty())?;
         self.0.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::tests::StateDir;
+
+    #[test]
+    fn a_duplicate_descriptor_cannot_keep_a_finished_session_locked() {
+        let temp = StateDir::new();
+        let open = || PrivateDir::open(temp.base(), true).unwrap().unwrap();
+        let owner = open().try_lock().unwrap().unwrap();
+        // Model the copy a concurrent child holds between fork and exec.
+        let inherited = owner.dir.0.try_clone().unwrap();
+        assert!(open().try_lock().unwrap().is_none());
+        drop(owner);
+
+        let next = open()
+            .try_lock()
+            .unwrap()
+            .expect("the previous session ended");
+        drop(inherited);
+        assert!(open().try_lock().unwrap().is_none());
+        drop(next);
+        assert!(open().try_lock().unwrap().is_some());
     }
 }

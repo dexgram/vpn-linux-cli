@@ -179,7 +179,7 @@ fn load(base: &Path, origin: &str, tool: &dyn Fn() -> Command) -> Result<Option<
     else {
         return Ok(None);
     };
-    dir.lock()?;
+    let dir = dir.lock()?;
     let Some(profile) = Profile::read_bound(&dir, origin)? else {
         return Ok(None);
     };
@@ -201,7 +201,7 @@ fn save(
     tool: &dyn Fn() -> Command,
 ) -> Result<()> {
     let dir = PrivateDir::open(base, true)?.context("Configuration directory unavailable.")?;
-    dir.lock()?;
+    let dir = dir.lock()?;
     let old = Profile::read_bound(&dir, origin)?;
     let api_id = api_id(origin);
     let profile = match storage {
@@ -244,7 +244,7 @@ fn forget(base: &Path, tool: &dyn Fn() -> Command) -> Result<bool> {
     let Some(dir) = PrivateDir::open(base, false)? else {
         return Ok(false);
     };
-    dir.lock()?;
+    let dir = dir.lock()?;
     let Some(profile) = Profile::read(&dir)? else {
         return Ok(false);
     };
