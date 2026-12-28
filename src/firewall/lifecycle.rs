@@ -259,3 +259,31 @@ fn corrupt_lockdown_keeps_boot_and_teardown_blocked_without_peers() {
     host.set(false);
     assert!(host.phase().is_none());
 }
+
+#[test]
+fn teardown_blocks_even_if_the_preference_lock_becomes_unavailable() {
+    let host = Host::new();
+    let first = Cell::new(true);
+    let stop = AtomicBool::new(false);
+    let error = tun_session(
+        KillSwitch::default(),
+        &stop,
+        &AtomicBool::new(false),
+        || {
+            ensure!(first.replace(false), "preference lock unavailable");
+            host.lock()
+        },
+        || Ok(Firewall(&host)),
+        |guard| {
+            guard.unwrap().connecting(vec!["192.0.2.3:443".parse()?])?;
+            assert_eq!(host.phase().as_deref(), Some("connecting"));
+            stop.store(true, Ordering::Relaxed);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("preference lock unavailable"));
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    assert!(!host.rules.borrow().as_ref().unwrap().contains("skuid"));
+    assert!(host.lock().unwrap().lease().unwrap().is_some());
+}

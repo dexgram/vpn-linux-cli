@@ -329,10 +329,16 @@ fn tun_session<R: Runner>(
         lease,
     };
     let result = start(Some(&mut protection));
-    // Remove every handshake and interface exception even on a failed
-    // login, interrupted provisioning, crash of the engine, or restart.
-    let state = lock()?;
-    let preference = state.preference();
+    // Hold the state lock through the lease release when available. A failure
+    // to lock must still remove all handshake and interface exceptions.
+    let state;
+    let preference = match lock() {
+        Ok(locked) => {
+            state = locked;
+            state.preference()
+        }
+        Err(error) => Err(error.context("Cannot lock the lockdown preference.")),
+    };
     let release = clean_stop(&result, stop, preserve)
         && matches!(preference, Ok(value) if !value.unwrap_or(settings.lockdown));
     if release {

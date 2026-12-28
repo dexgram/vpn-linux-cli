@@ -1,10 +1,11 @@
 //! nft(8) owns the Netlink encoding and version negotiation. Each update
 //! is one atomic batch. Never flush the host ruleset or edit another table.
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::policy::{OWNER, Phase, Policy, TABLE};
@@ -13,7 +14,7 @@ pub(crate) trait Runner {
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>>;
 }
 
-pub(crate) struct Nft(PathBuf);
+pub(crate) struct Nft(&'static Path);
 
 impl Nft {
     pub fn locate() -> Result<Self> {
@@ -24,13 +25,13 @@ impl Nft {
             .map(Path::new)
             .find(|path| path.is_absolute() && path.is_file())
             .context("Cannot find nft. Install nftables or use the Nix package. TUN protection requires nft.")?;
-        Ok(Self(executable.to_owned()))
+        Ok(Self(executable))
     }
 }
 
 impl Runner for Nft {
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
-        let mut child = Command::new(&self.0)
+        let mut child = Command::new(self.0)
             .env_clear()
             .env("LC_ALL", "C")
             .current_dir("/")
@@ -96,14 +97,15 @@ impl Snapshot {
 }
 
 fn entries(output: &[u8]) -> Result<Vec<Value>> {
-    let mut doc: Value = serde_json::from_slice(output).context("nft must support JSON output.")?;
-    let entries = doc["nftables"]
-        .as_array_mut()
-        .context("Unexpected nft JSON output.")?;
-    Ok(entries
-        .drain(..)
-        .filter(|v| v.get("metainfo").is_none())
-        .collect())
+    #[derive(Deserialize)]
+    struct Output {
+        nftables: Vec<Value>,
+    }
+
+    let Output { mut nftables } = serde_json::from_slice(output)
+        .map_err(|_| anyhow::anyhow!("nft must support JSON output."))?;
+    nftables.retain(|entry| entry.get("metainfo").is_none());
+    Ok(nftables)
 }
 
 pub(super) struct Firewall<R>(pub R);
@@ -135,15 +137,16 @@ impl<R: Runner> Firewall<R> {
 
     pub fn inspect(&self) -> Result<Option<Snapshot>> {
         let tables = entries(&self.0.run(&["-j", "list", "tables"], None)?)?;
-        let exists = tables
-            .iter()
-            .filter_map(|v| v.get("table"))
-            .any(|t| t["family"] == "inet" && t["name"] == "dexgram_vpn");
-        if exists {
-            Ok(Some(self.table()?))
-        } else {
-            Ok(None)
+        let mut exists = false;
+        for entry in tables {
+            let table = &entry["table"];
+            let (Some(family), Some(name)) = (table["family"].as_str(), table["name"].as_str())
+            else {
+                bail!("Unexpected nft table listing.");
+            };
+            exists |= family == "inet" && name == "dexgram_vpn";
         }
+        exists.then(|| self.table()).transpose()
     }
 
     pub fn check(&self, policy: Policy<'_>) -> Result<()> {
@@ -339,6 +342,14 @@ mod tests {
             assert!(script(steps()).apply(blocked()).is_err());
         }
         assert!(entries(b"").is_err());
+        for malformed in [
+            json!({}),
+            json!({"nftables":[null]}),
+            json!({"nftables":[{"table":{}}]}),
+        ] {
+            let nft = script(vec![Step(LIST, None, Some(malformed))]);
+            assert!(nft.inspect().is_err());
+        }
         assert!(entries(br#"{"nftables":false}"#).is_err());
         assert!(
             script(vec![Step(LIST, None, None)])
