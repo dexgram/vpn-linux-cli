@@ -87,8 +87,9 @@ impl Backend {
             .port_or_known_default()
             .context("Missing API port.")?;
         let peers = bootstrap::resolve(guard, host, port, ipv4_only)?;
-        guard.api(&peers)?;
-        let client = http_builder().resolve_to_addrs(host, &peers).build()?;
+        let builder = http_builder().resolve_to_addrs(host, &peers);
+        guard.api(peers)?;
+        let client = builder.build()?;
         Ok(Self {
             origin: self.origin.clone(),
             client,

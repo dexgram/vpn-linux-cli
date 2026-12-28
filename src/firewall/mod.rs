@@ -204,44 +204,45 @@ pub(crate) struct Protection<R = Nft> {
     allow_lan: bool,
     expected: Snapshot,
     checked: Instant,
-    server: Vec<SocketAddr>,
+    peers: Vec<SocketAddr>,
     exclusions: Option<exclude::Exclusions>,
     // Drop the routing rules before releasing the runtime directory lock.
     lease: LockedDir,
 }
 
 impl<R: Runner> Protection<R> {
-    fn install(&mut self, phase: Phase<'_>, peers: &[SocketAddr]) -> Result<()> {
+    fn install(&mut self, phase: Phase<'_>) -> Result<()> {
         self.expected = self.nft.apply(Policy {
             phase,
-            peers,
+            peers: &self.peers,
             allow_lan: self.allow_lan,
         })?;
         self.checked = Instant::now();
         Ok(())
     }
 
-    pub fn bootstrap(&mut self, peers: &[SocketAddr]) -> Result<()> {
-        self.install(Phase::Bootstrap, peers)
+    pub fn bootstrap(&mut self, peers: Vec<SocketAddr>) -> Result<()> {
+        self.peers = peers;
+        self.install(Phase::Bootstrap)
     }
 
-    pub fn api(&mut self, peers: &[SocketAddr]) -> Result<()> {
-        self.install(Phase::Api, peers)
+    pub fn api(&mut self, peers: Vec<SocketAddr>) -> Result<()> {
+        self.peers = peers;
+        self.install(Phase::Api)
     }
 
     pub fn connecting(&mut self, peers: Vec<SocketAddr>) -> Result<()> {
-        self.install(Phase::Connecting, &peers)?;
-        self.server = peers;
-        Ok(())
+        self.peers = peers;
+        self.install(Phase::Connecting)
     }
 
     pub fn link(&mut self, connected: bool, stop: &AtomicBool) -> Result<()> {
         if connected {
             let link = interface::ready(stop)?;
-            self.install(Phase::Connected(&link), &self.server.clone())?;
+            self.install(Phase::Connected(&link))?;
             self.listen_for_exclusions(link)
         } else {
-            self.install(Phase::Connecting, &self.server.clone())?;
+            self.install(Phase::Connecting)?;
             self.exclusions = None;
             Ok(())
         }
@@ -249,7 +250,7 @@ impl<R: Runner> Protection<R> {
 
     pub fn withdraw_exclusions(&mut self) -> Result<()> {
         if self.expected.exclusions() {
-            self.install(Phase::Connecting, &self.server.clone())?;
+            self.install(Phase::Connecting)?;
         }
         self.exclusions = None;
         Ok(())
@@ -264,7 +265,8 @@ impl<R: Runner> Protection<R> {
             self.checked = Instant::now();
             if let Err(error) = self.nft.verify(&self.expected) {
                 // Close exits before waiting for TrustTunnel to shut down.
-                self.install(Phase::Blocked, &[])
+                self.peers.clear();
+                self.install(Phase::Blocked)
                     .context("Cannot restore the changed firewall policy.")?;
                 self.exclusions = None;
                 return Err(error.context("Firewall integrity check failed. Stopping the tunnel."));
@@ -323,7 +325,7 @@ fn tun_session<R: Runner>(
         nft,
         expected,
         allow_lan: settings.allow_lan,
-        server: Vec::new(),
+        peers: Vec::new(),
         exclusions: None,
         checked: Instant::now(),
         lease,

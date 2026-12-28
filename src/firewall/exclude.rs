@@ -299,7 +299,7 @@ impl<R: Runner> Protection<R> {
         let policy = |phase| Policy {
             phase,
             allow_lan: self.allow_lan,
-            peers: &self.server,
+            peers: &self.peers,
         };
         if classes.is_empty() {
             self.expected = self.nft.apply(policy(Phase::Connected(&session.link)))?;

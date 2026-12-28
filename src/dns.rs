@@ -41,9 +41,13 @@ pub fn system_dns_is_lan_only() -> bool {
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
+    const MAX_RESOLV_CONF: usize = 64 * 1024;
     let mut config = String::new();
-    matches!(file.take(65537).read_to_string(&mut config), Ok(..=65536))
-        && only_lan_nameservers(&config)
+    matches!(
+        file.take(MAX_RESOLV_CONF as u64 + 1)
+            .read_to_string(&mut config),
+        Ok(..=MAX_RESOLV_CONF)
+    ) && only_lan_nameservers(&config)
 }
 
 fn only_lan_nameservers(config: &str) -> bool {
@@ -56,7 +60,7 @@ fn only_lan_nameservers(config: &str) -> bool {
         let Some(address) = words.next() else {
             return false;
         };
-        let ip = address.split('%').next().unwrap_or_default();
+        let ip = address.split_once('%').map_or(address, |(ip, _)| ip);
         match ip.parse::<IpAddr>() {
             Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => {}
             Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => {}
