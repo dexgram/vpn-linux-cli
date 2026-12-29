@@ -247,6 +247,7 @@ sudo systemctl restart dexgram-vpn
 - Missing, invalid or insecure configuration exits with status `78`.
   Persistent API account and device rejections exit with status `77`.
   Both prevent automatic retries. Check the journal, permissions and
-  subscription before restarting.
+  subscription before restarting. An HTTP error from the anonymous
+  `/health` request leaves the service eligible for normal retries.
 - Stopping the service leaves the account file and device ID in place.
   Personal `logout` never removes system credentials.

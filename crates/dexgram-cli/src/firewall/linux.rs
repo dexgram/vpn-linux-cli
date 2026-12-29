@@ -1,14 +1,21 @@
 //! nft(8) owns the Netlink encoding and version negotiation. Each update
 //! is one atomic batch. Never flush the host ruleset or edit another table.
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::policy::{OWNER, Phase, Policy, TABLE};
+use crate::{config::sealed_input, run_helper};
+
+// A table listing or the complete DexGram table, never the host ruleset.
+const MAX_NFT_BYTES: usize = 8 * 1024 * 1024;
+// Leave time for independent withdrawal, engine shutdown and final blocking
+// within the service's 90-second stop window.
+const NFT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) trait Runner {
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>>;
@@ -31,29 +38,21 @@ impl Nft {
 
 impl Runner for Nft {
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
-        let mut child = Command::new(self.0)
+        let stdin = match input {
+            Some(data) => Stdio::from(sealed_input(data.as_bytes())?),
+            None => Stdio::null(),
+        };
+        let mut command = Command::new(self.0);
+        command
             .env_clear()
             .env("LC_ALL", "C")
             .current_dir("/")
             .args(args)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(stdin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let output = run_helper(&mut command, MAX_NFT_BYTES, NFT_TIMEOUT, None)
             .context("Cannot execute nft.")?;
-        let write = match input {
-            Some(data) => child
-                .stdin
-                .take()
-                .context("Missing nft input stream.")?
-                .write_all(data.as_bytes()),
-            None => Ok(()),
-        };
-        let output = child.wait_with_output().context("Cannot wait for nft.")?;
         if !output.status.success() {
             // Do not echo generated rules or any other firewall contents to the journal.
             let error = String::from_utf8_lossy(&output.stderr);
@@ -67,7 +66,6 @@ impl Runner for Nft {
                     .collect::<String>()
             );
         }
-        write.context("Cannot send the complete policy to nft.")?;
         Ok(output.stdout)
     }
 }

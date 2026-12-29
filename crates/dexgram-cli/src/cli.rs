@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, IsTerminal};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -311,8 +311,25 @@ pub fn server_list_hint(error: &anyhow::Error) -> &'static str {
     }
 }
 
+// Failure to deliver a diagnostic must not interrupt cleanup or change the exit code.
+pub fn diagnostic(message: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+// A reader such as head can finish before a one-shot command does. Only
+// apply this exception to stdout, never to an engine, socket or keyring error.
+pub fn finish_output(result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other.context("Cannot write command output."),
+    }
+}
+
+pub fn output(message: impl std::fmt::Display) -> Result<()> {
+    finish_output(writeln!(io::stdout(), "{message}"))
+}
+
 pub fn display(servers: &[Server]) -> io::Result<()> {
-    use std::io::Write;
     let mut out = io::stdout().lock();
     writeln!(out, "COUNTRY  {:<25} LOAD  SERVER", "CITY")?;
     for server in servers {
@@ -333,6 +350,14 @@ pub fn display(servers: &[Server]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_closed_reader_is_accepted_for_one_shot_output() {
+        finish_output(Err(io::ErrorKind::BrokenPipe.into())).unwrap();
+        let kind = io::ErrorKind::StorageFull;
+        let error = finish_output(Err(kind.into())).unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+    }
 
     #[test]
     fn only_a_missing_match_suggests_listing_servers() {

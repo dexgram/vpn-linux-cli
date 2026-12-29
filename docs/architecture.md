@@ -48,6 +48,36 @@ The CLI passes its configuration in a sealed memory file.
    reports its state. SOCKS5 and `check` can try one eligible alternate in
    the same country after a failed gateway probe. TUN and a pinned domain
    never use that fallback.
+5. A complete engine record starts a connection. A SOCKS5 traffic check
+   applies only to the uninterrupted connection on which it began. After
+   recovery, the client repeats the anonymous `/health` request without
+   requesting another device token. Protected TUN checks its interface
+   and firewall again. DNS warnings remain separate from readiness.
+
+### Linux supervision and storage
+
+The foreground process keeps one control socket across destination
+changes. Pending requests stay queued until the next worker can verify
+the peer. The CLI never replays a switch or a disconnect. Short replies
+have a 2,048-byte budget. If a location would leave too little room for
+the mode and DNS warnings, `status` omits the city and keeps the country
+and full domain. The catalog and the actual selection remain intact.
+
+Personal profile writes use an advisory directory lock. The client
+releases it for keyring prompts and compares the original bytes again
+before publishing a replacement or using a retrieved account. Logout
+removes the reference under the lock before clearing the key. If that
+fails, it tries to restore the reference without replacing a newer file.
+Editors that ignore the lock can still race the final filesystem operation.
+
+The [Linux helper runner](../crates/dexgram-cli/src/helper.rs) drains
+piped output with byte limits and a deadline. Disconnect cancels a
+pending switch lookup, including its unprivileged helper under sudo.
+The [engine supervisor](../crates/dexgram-cli/src/tunnel.rs) handles
+TrustTunnel separately so it can restore routes and DNS on shutdown.
+After the engine exits, the supervisor drains its closed log pipes.
+If another writer keeps a pipe open, it reports the failure and continues
+firewall cleanup. Incomplete diagnostics cannot trigger a gateway retry.
 
 ## Work completed
 
@@ -96,7 +126,9 @@ dexgram-vpn
 **Personal proxy.** SOCKS5 serves only applications configured to use it.
 Launch the CLI with separate arguments, without a shell. Read its output
 asynchronously and handle shutdown and child exit. A switch request may
-return before the new server connects.
+return before the new server connects. Keep reading the foreground
+process's output until exit. A failed connection announcement stops
+the engine and preserves the traffic block on a protected TUN.
 
 **System VPN.** The [systemd service](systemd.md) can keep TUN running
 after the GUI closes. Its root control socket is separate from the

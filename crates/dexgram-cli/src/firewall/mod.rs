@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::{StopRequested, private::LockedDir};
+use crate::{StopRequested, private::LockedDir, with_cleanup};
 pub(crate) use interface::preflight as check_interface;
 use linux::{Firewall, Nft, Runner, Snapshot};
 pub(crate) use policy::INTERFACE;
@@ -70,16 +70,36 @@ fn firewall() -> Result<Firewall<Nft>> {
 
 // Only call while holding the exclusive TUN lease. A SIGKILL can leave
 // both our nft table and its two dedicated policy rules behind.
-fn idle_firewall() -> Result<Firewall<Nft>> {
+fn idle_firewall(settings: KillSwitch) -> Result<Firewall<Nft>> {
     let nft = firewall()?;
-    if nft.inspect()?.is_some_and(|snapshot| snapshot.exclusions()) {
-        if let Err(error) = routing::Routes::recover() {
-            crate::warn(format_args!(
-                "cannot clean up previous application exclusions. {error}"
-            ));
-        }
-    }
+    recover_exclusions(&nft, settings, routing::Routes::recover)?;
     Ok(nft)
+}
+
+fn recover_exclusions<R: Runner>(
+    nft: &Firewall<R>,
+    settings: KillSwitch,
+    recover: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if nft.inspect()?.is_some_and(|snapshot| snapshot.exclusions())
+        && let Err(error) = recover()
+    {
+        // Never keep a stale direct exit just because one policy rule is
+        // unavailable or now belongs to another routing manager.
+        let result = Err(error.context("Cannot remove previous application exclusion routes."));
+        return match nft.apply(settings.blocked()) {
+            Ok(_) => {
+                result.context("Internet blocked. Check the exclusion routes before reconnecting.")
+            }
+            Err(error) => with_cleanup(
+                result,
+                Err(error.context(
+                    "Cannot confirm the blocking policy. Check 'sudo dexgram-vpn firewall status'.",
+                )),
+            ),
+        };
+    }
+    Ok(())
 }
 
 /// Validate a complete representative dual-stack ruleset in nft check mode.
@@ -139,7 +159,7 @@ pub fn set_lockdown(default: KillSwitch, preference: Option<bool>) -> Result<boo
         if !preference.unwrap_or(default.lockdown) {
             interface::ensure_free()?;
         }
-        idle_firewall()
+        idle_firewall(default)
     })
 }
 
@@ -167,9 +187,16 @@ fn update_lockdown<R: Runner>(
             );
         }
     }
-    state.store(preference)?;
+    let saved = state.store(preference);
+    if enabled && lease.is_some() {
+        saved.context("Internet blocked. Cannot confirm the saved lockdown preference.")?;
+    } else {
+        saved?;
+    }
     if !enabled && lease.is_some() {
-        nft.remove()?;
+        nft.remove().context(
+            "Saved preference updated. Effective lockdown is off, but firewall removal is unconfirmed. Check 'sudo dexgram-vpn firewall status'."
+        )?;
     }
     Ok(enabled)
 }
@@ -198,11 +225,14 @@ fn restore_on_boot<R: Runner>(
         Err(_) => true,
     };
     if (tun.is_some() && settings.enabled) || locked {
-        if let Some(_lease) = state.lease()? {
-            open_firewall()?.apply(settings.blocked())?;
-        }
+        let restore = state.lease().and_then(|lease| {
+            if let Some(_lease) = lease {
+                open_firewall()?.apply(settings.blocked())?;
+            }
+            Ok(())
+        });
+        return with_cleanup(preference.map(drop), restore);
     }
-    preference?;
     Ok(())
 }
 
@@ -222,7 +252,7 @@ pub fn release(default: KillSwitch) -> Result<()> {
         "Lockdown is enabled. Run 'sudo dexgram-vpn lockdown-mode set off' to disable it."
     );
     interface::ensure_free()?;
-    idle_firewall()?.remove()
+    idle_firewall(default)?.remove()
 }
 
 pub(crate) struct Protection<R = Nft> {
@@ -268,18 +298,28 @@ impl<R: Runner> Protection<R> {
             self.install(Phase::Connected(&link))?;
             self.listen_for_exclusions(link)
         } else {
-            self.install(Phase::Connecting)?;
-            self.exclusions = None;
-            Ok(())
+            let result = self.install(Phase::Connecting);
+            with_cleanup(result, self.close_exclusions())
         }
     }
 
     pub fn withdraw_exclusions(&mut self) -> Result<()> {
-        if self.expected.exclusions() {
-            self.install(Phase::Connecting)?;
-        }
-        self.exclusions = None;
-        Ok(())
+        let result = if self.expected.exclusions() {
+            self.install(Phase::Connecting)
+        } else {
+            Ok(())
+        };
+        with_cleanup(result, self.close_exclusions())
+    }
+
+    fn integrity_failure(&mut self, error: anyhow::Error) -> Result<()> {
+        // Close exits before waiting for TrustTunnel to shut down.
+        self.peers.clear();
+        let restore = self
+            .install(Phase::Blocked)
+            .context("Cannot restore the changed firewall policy.");
+        let result = Err(error.context("Firewall integrity check failed. Stopping the tunnel."));
+        with_cleanup(with_cleanup(result, restore), self.close_exclusions())
     }
 
     pub fn verify(&mut self) -> Result<()> {
@@ -290,12 +330,7 @@ impl<R: Runner> Protection<R> {
         if request.is_some() || self.checked.elapsed() >= Duration::from_secs(2) {
             self.checked = Instant::now();
             if let Err(error) = self.nft.verify(&self.expected) {
-                // Close exits before waiting for TrustTunnel to shut down.
-                self.peers.clear();
-                self.install(Phase::Blocked)
-                    .context("Cannot restore the changed firewall policy.")?;
-                self.exclusions = None;
-                return Err(error.context("Firewall integrity check failed. Stopping the tunnel."));
+                return self.integrity_failure(error);
             }
             self.sync_exclusions(request, false)?;
         }
@@ -319,7 +354,14 @@ pub(crate) fn with_protection(
     let Some(settings) = settings else {
         return start(None);
     };
-    tun_session(settings, stop, preserve, State::lock, idle_firewall, start)
+    tun_session(
+        settings,
+        stop,
+        preserve,
+        State::lock,
+        || idle_firewall(settings),
+        start,
+    )
 }
 
 fn tun_session<R: Runner>(
@@ -369,25 +411,28 @@ fn tun_session<R: Runner>(
     };
     let release = clean_stop(&result, stop, preserve)
         && matches!(preference, Ok(value) if !value.unwrap_or(settings.lockdown));
-    if release {
-        protection
-            .nft
-            .remove()
-            .context("Failed to remove the system kill switch.")?;
+    let policy = if release {
+        protection.nft.remove().context(
+            "Failed to remove the system kill switch. Check 'sudo dexgram-vpn firewall status'.",
+        )
     } else {
-        protection
-            .nft
-            .apply(settings.blocked())
-            .context("Cannot confirm the blocking policy. Check the system firewall.")?;
-    }
+        protection.nft.apply(settings.blocked()).map(drop).context(
+            "Cannot confirm the blocking policy. Check 'sudo dexgram-vpn firewall status'.",
+        )
+    };
     // Remove routing rules and drop the lease while the state is still locked.
     // A concurrent lockdown command must see the final, idle state.
     drop(protection);
-    preference.context("Internet blocked. Cannot confirm the lockdown preference.")?;
-    if release {
-        result
-    } else {
+    let result = with_cleanup(
+        result,
+        preference
+            .map(drop)
+            .context("Cannot confirm the lockdown preference."),
+    );
+    if !release && policy.is_ok() {
         result.context("Internet blocked by the kill switch. Reconnect or run 'sudo dexgram-vpn firewall release'.")
+    } else {
+        with_cleanup(result, policy)
     }
 }
 

@@ -185,6 +185,7 @@ fn read_response(path: &str, status: u16, response: impl Read) -> Result<Zeroizi
     if status != 200 {
         let reason = match status {
             300..=399 => "redirect rejected",
+            401 | 402 | 409 if path == HEALTH => "health check rejected",
             401 => "account rejected or session expired",
             402 => "an active DexGram subscription is required",
             403 => "access denied",
@@ -197,7 +198,12 @@ fn read_response(path: &str, status: u16, response: impl Read) -> Result<Zeroizi
             _ => "unexpected response",
         };
         let message = format!("{path} — HTTP {status} — {reason}.");
-        if (status == 401 && path == LOGIN) || matches!(status, 402 | 403 | 409 | 422) {
+        // The anonymous health probe cannot establish an account problem.
+        // An expired session after login can be replaced on the next attempt.
+        if matches!(
+            (path, status),
+            (LOGIN, 401) | (LOGIN | SERVERS | TOKEN, 402 | 403 | 409 | 422)
+        ) {
             return Err(AccountRejected(message).into());
         }
         bail!(message);
@@ -360,11 +366,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn health_rejections_never_blame_the_account_or_disable_service_retries() {
+        struct Probe(u16);
+        impl Transport for Probe {
+            fn send(&self, request: &Request<'_>) -> Result<(u16, impl Read)> {
+                assert!(matches!(request, Request::Health));
+                assert!(request.bearer().is_none() && request.body().is_none());
+                Ok((self.0, b"private".as_slice()))
+            }
+        }
+        for status in [401, 402, 403, 409, 422, 429, 503] {
+            let error = check_health(&Probe(status)).unwrap_err().context("SOCKS");
+            let message = format!("{error:#}");
+            assert!(!error.is::<AccountRejected>(), "{message}");
+            assert!(message.contains(&format!("/health — HTTP {status}")));
+            for detail in ["private", "account", "subscription", "device"] {
+                assert!(!message.contains(detail), "{message}");
+            }
+        }
+    }
+
+    #[test]
     fn service_retries_network_errors_but_not_account_rejections() {
         for (path, status, permanent) in [
             (LOGIN, 401, true),
             (TOKEN, 401, false),
             (TOKEN, 402, true),
+            (TOKEN, 409, true),
+            (TOKEN, 422, true),
+            (SERVERS, 403, true),
+            (SERVERS, 401, false),
             (LOGIN, 429, false),
             (SERVERS, 503, false),
         ] {

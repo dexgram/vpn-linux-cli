@@ -379,6 +379,34 @@ fn private_profile_is_bound_to_the_api_and_stdin_is_an_explicit_override() {
 }
 
 #[test]
+fn closing_a_command_pipe_preserves_the_result_without_a_panic() {
+    let temp = TempDir::new();
+    let path = temp.0.join("config.toml");
+    fs::write(&path, "mode = 'tun'\naccount_id = '0123456789012345'\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = client()
+        .args(["service", "--check-config", "--config"])
+        .arg(&path)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = client()
+        .args(["list", "--server", "bad..test", "--account-stdin"])
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
 fn service_check_is_private_offline_and_independent_of_personal_settings() {
     let temp = TempDir::new();
     let root = &temp.0;

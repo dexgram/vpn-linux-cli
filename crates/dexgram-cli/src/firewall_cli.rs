@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use dexgram_vpn::{KillSwitch, Mode, ServiceConfig, firewall};
 use rustix::process::geteuid;
 
-use crate::cli::{Firewall, Lockdown, Switch};
+use crate::cli::{Firewall, Lockdown, Switch, output};
 
 fn system_policy() -> Result<Option<KillSwitch>> {
     ensure!(
@@ -36,15 +36,15 @@ pub fn manage(command: Firewall) -> Result<()> {
     match command {
         Firewall::Status => {
             let state = firewall::status()?.unwrap_or_else(|| "absent".into());
-            println!("DexGram firewall policy  {state}");
+            output(format_args!("DexGram firewall policy  {state}"))?;
         }
         Firewall::Check => {
             firewall::check()?;
-            println!("nftables accepted the test policy. No changes were made.");
+            output("nftables accepted the test policy. No changes were made.")?;
         }
         Firewall::Release => {
             firewall::release(system_policy()?.unwrap_or_default())?;
-            println!("DexGram firewall rules removed.");
+            output("DexGram firewall rules removed.")?;
         }
         Firewall::EarlyBoot => {
             // An explicit persistent lockdown must survive a missing or
@@ -77,8 +77,10 @@ pub fn lockdown(command: Lockdown) -> Result<()> {
         Lockdown::Get => firewall::lockdown(system_policy()?.unwrap_or_default())?,
         Lockdown::Reset => firewall::set_lockdown(system_policy()?.unwrap_or_default(), None)?,
     };
-    println!("Lockdown mode  {}", if enabled { "on" } else { "off" });
-    Ok(())
+    output(format_args!(
+        "Lockdown mode  {}",
+        if enabled { "on" } else { "off" }
+    ))
 }
 
 #[cfg(test)]

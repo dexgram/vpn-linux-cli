@@ -7,12 +7,21 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use dexgram_vpn::{Account, DeviceFingerprint};
 use rustix::fs::{FileType, MemfdFlags, fstat, memfd_create};
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
+
+// The internal sender writes the canonical UUID with no newline.
+const DEVICE_BYTES: usize = 36;
+// Local device state needs no interactive prompt. A keyring prompt gets
+// the switch request window less time for reaping and the socket reply.
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(70);
 
 fn sudo_caller(euid: u32, uid: Option<&OsStr>, gid: Option<&OsStr>) -> Result<Option<(u32, u32)>> {
     if euid != 0 || (uid.is_none() && gid.is_none()) {
@@ -101,8 +110,7 @@ fn read_caller_device(
     if existing_only {
         child.arg("--existing-only");
     }
-    let output = child
-        .output()
+    let output = dexgram_vpn::run_helper(&mut child, DEVICE_BYTES, DEVICE_TIMEOUT, None)
         .context("Cannot load the device ID as the original sudo user.")?;
     ensure!(
         output.status.success(),
@@ -135,20 +143,23 @@ pub fn send_to_parent(existing_only: bool) -> Result<()> {
 
 /// The unprivileged process reads its own profile. The account travels
 /// through a private anonymous file descriptor, never through arguments or the environment.
-pub fn saved_account(origin: &str) -> Result<Option<Account>> {
+pub fn saved_account(origin: &str, stop: Option<&AtomicBool>) -> Result<Option<Account>> {
     let Some(mut child) = as_caller()? else {
-        return Account::remembered(origin);
+        return stop.map_or_else(
+            || Account::remembered(origin),
+            |stop| Account::remembered_until(origin, stop),
+        );
     };
     let mut transfer = File::from(memfd_create("dexgram-account", MemfdFlags::CLOEXEC)?);
     transfer.set_permissions(Permissions::from_mode(0o600))?;
-    let status = child
+    child
         .args(["internal-account", origin])
         .stdin(Stdio::null())
-        .stdout(Stdio::from(transfer.try_clone()?))
-        .status()
+        .stdout(Stdio::from(transfer.try_clone()?));
+    let output = dexgram_vpn::run_helper(&mut child, 0, ACCOUNT_TIMEOUT, stop)
         .context("Cannot read the original sudo user's account.")?;
     ensure!(
-        status.success(),
+        output.status.success(),
         "Cannot load the saved account of the original sudo user."
     );
     transfer.rewind()?;

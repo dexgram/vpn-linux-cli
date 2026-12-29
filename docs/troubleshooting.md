@@ -16,6 +16,7 @@ free loopback port and does not require root.
 | Symptom | What to check |
 | --- | --- |
 | Linux keyring unavailable | Personal `login` requires `secret-tool` and an unlocked Secret Service session. Use `dexgram-vpn login --file` to store the number in `~/.config/dexgram-vpn/config.toml` in plain text, or `sudo dexgram-vpn login --system` for the system service. |
+| Personal profile changed or busy | Finish any pending login or edit. Check which account you want to use before retrying. A switch can be cancelled with `dexgram-vpn disconnect` while the keyring is waiting. |
 | Service configuration directory or file missing (`78/CONFIG`) | Run `sudo dexgram-vpn login --system` to create `/etc/dexgram-vpn/config.toml`, then [check and restart the service](systemd.md#3-install-on-nixos). |
 | `connect` asks for a number after `login --system` | Run `sudo dexgram-vpn connect AT` to use the service. A regular user uses the personal profile or keyring. In a root shell, omit `sudo`. Check `dexgram-vpn connect --help` for `--system` if the prompt persists. |
 | Unexpected argument `--country` or `--system` | Put the options after the command, as in `sudo dexgram-vpn connect --system --country AT`, or simply `sudo dexgram-vpn connect AT`. If `connect --help` lacks `--system`, [update the pinned revision and rebuild](../README.md#4-start-at-boot-and-update). |
@@ -30,8 +31,10 @@ free loopback port and does not require root.
 | Authentication rejected or 407 | Check the account and subscription. Share only the error code with support. |
 | Service inactive or failed | Run `sudo dexgram-vpn service --check-config` and see the [service guide](systemd.md). |
 | Disconnected while the service is running | Use `sudo dexgram-vpn status`. Personal and root connections use different control sockets. |
+| Cannot report the foreground connection | Keep the terminal or output reader open until the process exits. If a protected TUN stopped, run `sudo dexgram-vpn firewall status` before reconnecting. |
 | TUN setup stops before authentication | Run `sudo dexgram-vpn firewall check`. Check nftables, JSON support, Netfilter permissions, `iproute2` and `/dev/net/tun`. |
 | `dexgram-vpn-exclude` reports missing `net_cls` | Check `grep -w net_cls /proc/cgroups` and the [kernel requirements](firewall.md#application-exclusions). The VPN itself can still run. |
+| DexGram cannot remove application exclusion routes | Check `ip -4 rule show pref 30799` and `ip -6 rule show pref 30799`. If another network manager uses this priority, resolve the conflict with its administrator. Leave rules owned by other applications in place. Check `sudo dexgram-vpn firewall status` before reconnecting. |
 | Local exclusion checks pass but the application times out | [Test direct connectivity](#test-direct-connectivity) separately from DNS. Update the running VPN service together with the launcher. |
 | The browser still shows the VPN address | Close existing instances, including background processes. Run `dexgram-vpn-exclude --check` and [compare the two curl requests](../README.md#exclude-an-application). Check the `net_cls` line in `/proc/PID/cgroup` for the process opening the connection. |
 | Internet is blocked after an error | Check `sudo dexgram-vpn firewall status` and `sudo dexgram-vpn lockdown-mode get`. Follow [safe recovery](firewall.md#recover-after-a-failure). |

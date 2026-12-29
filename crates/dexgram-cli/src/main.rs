@@ -4,6 +4,7 @@ mod firewall_cli;
 mod identity;
 mod systemd;
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{
@@ -17,23 +18,28 @@ use clap::Parser;
 use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
-use cli::{Action, Cli};
+use cli::{Action, Cli, diagnostic, output};
 use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
     Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ServiceConfig, Storage,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RunMode {
+#[derive(Clone, Copy)]
+enum RunMode<'a> {
     Check,
-    Interactive { saved: bool },
+    Interactive {
+        switch_socket: Option<&'a std::os::unix::net::UnixListener>,
+    },
     Service,
 }
 
 fn interactive_client() -> Result<Client> {
     let client = Client::from_env()?;
     if !client.is_default_origin() {
-        eprintln!("Using a custom DexGram API at {}", client.origin());
+        diagnostic(format_args!(
+            "Using a custom DexGram API at {}",
+            client.origin()
+        ));
     }
     Ok(client)
 }
@@ -85,8 +91,8 @@ fn resolve_account(
     if from_stdin {
         return Ok((cli::account_id(true)?, false));
     }
-    if let Some(account) = identity::saved_account(origin)? {
-        eprintln!("Using the saved DexGram account.");
+    if let Some(account) = identity::saved_account(origin, None)? {
+        diagnostic("Using the saved DexGram account.");
         return Ok((account, true));
     }
     if allow_service_hint
@@ -102,40 +108,72 @@ fn resolve_account(
     Ok((cli::account_id(false)?, false))
 }
 
-fn report(event: &Event<'_>, run_mode: RunMode) {
+fn report(event: &Event<'_>, run_mode: RunMode<'_>, mut out: impl Write) -> io::Result<()> {
     match event {
         Event::Catalog(_) => {}
-        Event::Connecting(s) => eprintln!(
+        Event::Connecting(s) => diagnostic(format_args!(
             "Connecting to {} ({}) via {}:443…",
             s.city, s.country, s.domain
-        ),
+        )),
         Event::Retrying(reason) => {
-            eprintln!("TrustTunnel — {reason}. Trying another server in the same country…");
+            diagnostic(format_args!(
+                "TrustTunnel — {reason}. Trying another server in the same country…"
+            ));
         }
         Event::Gateway { ipv6, result } => {
             let family = if *ipv6 { "IPv6" } else { "IPv4" };
-            eprintln!("Direct {family} TCP check on port 443 — {result}.");
+            diagnostic(format_args!(
+                "Direct {family} TCP check on port 443 — {result}."
+            ));
         }
-        Event::Verifying(port) => eprintln!(
+        Event::Verifying(port) => diagnostic(format_args!(
             "TrustTunnel confirmed the connection. Checking /health over SOCKS5 on 127.0.0.1:{port}…"
-        ),
-        Event::Recovering => eprintln!("TrustTunnel lost the connection. Waiting for recovery…"),
-        Event::DnsWarning => eprintln!(
-            "Warning — TrustTunnel could not confirm the system DNS settings. Check 'resolvectl status dexgram0'."
+        )),
+        Event::Recovering => diagnostic("TrustTunnel lost the connection. Waiting for recovery…"),
+        Event::DnsWarning => diagnostic(
+            "Warning — TrustTunnel could not confirm the system DNS settings. Check 'resolvectl status dexgram0'.",
         ),
         Event::Connected(mode) => {
             if let Mode::Socks(port) = mode {
-                println!("Proxy connected  socks5h://127.0.0.1:{port}");
-                println!("Only applications configured to use this proxy will use the VPN.");
+                writeln!(out, "Proxy connected  socks5h://127.0.0.1:{port}")?;
+                writeln!(
+                    out,
+                    "Only applications configured to use this proxy will use the VPN."
+                )?;
             } else {
-                println!("TrustTunnel confirmed the TUN connection.");
+                writeln!(out, "TrustTunnel confirmed the TUN connection.")?;
             }
             if matches!(run_mode, RunMode::Interactive { .. }) {
-                println!("Press Ctrl+C or run dexgram-vpn disconnect to stop.");
+                writeln!(out, "Press Ctrl+C or run dexgram-vpn disconnect to stop.")?;
             }
         }
         Event::Checked => {
-            println!("Check passed. DexGram /health responded through the TrustTunnel proxy.")
+            writeln!(
+                out,
+                "Check passed. DexGram /health responded through the TrustTunnel proxy."
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn announce(event: &Event<'_>, mode: RunMode<'_>, ready: &mut bool, out: impl Write) -> Result<()> {
+    if matches!(mode, RunMode::Service) && !*ready && matches!(event, Event::Connected(_)) {
+        systemd::ready()?;
+        *ready = true;
+    }
+    let result = report(event, mode, out);
+    match mode {
+        RunMode::Check => cli::finish_output(result),
+        RunMode::Interactive { .. } => result.context("Cannot report the foreground connection."),
+        RunMode::Service => {
+            // Readiness goes to systemd directly. A closed journal is not a stop request.
+            if let Err(error) = result {
+                diagnostic(format_args!(
+                    "Warning — cannot write service output. {error}"
+                ));
+            }
+            Ok(())
         }
     }
 }
@@ -164,14 +202,13 @@ fn run(args: Cli) -> Result<()> {
         Action::Logout => {
             identity::manage_as_caller()?;
             if Account::forget()? {
-                println!("Saved account removed. Device ID retained.");
+                output("Saved account removed. Device ID retained.")
             } else {
-                println!("No saved account.");
+                output("No saved account.")
             }
-            Ok(())
         }
-        Action::Status => control::status().map(show_status),
-        Action::Disconnect => control::disconnect().map(show_status),
+        Action::Status => show_status(control::status()?),
+        Action::Disconnect => show_status(control::disconnect()?),
         Action::Service {
             config,
             check_config,
@@ -186,53 +223,61 @@ fn system_login(country: Option<&str>, from_stdin: bool) -> Result<()> {
     ServiceConfig::login(
         country,
         || {
-            eprintln!(
+            diagnostic(format_args!(
                 "The service will store your account number in plain text in {} (root only, mode 600).",
                 ServiceConfig::PATH
-            );
+            ));
             cli::account_id(from_stdin)
         },
         identity::existing_for_caller,
     )?;
-    println!("System profile saved to {}.", ServiceConfig::PATH);
-    println!("To apply this login, run 'sudo systemctl restart dexgram-vpn'.");
-    println!("To change countries later, run 'sudo dexgram-vpn connect AT'.");
-    Ok(())
+    output(format_args!(
+        "System profile saved to {}.",
+        ServiceConfig::PATH
+    ))?;
+    output("To apply this login, run 'sudo systemctl restart dexgram-vpn'.")?;
+    output("To change countries later, run 'sudo dexgram-vpn connect AT'.")
 }
 
 fn personal_login(file: bool, from_stdin: bool) -> Result<()> {
     identity::manage_as_caller()?;
     let client = interactive_client()?;
-    eprintln!("Personal profile: {}", Account::profile_path()?.display());
+    diagnostic(format_args!(
+        "Personal profile: {}",
+        Account::profile_path()?.display()
+    ));
     let storage = if file {
-        eprintln!("The profile will store your account number in plain text (mode 600).");
+        diagnostic("The profile will store your account number in plain text (mode 600).");
         Storage::File
     } else {
-        eprintln!(
-            "The Linux keyring will store your account number. The profile stores a reference."
+        diagnostic(
+            "The Linux keyring will store your account number. The profile stores a reference.",
         );
         Storage::Keyring
     };
     client.remember(cli::account_id(from_stdin)?, storage)?;
-    println!("Personal account saved. Run 'dexgram-vpn logout' to forget it.");
-    Ok(())
+    output("Personal account saved. Run 'dexgram-vpn logout' to forget it.")
 }
 
-fn show_status(message: Option<String>) {
+fn show_status(message: Option<String>) -> Result<()> {
     if let Some(message) = message {
-        println!("{message}");
-        return;
+        return output(message);
     }
-    println!("Disconnected.");
+    output("Disconnected.")?;
     if geteuid().is_root() {
         match dexgram_vpn::firewall::status() {
             Ok(Some(label)) => {
-                println!("DexGram firewall rules remain installed (last policy: {label}).")
+                output(format_args!(
+                    "DexGram firewall rules remain installed (last policy: {label})."
+                ))?;
             }
             Ok(None) => {}
-            Err(error) => eprintln!("Warning — cannot confirm the firewall status. {error:#}"),
+            Err(error) => diagnostic(format_args!(
+                "Warning — cannot confirm the firewall status. {error:#}"
+            )),
         }
     }
+    Ok(())
 }
 
 fn service(config: std::path::PathBuf, check_config: bool, from_stdin: bool) -> Result<()> {
@@ -242,8 +287,7 @@ fn service(config: std::path::PathBuf, check_config: bool, from_stdin: bool) -> 
     );
     let settings = ServiceConfig::load(&config).with_context(|| systemd::ConfigError(config))?;
     if check_config {
-        println!("Service configuration is valid.");
-        return Ok(());
+        return output("Service configuration is valid.");
     }
     ensure!(geteuid().is_root(), "The system service must run as root.");
     let client = Client::for_service()?;
@@ -266,7 +310,7 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool) -> Resu
         Client::check_service_env()?;
         let config = ServiceConfig::load(Path::new(ServiceConfig::PATH))?;
         if let control::ServiceCatalog::Ready(catalog) = control::system_catalog()? {
-            eprintln!("Using the running service's server list. Loads are from connection time.");
+            diagnostic("Using the running service's server list. Loads are from connection time.");
             catalog.matching(selection)?.into_servers()
         } else {
             Client::for_service()?.list(config.account, selection)?
@@ -276,11 +320,7 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool) -> Resu
         let (account, _) = resolve_account(&client.origin(), from_stdin, !profile.personal)?;
         client.list(account, selection)?
     };
-    match cli::display(&servers) {
-        // A pipe such as "list | head" can close after the first few rows.
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        result => Ok(result?),
-    }
+    cli::finish_output(cli::display(&servers))
 }
 
 fn check(selection: &Selection, opts: &cli::Tunnel, from_stdin: bool) -> Result<()> {
@@ -324,22 +364,24 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
     };
     if location_only && !from_stdin {
         if let Some(message) = control::switch(&selection, mode == Mode::Tun)? {
-            println!("{message}");
-            return Ok(());
+            return output(message);
         }
     }
     let prepare = || -> Result<Prepared> {
         let mut tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
         if let Some((killswitch, dns)) = &tun_settings {
             tunnel = tunnel.with_tun_settings(*killswitch, dns.clone())?;
-            eprintln!("TUN mode will change system routes and DNS.");
+            diagnostic("TUN mode will change system routes and DNS.");
         }
         Ok(tunnel)
     };
     let mut tunnel = prepare()?;
     let client = interactive_client()?;
     let (mut account, saved) = resolve_account(&client.origin(), from_stdin, !profile.personal)?;
-    let run_mode = RunMode::Interactive { saved };
+    let socket = saved.then(control::bind).transpose()?;
+    let run_mode = RunMode::Interactive {
+        switch_socket: socket.as_ref(),
+    };
     while let Some(next) = connect(&client, account, &selection, tunnel, run_mode)? {
         (account, selection) = next;
         tunnel = prepare()?;
@@ -348,7 +390,7 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
 }
 
 // Each foreground switch installs a fresh stop flag. Retire the old handlers
-// once its engine and control socket have closed.
+// once its engine and control worker have stopped.
 struct Signals(Vec<signal_hook::SigId>);
 
 impl Signals {
@@ -392,7 +434,7 @@ impl ForegroundSwitch {
                     .get()
                     .context("Waiting for the server list.")?
                     .check(selection)?;
-                identity::saved_account(&origin)?
+                identity::saved_account(&origin, Some(&self.stop))?
                     .context("No saved personal account. Run 'dexgram-vpn login' first.")
             })
         })
@@ -451,7 +493,14 @@ impl ConnectionStatus {
     fn update(&mut self, channel: &control::Control, online: &AtomicBool, event: &Event<'_>) {
         match event {
             Event::Connecting(s) => {
-                self.location = format!("{} ({}) · {}", s.city, s.country, s.domain);
+                // Only omit the display city. The full catalog and selection
+                // still identify the exact same country and pinned gateway.
+                let suffix = format!("({}) · {}", s.country, s.domain);
+                self.location = if s.city.len() + 1 + suffix.len() <= control::MAX_LOCATION_BYTES {
+                    format!("{} {suffix}", s.city)
+                } else {
+                    suffix
+                };
                 channel.update(format!("Connecting to {}…", self.location));
             }
             Event::Verifying(_) => {
@@ -487,7 +536,7 @@ fn connect(
     account: Account,
     selection: &Selection,
     tunnel: Prepared,
-    run_mode: RunMode,
+    run_mode: RunMode<'_>,
 ) -> Result<Option<(Account, Selection)>> {
     let stop = Arc::new(AtomicBool::new(false));
     let preserve = tunnel.preserve_on_stop();
@@ -495,32 +544,40 @@ fn connect(
     let protection = tunnel.protection();
     if let Some(policy) = protection {
         if policy.enabled {
-            eprintln!(
-                "Enabling system kill switch. On failure, reconnect or run 'sudo dexgram-vpn firewall release'."
+            diagnostic(
+                "Enabling system kill switch. On failure, reconnect or run 'sudo dexgram-vpn firewall release'.",
             );
         } else {
-            eprintln!(
-                "Warning — the system kill switch is disabled. Your public IP and DNS traffic may be exposed."
+            diagnostic(
+                "Warning — the system kill switch is disabled. Your public IP and DNS traffic may be exposed.",
             );
         }
     }
     let (send, receive) = mpsc::channel();
     let online = Arc::new(AtomicBool::new(false));
     let catalog = Arc::new(OnceLock::<Catalog>::new());
-    let switch = matches!(run_mode, RunMode::Interactive { saved: true }).then(|| {
-        ForegroundSwitch {
-            tun: protection.is_some(),
-            online: Arc::clone(&online),
-            stop: Arc::clone(&stop),
-            preserve: Arc::clone(&preserve),
-            next: send,
+    let control = match run_mode {
+        RunMode::Check => None,
+        RunMode::Service => Some(control::Control::start(
+            Arc::clone(&stop),
+            None,
+            Some(Arc::clone(&catalog)),
+        )?),
+        RunMode::Interactive { switch_socket } => {
+            let switch = switch_socket.map(|socket| {
+                let handler = ForegroundSwitch {
+                    tun: protection.is_some(),
+                    online: Arc::clone(&online),
+                    stop: Arc::clone(&stop),
+                    preserve: Arc::clone(&preserve),
+                    next: send,
+                }
+                .handler(Arc::clone(&catalog), client.origin());
+                (socket, handler)
+            });
+            Some(control::Control::start(Arc::clone(&stop), switch, None)?)
         }
-        .handler(Arc::clone(&catalog), client.origin())
-    });
-    let shared_catalog = (run_mode == RunMode::Service).then(|| Arc::clone(&catalog));
-    let control = (run_mode != RunMode::Check)
-        .then(|| control::Control::start(Arc::clone(&stop), switch, shared_catalog))
-        .transpose()?;
+    };
     let mut status = ConnectionStatus {
         location: String::new(),
         protected_tun: protection.is_some_and(|p| p.enabled),
@@ -531,31 +588,39 @@ fn connect(
         },
         dns_issue: false,
     };
-    let mut readiness = None;
-    let device = if run_mode == RunMode::Service {
+    let mut ready = false;
+    let mut notification = Ok(());
+    let device = if matches!(run_mode, RunMode::Service) {
         DeviceFingerprint::load_system
     } else {
         identity::for_caller
     };
-    client.connect_with_device(account, selection, tunnel, device, &stop, |event| {
+    let result = client.connect_with_device(account, selection, tunnel, device, &stop, |event| {
         if let Some(channel) = &control {
             if let Event::Catalog(servers) = event {
                 catalog.get_or_init(|| servers);
                 return;
             }
             status.update(channel, &online, &event);
-            if run_mode == RunMode::Service
-                && matches!(event, Event::Connected(_))
-                && readiness.get_or_insert_with(systemd::ready).is_err()
-            {
-                preserve.store(true, Ordering::Release);
-                stop.store(true, Ordering::Release);
-                return;
-            }
         }
-        report(&event, run_mode);
-    })?;
-    readiness.transpose()?;
+        if let Err(error) = announce(&event, run_mode, &mut ready, io::stdout()) {
+            // Unwind through normal engine and firewall cleanup. Losing the
+            // foreground reader is not a deliberate request to reopen traffic.
+            notification = Err(error);
+            preserve.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+        }
+    });
+    if let Err(error) = notification {
+        if let Err(shutdown) = result {
+            return Err(error.context(format!("Connection shutdown failed. {shutdown:#}")));
+        }
+        if status.protected_tun {
+            return Err(error.context("Internet blocked by the kill switch. Reconnect or check 'sudo dexgram-vpn firewall status'."));
+        }
+        return Err(error);
+    }
+    result?;
     // Both an unused sender and a closed channel mean no handoff.
     Ok(receive.try_recv().ok())
 }
@@ -568,7 +633,10 @@ fn main() -> ExitCode {
         // A disconnect during startup must not trigger Restart=on-failure.
         Err(error) if service && error.is::<dexgram_vpn::StopRequested>() => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error — {error:#}{}", cli::server_list_hint(&error));
+            diagnostic(format_args!(
+                "Error — {error:#}{}",
+                cli::server_list_hint(&error)
+            ));
             if error.is::<systemd::ConfigError>() {
                 ExitCode::from(78)
             } else if service && error.is::<dexgram_vpn::AccountRejected>() {
@@ -583,6 +651,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_foreground_reader_is_an_error_for_both_persistent_modes() {
+        for mode in [Mode::Tun, Mode::Socks(1080)] {
+            let (reader, writer) = io::pipe().unwrap();
+            drop(reader);
+            let error = announce(
+                &Event::Connected(mode),
+                RunMode::Interactive {
+                    switch_socket: None,
+                },
+                &mut false,
+                writer,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
 
     #[test]
     fn only_root_automatically_uses_an_existing_system_profile() {

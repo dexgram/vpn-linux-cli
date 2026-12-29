@@ -1,6 +1,7 @@
 //! Join a network class, then exec the application with the caller's identity.
 //! Neither the VPN service nor a root shell ever executes the application.
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
@@ -38,15 +39,21 @@ fn run(args: Args) -> Result<ExitCode> {
     );
     exclude::ready()?;
     if args.check {
-        println!(
+        let output = writeln!(
+            io::stdout(),
             "Local checks passed (net_cls, nftables and policy routing). Internet access and public IP were not tested."
         );
+        if let Err(error) = output
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let error = Command::new(&args.command[0])
         .args(&args.command[1..])
         .exec();
-    eprintln!("Cannot start {:?} — {error}", args.command[0]);
+    let _ = writeln!(io::stderr(), "Cannot start {:?} — {error}", args.command[0]);
     Ok(ExitCode::from(
         if error.kind() == std::io::ErrorKind::NotFound {
             127
@@ -58,7 +65,7 @@ fn run(args: Args) -> Result<ExitCode> {
 
 fn main() -> ExitCode {
     run(Args::parse()).unwrap_or_else(|error| {
-        eprintln!("Error — {error:#}");
+        let _ = writeln!(io::stderr(), "Error — {error:#}");
         ExitCode::FAILURE
     })
 }

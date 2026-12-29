@@ -1,7 +1,8 @@
 use std::env;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,17 +14,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use dexgram_core::Access;
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, Signal, geteuid, kill_process};
 
 use crate::config::{Mode, memory_file};
 use crate::diagnostic::Diagnostic;
 use crate::firewall::Protection;
-use crate::{DnsSettings, Event, KillSwitch, check_stop};
+use crate::{DnsSettings, Event, KillSwitch, check_stop, with_cleanup};
 
 const CLIENT: &str = "trusttunnel_client";
 const POLL: Duration = Duration::from_millis(100);
 const MAX_LOG_LINE: u64 = 16 * 1024;
 const STARTUP: Duration = Duration::from_secs(40);
+
+#[derive(Debug)]
+struct ProxyCheckFailed;
+
+impl std::fmt::Display for ProxyCheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The /health check failed through the TrustTunnel proxy")
+    }
+}
 
 fn executable(path: &Path) -> bool {
     path.metadata()
@@ -45,13 +56,33 @@ fn find_client(explicit: Option<&Path>) -> Result<PathBuf> {
             return Ok(bundled);
         }
     }
-    let path = env::var_os("PATH").unwrap_or_default();
-    let home =
-        env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".local/opt/trusttunnel_client"));
-    env::split_paths(&path)
+    if let Some(client) = option_env!("DEXGRAM_TRUSTTUNNEL").map(Path::new)
+        && client.is_absolute()
+        && executable(client)
+    {
+        return Ok(client.to_owned());
+    }
+    unbundled_client(geteuid().is_root(), |key| env::var_os(key))
+}
+
+fn unbundled_client(
+    privileged: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    // Neither sudo nor the service may discover an engine through user settings.
+    let (path, home) = if privileged {
+        (None, None)
+    } else {
+        (var("PATH"), var("HOME"))
+    };
+    let local = home
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(".local/opt/trusttunnel_client"));
+    path.iter().flat_map(env::split_paths)
         .filter(|dir| dir.is_absolute())
         .chain([PathBuf::from("/opt/trusttunnel_client")])
-        .chain(home)
+        .chain(local)
         .map(|dir| dir.join(CLIENT))
         .find(|path| executable(path))
         .context("Cannot find trusttunnel_client. From source, use nix-shell or ./scripts/fetch-engine. You can also specify --client PATH.")
@@ -83,7 +114,9 @@ impl Prepared {
         let (mode, port_guard) = match mode {
             Mode::Tun => {
                 ensure!(
-                    Path::new("/dev/net/tun").exists(),
+                    Path::new("/dev/net/tun")
+                        .try_exists()
+                        .context("Cannot inspect /dev/net/tun.")?,
                     "TUN is unavailable on this machine. Check /dev/net/tun."
                 );
                 ensure!(geteuid().is_root(), "TUN mode requires root privileges.");
@@ -148,7 +181,7 @@ impl Prepared {
         mut self,
         access: Access,
         stop: &AtomicBool,
-        probe: impl FnOnce(u16) -> Result<()>,
+        probe: impl FnMut(u16) -> Result<()>,
         mut notify: impl FnMut(Event<'_>),
         mut protection: Option<&mut Protection>,
     ) -> Result<()> {
@@ -168,15 +201,22 @@ impl Prepared {
             &mut notify,
         );
         // Close direct paths before waiting for the engine to restore routes.
-        let withdrawn = protection.map(Protection::withdraw_exclusions).transpose();
-        child.shutdown()?;
-        withdrawn?;
+        let withdrawn = protection.map_or(Ok(()), Protection::withdraw_exclusions);
+        let shutdown = child.shutdown();
+        let mut result = with_cleanup(with_cleanup(result, withdrawn), shutdown);
         // The engine may report the reason just after the probe fails.
         // Both log readers have now finished processing its output.
-        if result.is_err() && self.mode != Mode::Tun && !stop.load(Ordering::Relaxed) {
-            let reason = child.diagnostic()?.reason();
-            if let Some(reason) = reason {
-                bail!("TrustTunnel — {reason}.");
+        if result
+            .as_ref()
+            .is_err_and(anyhow::Error::is::<ProxyCheckFailed>)
+        {
+            match child.diagnostic() {
+                Ok(state) => {
+                    if let Some(reason) = state.reason() {
+                        result = result.context(format!("TrustTunnel — {reason}."));
+                    }
+                }
+                Err(error) => return with_cleanup(result, Err(error)),
             }
         }
         if result.is_ok() && matches!(self.mode, Mode::Check(_)) {
@@ -206,7 +246,12 @@ impl Prepared {
             let Err(error) = child.wait_connected(stop, protection.as_deref_mut()) else {
                 return Ok(child);
             };
-            child.shutdown()?;
+            if let Err(failure) = child.shutdown() {
+                return with_cleanup(Err(error), Err(failure));
+            }
+            if error.is::<ReaderFailed>() {
+                return Err(error);
+            }
             check_stop(stop)?;
             let (retryable, reason) = {
                 let state = child.diagnostic()?;
@@ -266,6 +311,43 @@ fn lock_diagnostic(state: &Mutex<Diagnostic>) -> Result<MutexGuard<'_, Diagnosti
         .map_err(|_| anyhow::anyhow!("TrustTunnel diagnostics unavailable."))
 }
 
+#[derive(Debug)]
+struct ReaderFailed;
+
+impl std::fmt::Display for ReaderFailed {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("TrustTunnel log reader failed.")
+    }
+}
+
+// A descendant can inherit the engine's output pipe. Wake readers when the
+// direct child has been reaped so a stray writer cannot delay TUN cleanup.
+struct LogPipe<R> {
+    stream: R,
+    exited: io::PipeReader,
+}
+
+impl<R: Read + AsFd> Read for LogPipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut fds = [
+            PollFd::new(&self.exited, PollFlags::IN),
+            PollFd::new(&self.stream, PollFlags::IN),
+        ];
+        rustix::io::retry_on_intr(|| poll(&mut fds, -1))?;
+        // HUP on the log pipe means only finite buffered data remains.
+        // Drain it to retain the last complete diagnostic before EOF.
+        if fds[0].revents().contains(PollFlags::HUP) && !fds[1].revents().contains(PollFlags::HUP) {
+            return Err(io::Error::other(
+                "Log pipe still open after TrustTunnel exited.",
+            ));
+        }
+        self.stream.read(buf)
+    }
+}
+
 fn watch(
     stream: impl Read + Send + 'static,
     state: Arc<Mutex<Diagnostic>>,
@@ -281,9 +363,6 @@ fn watch(
                     .take(MAX_LOG_LINE + 1)
                     .read_until(b'\n', &mut line)
                     .context("Cannot read TrustTunnel output.")?;
-                if bytes == 0 {
-                    return Ok(());
-                }
                 // Never interpret a fragment as an independent connection event.
                 if bytes as u64 > MAX_LOG_LINE {
                     if !line.ends_with(b"\n") {
@@ -292,6 +371,9 @@ fn watch(
                             .context("Cannot read TrustTunnel output.")?;
                     }
                     continue;
+                }
+                if !line.ends_with(b"\n") {
+                    return Ok(());
                 }
                 let text = String::from_utf8_lossy(&line);
                 lock_diagnostic(&state)?.observe(&text);
@@ -304,6 +386,7 @@ struct Running {
     child: Child,
     diagnostic: Arc<Mutex<Diagnostic>>,
     readers: Vec<thread::JoinHandle<Result<()>>>,
+    exit_signal: Option<io::PipeWriter>,
 }
 
 impl Running {
@@ -318,11 +401,16 @@ impl Running {
             .stderr(Stdio::piped())
             .spawn()
             .context("Cannot start trusttunnel_client.")?;
+        Self::attach(child)
+    }
+
+    fn attach(child: Child) -> Result<Self> {
         // Own the child before starting either reader so a partial start is reaped.
         let mut running = Self {
             child,
             diagnostic: Arc::default(),
             readers: Vec::with_capacity(2),
+            exit_signal: None,
         };
         let stdout = running
             .child
@@ -334,6 +422,16 @@ impl Running {
             .stderr
             .take()
             .context("Missing TrustTunnel stderr.")?;
+        let (exited, signal) = io::pipe()?;
+        running.exit_signal = Some(signal);
+        let stdout = LogPipe {
+            stream: stdout,
+            exited: exited.try_clone()?,
+        };
+        let stderr = LogPipe {
+            stream: stderr,
+            exited,
+        };
         running
             .readers
             .push(watch(stdout, Arc::clone(&running.diagnostic))?);
@@ -348,6 +446,9 @@ impl Running {
     }
 
     fn join_readers(&mut self, exited: bool) -> Result<()> {
+        if exited {
+            drop(self.exit_signal.take());
+        }
         let mut result = Ok(());
         while let Some(index) = self
             .readers
@@ -355,35 +456,44 @@ impl Running {
             .position(|job| exited || job.is_finished())
         {
             let reader = self.readers.swap_remove(index);
-            // Join both readers even if one failed, returning the first error.
-            result = result.and(
+            // Both streams can fail independently during shutdown.
+            result = with_cleanup(
+                result,
                 reader
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("TrustTunnel log reader panicked."))),
             );
         }
-        result
+        result.context(ReaderFailed)
     }
 
     fn ensure_running(&mut self) -> Result<()> {
-        let status = self.child.try_wait()?;
-        self.join_readers(status.is_some())?;
-        if let Some(status) = status {
-            let reason = self.diagnostic()?.reason();
-            if let Some(reason) = reason {
-                bail!("TrustTunnel — {reason}.");
-            }
-            bail!("TrustTunnel exited unexpectedly ({status}).");
+        let Some(status) = self.child.try_wait()? else {
+            return self.join_readers(false);
+        };
+        let exit = || format!("TrustTunnel exited unexpectedly ({status}).");
+        self.join_readers(true).with_context(exit)?;
+        let reason = self.diagnostic()?.reason();
+        if let Some(reason) = reason {
+            bail!("TrustTunnel — {reason}.");
         }
-        Ok(())
+        bail!(exit())
     }
 
     fn wait_connected(
         &mut self,
         stop: &AtomicBool,
-        mut protection: Option<&mut Protection>,
+        protection: Option<&mut Protection>,
     ) -> Result<()> {
-        let start = Instant::now();
+        self.wait_for_endpoint(stop, protection, Instant::now())
+    }
+
+    fn wait_for_endpoint(
+        &mut self,
+        stop: &AtomicBool,
+        mut protection: Option<&mut Protection>,
+        start: Instant,
+    ) -> Result<()> {
         // The official client starts vpn_connect asynchronously.
         // vpn_listen can open the port before VPN_SS_CONNECTED.
         while !stop.load(Ordering::Relaxed) {
@@ -391,11 +501,11 @@ impl Running {
             if let Some(guard) = protection.as_deref_mut() {
                 guard.verify()?;
             }
-            if self.diagnostic()?.connected {
-                break;
-            }
             if start.elapsed() >= STARTUP {
                 bail!("TrustTunnel — connection unconfirmed after 40 seconds.");
+            }
+            if self.diagnostic()?.connected {
+                break;
             }
             thread::sleep(POLL);
         }
@@ -403,64 +513,98 @@ impl Running {
         self.ensure_running()
     }
 
+    fn confirm_connection(
+        &mut self,
+        mode: Mode,
+        stop: &AtomicBool,
+        mut protection: Option<&mut Protection>,
+        probe: &mut impl FnMut(u16) -> Result<()>,
+        notify: &mut impl FnMut(Event<'_>),
+    ) -> Result<u64> {
+        let start = Instant::now();
+        loop {
+            check_stop(stop)?;
+            let connection = self.diagnostic()?.connection();
+            if let Some(generation) = connection {
+                if let Mode::Socks(port) | Mode::Check(port) = mode {
+                    notify(Event::Verifying(port));
+                    check_stop(stop)?;
+                    let result = probe(port);
+                    check_stop(stop)?;
+                    result.context(ProxyCheckFailed)?;
+                } else if let Some(guard) = protection.as_deref_mut() {
+                    guard.link(true, stop)?;
+                }
+                check_stop(stop)?;
+                self.ensure_running()?;
+                if self.diagnostic()?.connection() == connection {
+                    return Ok(generation);
+                }
+            }
+            ensure!(
+                mode == Mode::Tun,
+                "TrustTunnel lost the connection during verification."
+            );
+            // Installing the TUN routes can itself trigger an engine recovery.
+            // Close the stale interface exception before waiting for a new link.
+            if let Some(guard) = protection.as_deref_mut() {
+                guard.link(false, stop)?;
+            }
+            notify(Event::Recovering);
+            self.wait_for_endpoint(stop, protection.as_deref_mut(), start)?;
+        }
+    }
+
     fn supervise(
         &mut self,
         mode: Mode,
         stop: &AtomicBool,
         mut protection: Option<&mut Protection>,
-        probe: impl FnOnce(u16) -> Result<()>,
+        mut probe: impl FnMut(u16) -> Result<()>,
         mut notify: impl FnMut(Event<'_>),
     ) -> Result<()> {
-        check_stop(stop)?;
-        if let Mode::Socks(port) | Mode::Check(port) = mode {
-            notify(Event::Verifying(port));
-            let result = probe(port);
-            self.ensure_running()?;
-            check_stop(stop)?;
-            if let Err(error) = result {
-                let reason = self.diagnostic()?.reason();
-                if let Some(reason) = reason {
-                    bail!("TrustTunnel — {reason}.");
-                }
-                return Err(error.context("The /health check failed through the TrustTunnel proxy"));
-            }
-            if matches!(mode, Mode::Check(_)) {
-                return Ok(());
-            }
+        let mut confirmed = Some(self.confirm_connection(
+            mode,
+            stop,
+            protection.as_deref_mut(),
+            &mut probe,
+            &mut notify,
+        )?);
+        if matches!(mode, Mode::Check(_)) {
+            return Ok(());
         }
-        if let Some(guard) = protection.as_deref_mut() {
-            guard.link(true, stop)?;
-        }
-        check_stop(stop)?;
-        self.ensure_running()?;
         notify(Event::Connected(mode));
-        let mut connected = true;
         let mut warned = false;
         while !stop.load(Ordering::Relaxed) {
             self.ensure_running()?;
             if let Some(guard) = protection.as_deref_mut() {
                 guard.verify()?;
             }
-            if mode == Mode::Tun {
-                let (online, dns_issue) = {
-                    let state = self.diagnostic()?;
-                    (state.connected, state.dns_issue)
-                };
-                if dns_issue && online && !warned {
-                    notify(Event::DnsWarning);
-                    warned = true;
-                }
-                if online != connected {
+            let (current, dns_issue) = {
+                let state = self.diagnostic()?;
+                (state.connection(), state.dns_issue)
+            };
+            if current != confirmed {
+                if confirmed.take().is_some() {
                     if let Some(guard) = protection.as_deref_mut() {
-                        guard.link(online, stop)?;
+                        guard.link(false, stop)?;
                     }
-                    notify(if online {
-                        Event::Connected(mode)
-                    } else {
-                        Event::Recovering
-                    });
-                    connected = online;
+                    notify(Event::Recovering);
                 }
+                if current.is_some() {
+                    confirmed = Some(self.confirm_connection(
+                        mode,
+                        stop,
+                        protection.as_deref_mut(),
+                        &mut probe,
+                        &mut notify,
+                    )?);
+                    notify(Event::Connected(mode));
+                }
+            }
+            if mode == Mode::Tun && dns_issue && confirmed.is_some() && !warned {
+                notify(Event::DnsWarning);
+                warned = true;
             }
             thread::sleep(POLL);
         }
@@ -480,9 +624,11 @@ impl Running {
                 if Instant::now() >= limit {
                     self.child.kill()?;
                     self.child.wait()?;
-                    self.join_readers(true)?;
-                    bail!(
-                        "TrustTunnel was forcibly stopped. Check routing and DNS if you used TUN mode."
+                    return with_cleanup(
+                        Err(anyhow::anyhow!(
+                            "TrustTunnel was forcibly stopped. Check routing and DNS if you used TUN mode."
+                        )),
+                        self.join_readers(true),
                     );
                 }
                 thread::sleep(POLL);
@@ -526,6 +672,25 @@ mod tests {
             dns: DnsSettings::default(),
             preserve: Arc::default(),
         }
+    }
+
+    #[test]
+    fn only_unprivileged_lookup_uses_the_callers_search_path() {
+        use crate::device::tests::StateDir;
+        let state = StateDir::new();
+        let path = state.base().join(CLIENT);
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let found = unbundled_client(false, |key| (key == "PATH").then(|| state.base().into()));
+        assert_eq!(found.unwrap(), path);
+        let system = unbundled_client(true, |key| panic!("root consulted {key}"));
+        if let Ok(client) = system {
+            assert_eq!(client, Path::new("/opt/trusttunnel_client").join(CLIENT));
+        }
+        assert_eq!(
+            find_client(Some(&path)).unwrap(),
+            path.canonicalize().unwrap()
+        );
     }
 
     #[test]
@@ -860,6 +1025,29 @@ mod tests {
     }
 
     #[test]
+    fn a_log_record_must_be_complete_and_fit_with_its_newline() {
+        let marker = b"Successfully connected to endpoint";
+        for (length, newline, expected) in [
+            (marker.len(), false, false),
+            (MAX_LOG_LINE as usize - 1, true, true),
+            (MAX_LOG_LINE as usize, true, false),
+        ] {
+            let mut line = vec![b' '; length - marker.len()];
+            line.extend_from_slice(marker);
+            if newline {
+                line.push(b'\n');
+            }
+            let state = Arc::new(Mutex::new(Diagnostic::default()));
+            watch(std::io::Cursor::new(line), Arc::clone(&state))
+                .unwrap()
+                .join()
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.lock().unwrap().connected, expected);
+        }
+    }
+
+    #[test]
     fn a_fragment_of_a_long_log_line_cannot_confirm_a_connection() {
         let mut log = vec![b'x'; 16 * 1024];
         log.extend_from_slice(
@@ -877,6 +1065,61 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_log_writer_cannot_block_cleanup_after_engine_exit() {
+        use std::os::fd::OwnedFd;
+        use std::process::ChildStderr;
+
+        // Hold one copy of the engine's stderr without leaving a child behind.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 11"])
+            .stdout(Stdio::piped())
+            .stderr(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        child.stderr = Some(ChildStderr::from(OwnedFd::from(reader)));
+        let mut engine = Running::attach(child).unwrap();
+        engine.child.wait().unwrap();
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let result = thread::scope(|scope| {
+            scope.spawn(|| send.send(engine.ensure_running()).unwrap());
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+            result
+        });
+        let error = result.expect("waited for an unrelated writer").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("exited unexpectedly"));
+        assert!(message.contains("open after"));
+        assert!(engine.readers.is_empty());
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_failed_reader_prevents_retries_based_on_incomplete_diagnostics() {
+        let mut attempts = 0;
+        let result = for_test(Mode::Check(19876)).open(
+            test_access(),
+            &AtomicBool::new(false),
+            None,
+            |_| {},
+            |_, file| {
+                attempts += 1;
+                let mut child = launch_with(FAILED_PING, file);
+                child.child.wait()?;
+                child
+                    .readers
+                    .push(watch(File::open(".")?, Arc::clone(&child.diagnostic))?);
+                Ok(child)
+            },
+            |_| panic!("Incomplete diagnostics must not trigger a TCP check"),
+        );
+        assert!(result.err().unwrap().is::<ReaderFailed>());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn a_reader_failure_is_reported_when_the_engine_exits() {
         let mut child = launch("exit 0");
         let directory = File::open(".").unwrap();
@@ -886,6 +1129,7 @@ mod tests {
         child.child.wait().unwrap();
         let error = child.ensure_running().unwrap_err();
         assert!(format!("{error:#}").contains("read TrustTunnel output"));
+        assert!(format!("{error:#}").contains("exited unexpectedly"));
         assert!(child.readers.is_empty());
     }
 
@@ -975,6 +1219,131 @@ mod tests {
         assert!(started);
         child.shutdown().unwrap();
         assert!(child.child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_proxy_probe_is_valid_only_for_the_connection_it_started_on() {
+        for mode in [Mode::Check(19876), Mode::Socks(19876)] {
+            for reconnect in [false, true] {
+                let mut child = launch(READY);
+                let stop = AtomicBool::new(false);
+                child.wait_connected(&stop, None).unwrap();
+                let state = Arc::clone(&child.diagnostic);
+                let mut published = false;
+                let result = child.supervise(
+                    mode,
+                    &stop,
+                    None,
+                    |_| {
+                        let mut state = state.lock().unwrap();
+                        state.observe("Waiting recovery: network change");
+                        if reconnect {
+                            state.observe("Successfully connected to endpoint");
+                        }
+                        Ok(())
+                    },
+                    |event| {
+                        if matches!(event, Event::Connected(_) | Event::Checked) {
+                            published = true;
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    },
+                );
+                child.shutdown().unwrap();
+                assert!(result.is_err() && !published);
+            }
+        }
+    }
+
+    #[test]
+    fn socks_rechecks_traffic_before_reporting_recovery() {
+        for allow in [true, false] {
+            let mut child = launch("echo 'Successfully connected to endpoint' >&2; exec sleep 4");
+            let stop = AtomicBool::new(false);
+            child.wait_connected(&stop, None).unwrap();
+            let state = Arc::clone(&child.diagnostic);
+            let mut probes = 0;
+            let mut events = Vec::new();
+            let result = child.supervise(
+                Mode::Socks(19876),
+                &stop,
+                None,
+                |port| {
+                    assert_eq!(port, 19876);
+                    probes += 1;
+                    ensure!(probes == 1 || allow, "new proxy unavailable");
+                    Ok(())
+                },
+                |event| match event {
+                    Event::Verifying(19876) => events.push("verifying"),
+                    Event::Connected(Mode::Socks(19876)) => {
+                        if events.len() == 1 {
+                            let mut state = state.lock().unwrap();
+                            state.observe("System DNS servers are not set");
+                            state.observe("Waiting recovery: connection lost");
+                        } else {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        events.push("connected");
+                    }
+                    Event::Recovering => {
+                        events.push("recovering");
+                        state
+                            .lock()
+                            .unwrap()
+                            .observe("Successfully connected to endpoint");
+                    }
+                    _ => panic!("unexpected SOCKS event"),
+                },
+            );
+            child.shutdown().unwrap();
+            assert_eq!(probes, 2);
+            let mut expected = vec!["verifying", "connected", "recovering", "verifying"];
+            if allow {
+                result.unwrap();
+                expected.push("connected");
+            } else {
+                assert!(format!("{:#}", result.unwrap_err()).contains("new proxy unavailable"));
+            }
+            assert_eq!(events, expected);
+        }
+    }
+
+    #[test]
+    fn tun_can_recover_between_the_first_engine_event_and_interface_confirmation() {
+        let mut child = launch(READY);
+        let stop = AtomicBool::new(false);
+        child.wait_connected(&stop, None).unwrap();
+        let state = Arc::clone(&child.diagnostic);
+        state
+            .lock()
+            .unwrap()
+            .observe("Waiting recovery: network change");
+        let mut events = Vec::new();
+        child
+            .supervise(
+                Mode::Tun,
+                &stop,
+                None,
+                |_| panic!("unexpected proxy check"),
+                |event| match event {
+                    Event::Recovering => {
+                        events.push("recovering");
+                        state
+                            .lock()
+                            .unwrap()
+                            .observe("Successfully connected to endpoint");
+                    }
+                    Event::Connected(Mode::Tun) => {
+                        events.push("connected");
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    _ => panic!("unexpected TUN event"),
+                },
+            )
+            .unwrap();
+        child.shutdown().unwrap();
+        assert_eq!(events, ["recovering", "connected"]);
     }
 
     #[test]

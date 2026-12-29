@@ -1,9 +1,15 @@
 //! Authorize an ordinary account only while it has a local, active login.
 //! The user manager itself (which may linger after logout) is not a login.
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+
+// Only the session IDs and four selected properties of one user are needed.
+const MAX_SESSION_BYTES: usize = 64 * 1024;
+// Bound each of the two logind calls within the launcher's eight seconds.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn loginctl() -> Result<&'static Path> {
     option_env!("DEXGRAM_LOGINCTL")
@@ -19,14 +25,18 @@ fn loginctl() -> Result<&'static Path> {
 }
 
 fn query(args: &[&str]) -> Result<String> {
-    let output = Command::new(loginctl()?)
+    let mut command = Command::new(loginctl()?);
+    command
         .env_clear()
         .env("LC_ALL", "C")
         .env("SYSTEMD_BUS_TIMEOUT", "2s")
         .current_dir("/")
         .args(["--no-pager", "--no-ask-password"])
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = crate::run_helper(&mut command, MAX_SESSION_BYTES, QUERY_TIMEOUT, None)
         .context("Cannot check local sessions with loginctl")?;
     ensure!(
         output.status.success(),

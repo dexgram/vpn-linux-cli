@@ -104,11 +104,26 @@ impl PrivateDir {
         match flock(&self.0, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(Some(LockedDir { dir: self })),
             Err(Errno::AGAIN) => Ok(None),
-            Err(error) => Err(error).context("Cannot acquire the TUN session lock."),
+            Err(error) => Err(error).context("Cannot acquire the directory lock."),
         }
     }
 
     pub fn read(&self, name: &str, limit: u64) -> Result<Option<Zeroizing<String>>> {
+        self.read_locked(name, limit, FlockOperation::LockShared)
+    }
+
+    // A personal profile lookup can run on a switch worker. Do not strand
+    // disconnect behind a file lock held by an external editor.
+    pub fn try_read(&self, name: &str, limit: u64) -> Result<Option<Zeroizing<String>>> {
+        self.read_locked(name, limit, FlockOperation::NonBlockingLockShared)
+    }
+
+    fn read_locked(
+        &self,
+        name: &str,
+        limit: u64,
+        lock: FlockOperation,
+    ) -> Result<Option<Zeroizing<String>>> {
         let file = match openat(
             &self.0,
             name,
@@ -131,7 +146,7 @@ impl PrivateDir {
             "{name} must be a private regular file (mode 600) owned by the current user."
         );
         // Also honor the lock used by the original Python client when writing a UUID.
-        flock(&file, FlockOperation::LockShared).with_context(|| format!("Cannot lock {name}."))?;
+        flock(&file, lock).with_context(|| format!("Cannot lock {name}."))?;
         let mut text = Zeroizing::new(String::new());
         file.take(limit + 1)
             .read_to_string(&mut text)
@@ -143,6 +158,19 @@ impl PrivateDir {
     /// Publish atomically. Without replacement, return false if another
     /// instance already installed its file.
     pub fn publish(&self, name: &str, data: &[u8], replace: bool) -> Result<bool> {
+        self.publish_checked(name, data, replace, || Ok(()))
+    }
+
+    /// Validate the old file after writing and syncing its replacement.
+    /// Keep the directory lock across this call. External editors that
+    /// ignore it can still race the final check and rename.
+    pub fn publish_checked(
+        &self,
+        name: &str,
+        data: &[u8],
+        replace: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let temp = format!(
             ".{name}.{}.{}.tmp",
@@ -163,6 +191,7 @@ impl PrivateDir {
             } else {
                 RenameFlags::NOREPLACE
             };
+            check()?;
             match renameat_with(&self.0, temp.as_str(), &self.0, name, flags) {
                 Ok(()) => Ok(true),
                 Err(Errno::EXIST) if !replace => Ok(false),
@@ -192,6 +221,32 @@ impl PrivateDir {
 mod tests {
     use super::*;
     use crate::device::tests::StateDir;
+
+    #[test]
+    fn a_last_minute_conflict_discards_the_prepared_file_and_preserves_the_edit() {
+        let temp = StateDir::new();
+        let dir = PrivateDir::open(temp.base(), true)
+            .unwrap()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let folder = temp.base().join("dexgram-vpn");
+        let path = folder.join("config.toml");
+        dir.publish("config.toml", b"old", false).unwrap();
+        let result = dir.publish_checked("config.toml", b"new", true, || {
+            let prepared = std::fs::read_dir(&folder)?.any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension().is_some_and(|ext| ext == "tmp")
+                    && std::fs::read(path).unwrap() == b"new"
+            });
+            assert!(prepared);
+            std::fs::write(&path, b"edited")?;
+            anyhow::bail!("profile changed")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "profile changed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
 
     #[test]
     fn directory_sync_failure_is_distinct_from_a_failed_rename() {

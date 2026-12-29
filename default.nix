@@ -25,6 +25,8 @@ workspace.buildRustPackage {
   };
   cargoLock.lockFile = ./Cargo.lock;
   # Resolve privileged tools without consulting the calling user's PATH.
+  DEXGRAM_TRUSTTUNNEL = "${client}/bin/trusttunnel_client";
+  DEXGRAM_SECRET_TOOL = lib.optionalString withKeyring "${pkgs.libsecret}/bin/secret-tool";
   DEXGRAM_NFT = "${pkgs.nftables}/bin/nft";
   DEXGRAM_IP = "${pkgs.iproute2}/bin/ip";
   DEXGRAM_SYSTEMCTL = "${pkgs.systemd}/bin/systemctl";

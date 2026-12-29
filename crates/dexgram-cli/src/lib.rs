@@ -8,6 +8,7 @@ mod device;
 mod diagnostic;
 mod dns;
 pub mod firewall;
+mod helper;
 mod private;
 mod profile;
 mod service;
@@ -24,6 +25,7 @@ pub use device::DeviceFingerprint;
 pub use dexgram_core::{AccountRejected, Catalog, Selection, Server};
 pub use dns::{DnsSettings, system_dns_is_lan_only};
 pub use firewall::KillSwitch;
+pub use helper::run_helper;
 pub use profile::Storage;
 pub use service::ServiceConfig;
 pub use tunnel::Prepared;
@@ -55,6 +57,21 @@ impl std::fmt::Display for StopRequested {
 }
 
 impl std::error::Error for StopRequested {}
+
+// Preserve the original typed failure for callers deciding whether to retry.
+// The service treats StopRequested as success, so it must never mask failed cleanup.
+fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    let Err(failure) = cleanup else {
+        return result;
+    };
+    match result {
+        Ok(_) => Err(failure),
+        Err(error) if error.is::<StopRequested>() => {
+            Err(failure.context(format!("{error:#} Cleanup failed.")))
+        }
+        Err(error) => Err(error.context(format!("Cleanup failed. {failure:#}"))),
+    }
+}
 
 // Cleanup can run during unwinding or with a closed stderr.
 fn warn(message: impl std::fmt::Display) {

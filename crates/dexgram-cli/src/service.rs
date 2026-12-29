@@ -102,16 +102,20 @@ fn directory(path: &Path, create: bool) -> Result<(PrivateDir, &str)> {
 impl ServiceConfig {
     pub const PATH: &str = "/etc/dexgram-vpn/config.toml";
 
-    /// Check privileges and the API destination before requesting the account.
+    /// Check the country, privileges and API destination before requesting the account.
     ///
     /// # Errors
-    /// Reports privilege, authentication, identity import and profile update
+    /// Reports country, privilege, authentication, identity import and profile update
     /// errors. A concurrent edit detected before publication cancels the write.
     pub fn login(
         country: Option<&str>,
         read_account: impl FnOnce() -> Result<Account>,
         caller_device: impl FnOnce() -> Result<Option<DeviceFingerprint>>,
     ) -> Result<()> {
+        ensure!(
+            country.is_none_or(valid_country),
+            "The country code must contain two letters."
+        );
         ensure!(
             geteuid().is_root(),
             "Run 'sudo dexgram-vpn login --system' to configure the service."
@@ -226,23 +230,29 @@ fn apply_destination(
         return activate();
     }
     let updated = replace_destination(&original, destination)?;
-    ensure!(
-        read()? == original,
-        "The service profile changed. Try again."
-    );
-    dir.publish(name, updated.as_bytes(), true)?;
+    let replace = |before: &str, after: &str, conflict: &str| {
+        dir.publish_checked(name, after.as_bytes(), true, || {
+            ensure!(read()?.as_str() == before, "{conflict}");
+            Ok(())
+        })
+    };
+    replace(
+        &original,
+        &updated,
+        "The service profile changed. Try again.",
+    )?;
     let Err(failure) = activate() else {
         return Ok(());
     };
 
     // A manual edit during startup must not be overwritten on rollback.
     let restore = || -> Result<()> {
-        ensure!(
-            read()? == updated,
-            "The service profile changed. Check the service settings."
-        );
-        dir.publish(name, original.as_bytes(), true)
-            .context("Cannot restore the previous service profile.")?;
+        replace(
+            &updated,
+            &original,
+            "The service profile changed. Check the service settings.",
+        )
+        .context("Cannot restore the previous service profile.")?;
         recover()
             .context("Previous profile restored. Check 'sudo dexgram-vpn status' before retrying.")
     };
@@ -316,14 +326,17 @@ fn save_system(
         )
     })?;
     DeviceFingerprint::import_if_absent(state, caller_device)?;
-    if current.is_some() {
-        ensure!(
-            dir.read(name, MAX_PROFILE)? == current,
-            "The service profile changed. Try again."
-        );
-    }
+    let check = || {
+        if current.is_some() {
+            ensure!(
+                dir.read(name, MAX_PROFILE)? == current,
+                "The service profile changed. Try again."
+            );
+        }
+        Ok(())
+    };
     ensure!(
-        dir.publish(name, text.as_bytes(), current.is_some())?,
+        dir.publish_checked(name, text.as_bytes(), current.is_some(), check)?,
         "Another process created the service profile. Try again."
     );
     Ok(())
@@ -352,10 +365,6 @@ fn update_profile(
         old.get_mut().zeroize();
     }
     if let Some(code) = country {
-        ensure!(
-            valid_country(code),
-            "The country code must contain two letters."
-        );
         ensure!(
             (fields.city.is_none() && fields.server.is_none())
                 || fields
@@ -687,6 +696,17 @@ mod tests {
         update_profile(&mut text, &number, None).unwrap();
         assert_eq!(*text, format!("account_id = \"{ACCOUNT}\"\n{custom}"));
         assert!(update_profile(&mut text, &number, Some("US")).is_err());
+    }
+
+    #[test]
+    fn system_login_rejects_an_invalid_country_before_requesting_the_account() {
+        let error = ServiceConfig::login(
+            Some("France"),
+            || panic!("unexpected account request"),
+            || panic!("unexpected device lookup"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("country code"));
     }
 
     #[test]

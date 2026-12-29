@@ -1,7 +1,7 @@
 //! Only trust the kernel's device data, never an interface name in an engine log.
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,11 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::INTERFACE;
-use crate::check_stop;
+use crate::{check_stop, run_helper};
+
+// Each query describes one device, route or rule priority, never a full dump.
+const MAX_IP_BYTES: usize = 64 * 1024;
+pub(super) const TUN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Link {
@@ -47,7 +51,7 @@ fn parse(output: &[u8], index: u32) -> Result<Link> {
     Ok(Link { index, addresses })
 }
 
-pub(super) fn ip() -> Result<&'static Path> {
+fn ip() -> Result<&'static Path> {
     option_env!("DEXGRAM_IP")
         .into_iter()
         .chain([
@@ -59,6 +63,19 @@ pub(super) fn ip() -> Result<&'static Path> {
         .map(Path::new)
         .find(|path| path.is_absolute() && path.is_file())
         .context("Cannot locate ip. Install iproute2.")
+}
+
+pub(super) fn query(args: &[&str], timeout: Duration, stop: Option<&AtomicBool>) -> Result<Output> {
+    let mut command = Command::new(ip()?);
+    command
+        .env_clear()
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    run_helper(&mut command, MAX_IP_BYTES, timeout, stop).context("Cannot execute iproute2.")
 }
 
 pub(super) fn ensure_free() -> Result<()> {
@@ -75,11 +92,7 @@ pub(crate) fn preflight() -> Result<()> {
         Path::new("/sys/class/net").is_dir(),
         "The system firewall requires sysfs."
     );
-    let output = Command::new(ip()?)
-        .env_clear()
-        .current_dir("/")
-        .args(["-j", "link", "show", "dev", "lo"])
-        .output()?;
+    let output = query(&["-j", "link", "show", "dev", "lo"], TUN_TIMEOUT, None)?;
     let interfaces: Vec<serde_json::Value> =
         serde_json::from_slice(&output.stdout).context("iproute2 must support JSON output.")?;
     ensure!(
@@ -91,7 +104,7 @@ pub(crate) fn preflight() -> Result<()> {
 
 pub(super) fn ready(stop: &AtomicBool) -> Result<Link> {
     let path = Path::new("/sys/class/net").join(INTERFACE);
-    wait_for_tun(&path, stop, Duration::from_secs(5))
+    wait_for_tun(&path, stop, TUN_TIMEOUT)
 }
 
 fn wait_for_tun(path: &Path, stop: &AtomicBool, timeout: Duration) -> Result<Link> {
@@ -110,11 +123,11 @@ fn wait_for_tun(path: &Path, stop: &AtomicBool, timeout: Duration) -> Result<Lin
                 let index = std::fs::read_to_string(&index_path)?
                     .trim()
                     .parse::<u32>()?;
-                let output = Command::new(ip()?)
-                    .env_clear()
-                    .current_dir("/")
-                    .args(["-j", "address", "show", "dev", INTERFACE])
-                    .output()?;
+                let output = query(
+                    &["-j", "address", "show", "dev", INTERFACE],
+                    timeout.saturating_sub(start.elapsed()),
+                    Some(stop),
+                )?;
                 ensure!(
                     output.status.success(),
                     "Cannot read TUN addresses with iproute2."

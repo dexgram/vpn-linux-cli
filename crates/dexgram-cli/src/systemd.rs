@@ -16,6 +16,12 @@ use dexgram_vpn::{Client, Mode, ServiceConfig};
 use crate::control::ServiceCatalog;
 
 const UNIT: &str = "dexgram-vpn.service";
+// Only the three requested state properties or a job acknowledgement.
+const MAX_REPLY_BYTES: usize = 4096;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+// The shipped unit allows 90 seconds to stop and four minutes to start.
+// Allow one additional bus query interval to receive the final job status.
+const JOB_TIMEOUT: Duration = Duration::from_secs(90 + 240 + 30);
 
 fn systemctl() -> Result<&'static Path> {
     option_env!("DEXGRAM_SYSTEMCTL")
@@ -32,7 +38,8 @@ fn systemctl() -> Result<&'static Path> {
 
 fn run(program: &Path, args: &[&str]) -> Result<String> {
     // Neither the client's PATH nor a caller-selected bus may redirect a root command.
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .env_clear()
         .env("LC_ALL", "C")
         .current_dir("/")
@@ -40,8 +47,15 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         .arg(UNIT)
         .stdin(Stdio::null())
-        .output()
-        .context("Cannot execute systemctl.")?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let timeout = if args.first() == Some(&"show") {
+        QUERY_TIMEOUT
+    } else {
+        JOB_TIMEOUT
+    };
+    let output = dexgram_vpn::run_helper(&mut command, MAX_REPLY_BYTES, timeout, None)
+        .context("Cannot complete systemctl. Check 'sudo systemctl status dexgram-vpn'.")?;
     ensure!(
         output.status.success(),
         "systemctl {} {UNIT} failed. Check 'sudo systemctl status dexgram-vpn'.",
@@ -88,8 +102,8 @@ fn check_switch(catalog: ServiceCatalog, destination: &Selection) -> Result<()> 
         // An older service still checks the destination during startup.
         // Only this explicit legacy reply permits deferring the check.
         ServiceCatalog::Legacy => {
-            eprintln!(
-                "No server list from the running service. It will check the destination on restart."
+            crate::cli::diagnostic(
+                "No server list from the running service. It will check the destination on restart.",
             );
             Ok(())
         }
@@ -147,9 +161,9 @@ pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
         },
     )?;
     match crate::control::status() {
-        Ok(Some(status)) => println!("{status}"),
-        Ok(None) | Err(_) => eprintln!(
-            "systemctl completed, but the VPN status is unavailable. Check 'sudo dexgram-vpn status'."
+        Ok(Some(status)) => crate::cli::output(status)?,
+        Ok(None) | Err(_) => crate::cli::diagnostic(
+            "systemctl completed, but the VPN status is unavailable. Check 'sudo dexgram-vpn status'.",
         ),
     }
     Ok(())

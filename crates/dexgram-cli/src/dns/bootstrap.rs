@@ -24,6 +24,12 @@ const A: u16 = 1;
 const AAAA: u16 = 28;
 const CNAME: u16 = 5;
 const MAX_MESSAGE: usize = u16::MAX as usize;
+// Cap both work on unrelated answers and the peers granted per address family.
+const MAX_ANSWERS: u16 = 128;
+const MAX_PEERS_PER_FAMILY: usize = 32;
+// A 255-byte name fits 127 one-byte labels and the root. Allow another
+// 32 compression pointers without walking an arbitrary packet-sized chain.
+const MAX_NAME_STEPS: usize = 160;
 
 pub(crate) fn resolve(
     guard: &mut Protection,
@@ -104,7 +110,7 @@ fn answers(data: &[u8], host: &str, kind: u16) -> Result<Vec<IpAddr>> {
         "{BAD_RESPONSE}"
     );
     let count = u16::from_be_bytes([data[6], data[7]]);
-    ensure!(count <= 128, "{BAD_RESPONSE}");
+    ensure!(count <= MAX_ANSWERS, "{BAD_RESPONSE}");
     let mut cursor = 12;
     let question = name(data, &mut cursor)?;
     let [hi, lo] = kind.to_be_bytes();
@@ -144,7 +150,7 @@ fn answers(data: &[u8], host: &str, kind: u16) -> Result<Vec<IpAddr>> {
     let mut addresses = Vec::new();
     for (owner, ip) in records {
         if owner == expected && !addresses.contains(&ip) {
-            ensure!(addresses.len() < 32, "{BAD_RESPONSE}");
+            ensure!(addresses.len() < MAX_PEERS_PER_FAMILY, "{BAD_RESPONSE}");
             addresses.push(ip);
         }
     }
@@ -166,7 +172,7 @@ fn name(data: &[u8], cursor: &mut usize) -> Result<String> {
     let mut pos = *cursor;
     let mut jumped = false;
     let mut result = String::new();
-    for _ in 0..160 {
+    for _ in 0..MAX_NAME_STEPS {
         let len = *data.get(pos).context(BAD_RESPONSE)? as usize;
         if len & 0xc0 == 0xc0 {
             let target = ((len & 63) << 8) | *data.get(pos + 1).context(BAD_RESPONSE)? as usize;
@@ -225,6 +231,33 @@ mod tests {
         assert_eq!(addrs.iter().filter(|a| a.is_ipv4()).count(), 2);
         assert_eq!(addrs.iter().filter(|a| a.is_ipv6()).count(), 2);
         assert!(addrs.iter().all(|a| a.port() == 443));
+    }
+
+    #[test]
+    fn answer_and_name_work_limits_are_inclusive() {
+        let mut data = response(A, 128);
+        for _ in 0..128 {
+            record(&mut data, &[0xc0, 12], A, &[192, 0, 2, 1]);
+        }
+        assert_eq!(answers(&data, "api.test", A).unwrap().len(), 1);
+        data[7] += 1;
+        record(&mut data, &[0xc0, 12], A, &[192, 0, 2, 1]);
+        assert!(answers(&data, "api.test", A).is_err());
+
+        // A label and root terminator leave room for 158 backward pointers.
+        let mut data = vec![0; 12];
+        data.extend_from_slice(b"\x01a\x00");
+        let mut offset = 12;
+        for _ in 0..158 {
+            let pointer = 0xc000 | u16::try_from(offset).unwrap();
+            offset = data.len();
+            data.extend(pointer.to_be_bytes());
+        }
+        let mut cursor = offset;
+        assert_eq!(name(&data, &mut cursor).unwrap(), "a");
+        assert_eq!(cursor, data.len());
+        data.extend((0xc000 | u16::try_from(offset).unwrap()).to_be_bytes());
+        assert!(name(&data, &mut cursor).is_err());
     }
 
     #[test]

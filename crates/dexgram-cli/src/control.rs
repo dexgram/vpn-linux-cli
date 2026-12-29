@@ -21,6 +21,11 @@ const SWITCH_TUN: u8 = b'T';
 const ACCEPTED: &str = "Switching destination. Run 'dexgram-vpn status' to check the connection.";
 const MAX_SELECTION: u64 = 2048;
 const MAX_CATALOG: u64 = 8 * 1024 * 1024;
+// Keep short replies readable by existing clients. The longest TUN label
+// (including its DNS warning) fits in 128 bytes before the live LAN check.
+const MAX_REPLY_BYTES: usize = 2048;
+const LAN_WARNING: &str = " · Warning — /etc/resolv.conf lists only LAN DNS servers. The kill switch blocks direct DNS to them. Check systemd-resolved.";
+pub const MAX_LOCATION_BYTES: usize = MAX_REPLY_BYTES - LAN_WARNING.len() - 128;
 const UNAVAILABLE: &str = "No system catalog.";
 
 pub type SwitchHandler = Arc<dyn Fn(Selection, bool) -> Result<()> + Send + Sync>;
@@ -114,7 +119,11 @@ fn exchange(action: u8, payload: &[u8]) -> Result<Option<String>> {
 }
 
 fn read_response(action: u8, stream: impl Read) -> Result<String> {
-    let limit = if action == CATALOG { MAX_CATALOG } else { 2048 };
+    let limit = if action == CATALOG {
+        MAX_CATALOG
+    } else {
+        MAX_REPLY_BYTES as u64
+    };
     let mut response = String::new();
     stream.take(limit + 1).read_to_string(&mut response)?;
     ensure!(
@@ -165,9 +174,10 @@ struct Status {
 impl Status {
     fn render(mut self, lan_only: impl FnOnce() -> bool) -> String {
         if self.protected_tun && lan_only() {
-            self.text.push_str(
-                " · Warning — /etc/resolv.conf lists only LAN DNS servers. The kill switch blocks direct DNS to them. Check systemd-resolved.",
-            );
+            self.text.push_str(LAN_WARNING);
+        }
+        if self.text.len() > MAX_REPLY_BYTES {
+            return "Status unavailable.".into();
         }
         self.text
     }
@@ -220,7 +230,9 @@ fn serve(
                         Err(error) => format!("{error}{}", crate::cli::server_list_hint(&error)),
                     };
                     if let Err(error) = stream.write_all(message.as_bytes()) {
-                        eprintln!("Warning — cannot deliver the switch response. {error}");
+                        crate::cli::diagnostic(format_args!(
+                            "Warning — cannot deliver the switch response. {error}"
+                        ));
                     }
                 })
                 .context("Cannot start a destination switch.")?,
@@ -246,9 +258,13 @@ fn peer_disconnected(error: &anyhow::Error) -> bool {
 
 fn reap_switch(pending: &mut Option<thread::JoinHandle<()>>) {
     if let Some(job) = pending.take_if(|job| job.is_finished()) {
-        if job.join().is_err() {
-            eprintln!("Warning — destination switch worker panicked.");
-        }
+        join_switch(job);
+    }
+}
+
+fn join_switch(job: thread::JoinHandle<()>) {
+    if job.join().is_err() {
+        crate::cli::diagnostic("Warning — destination switch worker panicked.");
     }
 }
 
@@ -258,15 +274,25 @@ pub struct Control {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+pub fn bind() -> Result<UnixListener> {
+    let listener = UnixListener::bind_addr(&address()?)
+        .context("Cannot bind the control socket. Run dexgram-vpn status")?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
 impl Control {
     pub fn start(
         stop: Arc<AtomicBool>,
-        switch: Option<SwitchHandler>,
+        switch: Option<(&UnixListener, SwitchHandler)>,
         catalog: Option<Arc<OnceLock<Catalog>>>,
     ) -> Result<Self> {
-        let listener = UnixListener::bind_addr(&address()?)
-            .context("Cannot bind the control socket. Run dexgram-vpn status")?;
-        listener.set_nonblocking(true)?;
+        // The foreground owner retains the bound socket and queued requests
+        // while the old worker exits and the new tunnel starts.
+        let (listener, switch) = match switch {
+            Some((socket, handler)) => (socket.try_clone()?, Some(handler)),
+            None => (bind()?, None),
+        };
         let message = Arc::new(Mutex::new(Status {
             text: "Connecting.".into(),
             protected_tun: false,
@@ -287,7 +313,9 @@ impl Control {
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(error) => {
-                            eprintln!("Warning — the VPN control socket is unavailable. {error}");
+                            crate::cli::diagnostic(format_args!(
+                                "Warning — the VPN control socket is unavailable. {error}"
+                            ));
                             break;
                         }
                     };
@@ -304,15 +332,19 @@ impl Control {
                         &mut pending,
                     ) {
                         if !peer_disconnected(&error) {
-                            eprintln!("Warning — control request failed. {error}");
+                            crate::cli::diagnostic(format_args!(
+                                "Warning — control request failed. {error}"
+                            ));
                         }
                     }
                 }
-                // Do not block disconnect waiting for a keyring prompt. The
-                // foreground handler rechecks stop before handing off a secret.
-                reap_switch(&mut pending);
-                if pending.is_some() && closed.load(Ordering::Acquire) {
-                    stop.store(true, Ordering::Release);
+                // Cancel a pending keyring lookup before joining its owner.
+                // A failed accept alone is not a request to release the TUN.
+                if let Some(job) = pending {
+                    if closed.load(Ordering::Acquire) {
+                        stop.store(true, Ordering::Release);
+                    }
+                    join_switch(job);
                 }
             })
             .context("Cannot start the VPN control socket worker.")?;
@@ -347,10 +379,7 @@ impl Drop for Control {
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             if worker.join().is_err() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Warning — VPN control socket worker panicked."
-                );
+                crate::cli::diagnostic("Warning — VPN control socket worker panicked.");
             }
         }
     }
@@ -406,6 +435,55 @@ mod tests {
             })
             .collect();
         Catalog::from_snapshot(&serde_json::to_vec(&rows).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn status_keeps_the_selected_domain_even_when_the_city_is_too_long() {
+        let city = "象".repeat(1024);
+        let data = serde_json::json!([{
+            "country":"NL", "city":city, "domain":"long.test", "ipv4":"192.0.2.5"
+        }]);
+        let servers = Catalog::from_snapshot(&serde_json::to_vec(&data).unwrap())
+            .unwrap()
+            .into_servers();
+        let channel = Control {
+            message: Arc::new(Mutex::new(Status::default())),
+            done: Arc::default(),
+            worker: None,
+        };
+        let mut status = crate::ConnectionStatus {
+            location: String::new(),
+            protected_tun: true,
+            dns: "TrustTunnel default",
+            dns_issue: false,
+        };
+        let online = AtomicBool::new(false);
+        use crate::{Event, Mode};
+        for event in [
+            Event::Connecting(&servers[0]),
+            Event::Verifying(1080),
+            Event::Connected(Mode::Socks(1080)),
+            Event::Recovering,
+            Event::Connected(Mode::Tun),
+            Event::DnsWarning,
+        ] {
+            status.update(&channel, &online, &event);
+            let line = channel.message.lock().unwrap().clone().render(|| true);
+            assert_eq!(read_response(STATUS, line.as_bytes()).unwrap(), line);
+            assert!(line.contains("NL") && line.contains("long.test"));
+            if matches!(event, Event::DnsWarning) {
+                assert!(line.contains("system DNS setup unconfirmed") && line.contains("LAN DNS"));
+            }
+        }
+        assert_eq!(servers[0].city, city);
+    }
+
+    #[test]
+    fn short_control_responses_have_a_byte_limit() {
+        let mut text = "é".repeat(1024);
+        assert_eq!(read_response(STATUS, text.as_bytes()).unwrap(), text);
+        text.push('x');
+        assert!(read_response(STATUS, text.as_bytes()).is_err());
     }
 
     #[test]
@@ -521,7 +599,13 @@ mod tests {
             assert!(!tun);
             Ok(())
         });
-        let control = Control::start(Arc::clone(&stop), Some(handler), None).unwrap();
+        let socket = bind().unwrap();
+        let control = Control::start(
+            Arc::clone(&stop),
+            Some((&socket, Arc::clone(&handler))),
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             system_catalog().unwrap(),
             ServiceCatalog::Unavailable
@@ -543,6 +627,14 @@ mod tests {
         );
         assert!(stop.load(Ordering::Relaxed));
         drop(control);
+        // Queue a request in the handoff gap without replaying it.
+        let mut queued = UnixStream::connect_addr(&address().unwrap()).unwrap();
+        check_peer(&queued, Duration::from_secs(2)).unwrap();
+        queued.write_all(&[STATUS]).unwrap();
+        let next = Control::start(Arc::default(), Some((&socket, handler)), None).unwrap();
+        assert_eq!(read_response(STATUS, queued).unwrap(), "Connecting.");
+        drop(next);
+        drop(socket);
         assert_eq!(status().unwrap(), None);
         let _service = Control::start(
             Arc::default(),

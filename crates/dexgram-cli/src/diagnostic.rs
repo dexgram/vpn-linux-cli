@@ -5,6 +5,7 @@
 #[derive(Default)]
 pub(crate) struct Diagnostic {
     pub connected: bool,
+    generation: u64,
     pub dns_issue: bool,
     reached: bool,
     ping_failed: bool,
@@ -16,6 +17,11 @@ pub(crate) struct Diagnostic {
 }
 
 impl Diagnostic {
+    // A disconnect and reconnect can both occur within one poll or health request.
+    pub fn connection(&self) -> Option<u64> {
+        self.connected.then_some(self.generation)
+    }
+
     pub fn observe(&mut self, line: &str) {
         let lower = line.to_ascii_lowercase();
         if lower.contains("system dns servers are not set")
@@ -27,6 +33,7 @@ impl Diagnostic {
         if lower.contains("successfully connected to endpoint") {
             *self = Self {
                 connected: true,
+                generation: self.generation.wrapping_add(u64::from(!self.connected)),
                 dns_issue: self.dns_issue,
                 reached: true,
                 ..Self::default()

@@ -23,10 +23,15 @@ pub(super) fn class_id(uid: u32) -> u32 {
 }
 
 pub(super) fn check_kernel() -> Result<()> {
-    let controllers = fs::read_to_string("/proc/cgroups").context(REQUIRED)?;
+    check_controller(Path::new("/proc"))
+}
+
+fn check_controller(proc: &Path) -> Result<()> {
+    let controllers = fs::read_to_string(proc.join("cgroups")).context(REQUIRED)?;
     // The enabled column alone may not reflect a cgroup_no_v1 boot
     // restriction. The supervisor still tests the actual controller.
-    let boot = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let boot = fs::read_to_string(proc.join("cmdline"))
+        .context("Cannot read /proc/cmdline to check net_cls boot restrictions.")?;
     require_controller(&controllers, &boot)
 }
 
@@ -182,11 +187,20 @@ impl Classifier {
         )?;
         let result = self.attach_peer(peer, &path, created);
         if created && result.is_err() {
-            if let Err(error) = remove_group(&path) {
-                crate::warn(format_args!("cannot remove a new network class. {error}"));
-            }
+            return crate::with_cleanup(
+                result,
+                remove_group(&path).context("Cannot remove a new network class."),
+            );
         }
         result
+    }
+
+    pub(super) fn close(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.mounted_here) {
+            unmount(&self.root, UnmountFlags::empty())
+                .context("Cannot unmount the private network classifier.")?;
+        }
+        Ok(())
     }
 
     fn attach_peer(&self, peer: &super::exclude::Peer, path: &Path, created: bool) -> Result<u64> {
@@ -271,12 +285,8 @@ fn create_directory(path: &Path) -> Result<bool> {
 
 impl Drop for Classifier {
     fn drop(&mut self) {
-        if self.mounted_here {
-            if let Err(error) = unmount(&self.root, UnmountFlags::empty()) {
-                crate::warn(format_args!(
-                    "cannot unmount the private network classifier. {error}"
-                ));
-            }
+        if let Err(error) = self.close() {
+            crate::warn(format_args!("{error:#}"));
         }
     }
 }
@@ -305,6 +315,20 @@ mod tests {
         };
         let error = broken.populated(1000).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn unreadable_boot_options_cannot_confirm_controller_support() {
+        let state = crate::device::tests::StateDir::new();
+        fs::write(state.base().join("cgroups"), "net_cls 0 1 1\n").unwrap();
+        let error = check_controller(state.base()).unwrap_err();
+        assert!(error.to_string().contains("cmdline"));
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+        fs::write(state.base().join("cmdline"), "").unwrap();
+        check_controller(state.base()).unwrap();
     }
 
     #[test]

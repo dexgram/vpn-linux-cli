@@ -416,7 +416,9 @@ in private directories (`0700`). An absolute `XDG_CONFIG_HOME` replaces
 - Personal keyring login needs `secret-tool` and an unlocked Secret Service
   session. Debian and Ubuntu provide `secret-tool` in `libsecret-tools`.
   On NixOS, add `pkgs.libsecret` to your system packages or use
-  `nix-build --arg withKeyring true` for a local build.
+  `nix-build --arg withKeyring true` for a local build. Each keyring
+  operation has a one-minute timeout. A concurrent edit can cancel a
+  profile change. Check the current profile before retrying.
 - `list` and `connect` use the personal profile as a regular user. As root,
   they use the system profile when present. Add `--system` to require it
   or `--personal` to use your own profile under `sudo`.
@@ -441,6 +443,10 @@ usual network settings. Other local users can also access the proxy.
 If you started the proxy with a saved account, run `dexgram-vpn connect AT`
 in another terminal as the same user to switch for this session. Stop with
 Ctrl+C or `dexgram-vpn disconnect`.
+
+During recovery, `dexgram-vpn status` reports reconnection and then traffic
+verification. The proxy must pass a fresh `/health` check before the CLI
+reports it connected again. This check uses the existing VPN credentials.
 
 ### Choose a server
 
@@ -556,7 +562,10 @@ cargo build --locked --release -p dexgram-cli
 ./target/release/dexgram-vpn check FR
 ```
 
-You can also supply `trusttunnel_client` on `PATH` or with `--client PATH`.
+Regular users can also supply `trusttunnel_client` on `PATH`. As root the
+CLI only searches the bundled location, the engine path set at build time
+and `/opt/trusttunnel_client/`. It ignores `PATH` and `HOME` for engine
+discovery. Use `--client PATH` to select an engine you trust explicitly.
 On NixOS, `nix-build` provides both executables. Run
 `./result/bin/dexgram-vpn check FR` or use
 `nix-shell --run 'cargo run --locked -- check FR'`.

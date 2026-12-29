@@ -106,6 +106,12 @@ fn settings(
 }
 
 pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool, dns: &[String]) -> Result<File> {
+    sealed_input(settings(access, mode, ipv4_only, dns)?.as_bytes())
+}
+
+// Prepare all input before spawning a helper. A full input pipe must never
+// prevent the supervisor from draining output or enforcing its deadline.
+pub(super) fn sealed_input(data: &[u8]) -> Result<File> {
     let fd = memfd_create(
         "dexgram-vpn",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -113,7 +119,7 @@ pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool, dns: &[String])
     .context("The kernel must allow memfd_create for in-memory configuration.")?;
     let mut file = File::from(fd);
     file.set_permissions(Permissions::from_mode(0o600))?;
-    file.write_all(settings(access, mode, ipv4_only, dns)?.as_bytes())?;
+    file.write_all(data)?;
     file.rewind()?;
     fcntl_add_seals(
         &file,

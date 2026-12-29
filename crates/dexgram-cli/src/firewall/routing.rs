@@ -1,7 +1,6 @@
 //! Policy routing for sockets explicitly excluded from the protected TUN.
 //! Never replace a route, flush a table or change a host sysctl.
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -14,16 +13,12 @@ pub(super) const MARK: &str = "0x44475801";
 const PRIORITY: &str = "30799";
 const PROTOCOL: &str = "211";
 const MAIN: &str = "254";
+const IPV6_INTERFACES: &str = "/proc/net/if_inet6";
 
 fn ip(family: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new(interface::ip()?)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .current_dir("/")
-        .args([family, "-j", "-N"])
-        .args(args)
-        .output()
-        .context("Cannot execute iproute2 for application exclusions.")?;
+    let mut query = vec![family, "-j", "-N"];
+    query.extend_from_slice(args);
+    let output = interface::query(&query, interface::TUN_TIMEOUT, None)?;
     ensure!(
         output.status.success(),
         "ip {family} {} failed.",
@@ -32,8 +27,13 @@ fn ip(family: &str, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn families() -> impl Iterator<Item = &'static str> {
-    std::iter::once("-4").chain(Path::new("/proc/net/if_inet6").exists().then_some("-6"))
+fn ipv6_available(path: &Path) -> Result<bool> {
+    path.try_exists()
+        .context("Cannot inspect IPv6 support in /proc/net/if_inet6.")
+}
+
+fn families(ipv6: bool) -> impl Iterator<Item = &'static str> {
+    std::iter::once("-4").chain(ipv6.then_some("-6"))
 }
 
 // Recovery may adopt the exact rule left by a killed supervisor. Refuse
@@ -118,14 +118,25 @@ pub(super) struct Routes {
 impl Routes {
     pub fn install() -> Result<Self> {
         let mut routes = Self::default();
-        for family in families() {
+        if let Err(error) = routes.install_rules() {
+            return crate::with_cleanup(Err(error), routes.close());
+        }
+        Ok(routes)
+    }
+
+    fn install_rules(&mut self) -> Result<()> {
+        for family in families(ipv6_available(Path::new(IPV6_INTERFACES))?) {
             if !installed(family)? {
                 change(family, "add")?;
             }
-            routes.owned.push(family);
+            self.owned.push(family);
         }
-        routes.check()?;
-        Ok(routes)
+        self.check()
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        remove_rules(self.owned.drain(..), remove_owned)
+            .context("Cannot remove DexGram exclusion routes.")
     }
 
     pub fn check(&self) -> Result<()> {
@@ -139,8 +150,13 @@ impl Routes {
             } else {
                 "2001:db8::1"
             };
-            if let Ok(data) = ip(family, &["route", "get", probe, "mark", MARK]) {
-                if let Some(dev) = direct_device(&data)? {
+            let output = interface::query(
+                &[family, "-j", "-N", "route", "get", probe, "mark", MARK],
+                interface::TUN_TIMEOUT,
+                None,
+            )?;
+            if output.status.success() {
+                if let Some(dev) = direct_device(&output.stdout)? {
                     if family == "-4" {
                         check_reverse_path(&dev)?;
                     }
@@ -156,8 +172,14 @@ impl Routes {
     }
 
     pub fn recover() -> Result<()> {
-        remove_rules(families(), remove_owned)
+        recover_rules(ipv6_available(Path::new(IPV6_INTERFACES)), remove_owned)
     }
+}
+
+fn recover_rules(ipv6: Result<bool>, remove: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    // Only confirmed absence can skip IPv6. Each removal still checks ownership.
+    let rules = families(!matches!(ipv6, Ok(false)));
+    crate::with_cleanup(ipv6.map(drop), remove_rules(rules, remove))
 }
 
 fn remove_rules(
@@ -177,10 +199,8 @@ fn remove_rules(
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        if let Err(error) = remove_rules(self.owned.drain(..), remove_owned) {
-            crate::warn(format_args!(
-                "cannot remove DexGram exclusion rules. {error}"
-            ));
+        if let Err(error) = self.close() {
+            crate::warn(format_args!("{error:#}"));
         }
     }
 }
@@ -188,6 +208,27 @@ impl Drop for Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_ipv6_detection_still_checks_both_rules_on_recovery() {
+        let state = crate::device::tests::StateDir::new();
+        let link = state.base().join("if_inet6");
+        assert!(!ipv6_available(&link).unwrap());
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        let mut attempted = Vec::new();
+        let error = recover_rules(ipv6_available(&link), |family| {
+            attempted.push(family.to_owned());
+            anyhow::bail!("cannot inspect {family}")
+        })
+        .unwrap_err();
+        assert_eq!(attempted, ["-4", "-6"]);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("IPv6")
+                && message.contains("inspect -4")
+                && message.contains("inspect -6")
+        );
+    }
 
     #[test]
     fn recovery_attempts_both_families_and_reports_each_failure() {

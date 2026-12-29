@@ -23,6 +23,8 @@ use super::{
 use crate::private::PrivateDir;
 
 const READY: &str = "ready";
+// The one-KiB reader reserves a byte to distinguish oversized diagnostics.
+const MAX_REPLY_BYTES: u64 = 1023;
 const REGISTRY: &str = "network-classes";
 const MAX_REGISTRY_BYTES: u64 = 32 * 1024;
 
@@ -69,11 +71,13 @@ pub fn ready() -> Result<()> {
 fn confirm(stream: impl Read) -> Result<()> {
     let mut reply = String::new();
     stream
-        .take(1024)
+        .take(MAX_REPLY_BYTES + 1)
         .read_to_string(&mut reply)
         .context("The VPN did not confirm the exclusion.")?;
     ensure!(
-        !reply.is_empty() && reply.len() < 1024 && !reply.chars().any(char::is_control),
+        !reply.is_empty()
+            && reply.len() as u64 <= MAX_REPLY_BYTES
+            && !reply.chars().any(char::is_control),
         "The VPN did not confirm the exclusion."
     );
     ensure!(reply == READY, "{reply}");
@@ -244,6 +248,18 @@ impl Exclusions {
 }
 
 impl<R: Runner> Protection<R> {
+    pub(super) fn close_exclusions(&mut self) -> Result<()> {
+        let Some(mut session) = self.exclusions.take() else {
+            return Ok(());
+        };
+        let routes = session.routes.as_mut().map_or(Ok(()), Routes::close);
+        let classifier = session
+            .classifier
+            .as_mut()
+            .map_or(Ok(()), Classifier::close);
+        crate::with_cleanup(routes, classifier)
+    }
+
     pub(super) fn listen_for_exclusions(&mut self, link: Link) -> Result<()> {
         match Exclusions::listen(link) {
             Ok(session) => self.exclusions = Some(session),
@@ -266,9 +282,12 @@ impl<R: Runner> Protection<R> {
         if let Err(error) = &result {
             // A rejected transaction must leave the previous policy intact.
             // A failed readback after commit is a firewall integrity error.
-            self.nft
-                .verify(&self.expected)
-                .context("Cannot verify the firewall after an exclusion failed.")?;
+            if let Err(verification) = self.nft.verify(&self.expected) {
+                let recovery = self.integrity_failure(
+                    verification.context("Cannot verify the firewall after an exclusion failed."),
+                );
+                return crate::with_cleanup(result, recovery);
+            }
             if request.is_none() {
                 crate::warn(format_args!(
                     "cannot update application exclusions. {error:#}"
@@ -331,7 +350,9 @@ impl<R: Runner> Protection<R> {
         };
         if classes.is_empty() {
             self.expected = self.nft.apply(policy(Phase::Connected(&session.link)))?;
-            session.routes = None;
+            if let Some(mut routes) = session.routes.take() {
+                routes.close()?;
+            }
         } else {
             let split = || policy(Phase::Excluding(&session.link, &classes));
             self.nft.check(split()).context("Application exclusions require nftables meta cgroup (net_cls), conntrack and NAT support.")?;
@@ -367,6 +388,17 @@ impl<R: Runner> Protection<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_exclusion_errors_do_not_report_a_partial_message() {
+        let text = "x".repeat(1023);
+        assert_eq!(confirm(text.as_bytes()).unwrap_err().to_string(), text);
+        let long = format!("{text}x");
+        assert_eq!(
+            confirm(long.as_bytes()).unwrap_err().to_string(),
+            "The VPN did not confirm the exclusion."
+        );
+    }
 
     #[test]
     fn only_a_complete_positive_reply_allows_the_application_to_start() {

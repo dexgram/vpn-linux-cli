@@ -270,6 +270,144 @@ fn corrupt_lockdown_keeps_boot_and_teardown_blocked_without_peers() {
 }
 
 #[test]
+fn teardown_reports_both_the_engine_failure_and_the_rejected_block() {
+    let host = Host::new();
+    let error = host
+        .session(&AtomicBool::new(false), false, |guard| {
+            guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+            host.reject.set(true);
+            anyhow::bail!("engine failed")
+        })
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("engine failed") && message.contains("simulated failure"),
+        "{message}"
+    );
+    assert!(!message.contains("Internet blocked"));
+    assert_eq!(host.phase().as_deref(), Some("connecting"));
+    assert!(host.lock().unwrap().lease().unwrap().is_some());
+}
+
+#[test]
+fn teardown_preserves_an_engine_failure_when_the_lock_is_unavailable() {
+    let host = Host::new();
+    let first = Cell::new(true);
+    let error = tun_session(
+        KillSwitch::default(),
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        || {
+            ensure!(first.replace(false), "lock failed");
+            host.lock()
+        },
+        || Ok(Firewall(&host)),
+        |guard| {
+            guard.unwrap().connecting(vec!["192.0.2.3:443".parse()?])?;
+            anyhow::bail!("engine failed")
+        },
+    )
+    .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("engine failed") && message.contains("lock failed"),
+        "{message}"
+    );
+    assert!(message.contains("Internet blocked"));
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+}
+
+#[test]
+fn a_failed_release_during_cancellation_is_not_a_clean_stop() {
+    let host = Host::new();
+    let stop = AtomicBool::new(false);
+    let error = host
+        .session(&stop, false, |_| {
+            host.reject.set(true);
+            stop.store(true, Ordering::Relaxed);
+            Err(StopRequested.into())
+        })
+        .unwrap_err();
+    assert!(!error.is::<StopRequested>());
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("Connection interrupted") && message.contains("simulated failure"),
+        "{message}"
+    );
+}
+
+#[test]
+fn failed_removal_reports_the_saved_lockdown_preference() {
+    let host = Host::new();
+    host.set(true);
+    host.reject.set(true);
+    let error = update_lockdown(
+        host.lock().unwrap(),
+        KillSwitch::default(),
+        Some(false),
+        |_| Ok(Firewall(&host)),
+    )
+    .unwrap_err();
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+    assert_eq!(host.lock().unwrap().preference().unwrap(), Some(false));
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("simulated failure")
+            && message.contains("lockdown is off")
+            && message.contains("firewall status"),
+        "{message}"
+    );
+}
+
+#[test]
+fn failed_stale_route_cleanup_blocks_the_old_exits_and_reports_both_failures() {
+    let host = Host::new();
+    let nft = Firewall(&host);
+    let settings = KillSwitch::default();
+    let link = interface::Link {
+        index: 3,
+        addresses: vec!["172.16.0.2".parse().unwrap()],
+    };
+    let classes = exclude::Classes::from([(1000, 7)]);
+    let stale = Policy {
+        phase: Phase::Excluding(&link, &classes),
+        ..settings.blocked()
+    };
+    for rejected in [false, true] {
+        host.rules.replace(Some(stale.batch(false)));
+        host.reject.set(rejected);
+        let error =
+            recover_exclusions(&nft, settings, || anyhow::bail!("route conflict")).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("route conflict"));
+        assert_eq!(message.contains("simulated failure"), rejected);
+        if !rejected {
+            assert_eq!(host.phase().as_deref(), Some("blocked"));
+            recover_exclusions(&nft, settings, || panic!("no stale exclusions")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn failed_integrity_recovery_keeps_the_cause_and_attempts_final_blocking() {
+    let host = Host::new();
+    let error = host
+        .session(&AtomicBool::new(false), false, |guard| {
+            host.rules.replace(None);
+            host.reject.set(true);
+            guard.checked -= Duration::from_secs(3);
+            guard.verify()
+        })
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("missing table") && message.contains("simulated failure"),
+        "{message}"
+    );
+    assert_eq!(host.phase().as_deref(), Some("blocked"));
+}
+
+#[test]
 fn teardown_blocks_even_if_the_preference_lock_becomes_unavailable() {
     let host = Host::new();
     let first = Cell::new(true);
