@@ -347,6 +347,30 @@ the old filters and persists across reboots. You can
 [switch destinations](docs/systemd.md#change-the-destination) without
 running `login` again.
 
+## Read JSON from the CLI
+
+Use `--json` on `list` (also called `servers`) or `status` for scripts
+and desktop applications. The default table and status text are unchanged.
+
+```sh
+dexgram-vpn list --personal --json
+dexgram-vpn list FR --json
+dexgram-vpn status --json
+sudo dexgram-vpn status --json
+```
+
+Each successful query writes one versioned JSON document to stdout.
+Diagnostics go to stderr. For `list --json`, sign in first or pass the
+account through `--account-stdin`. A missing account never triggers a
+terminal prompt in this mode.
+
+`status --json` checks the effective Linux user's connection. Use the
+last command for the system service. A disconnected client returns
+`{"version":1,"state":"disconnected"}` with exit code 0. If the running
+VPN cannot supply a reliable status, the CLI reports `unavailable` and
+exits with code 1. See the [JSON contract](docs/cli-json.md) for all
+states, fields and exit codes.
+
 ## Exclude an application
 
 > [!WARNING]

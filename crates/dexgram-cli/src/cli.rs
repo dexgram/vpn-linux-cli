@@ -57,7 +57,11 @@ pub enum Action {
     /// Forget the personal account and keep the system profile and device ID.
     Logout,
     /// Show the connection status for the current Linux user.
-    Status,
+    Status {
+        /// Print a versioned JSON snapshot. An unavailable status returns exit code 1.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the current Linux user's connection.
     Disconnect,
     /// Control persistent system-wide blocking outside a TUN session (root).
@@ -87,6 +91,10 @@ pub enum Action {
         selection: CountrySelection,
         #[command(flatten)]
         profile: Profile,
+
+        /// Print one versioned JSON document. Use a saved account or --account-stdin.
+        #[arg(long)]
+        json: bool,
     },
     /// Verify traffic, diagnose failed probes and stop the proxy.
     Check {
@@ -493,6 +501,10 @@ mod tests {
             "login --system --country fr --account-stdin",
             "logout",
             "list",
+            "list --json",
+            "servers --json --personal --city Québec",
+            "list --system AT --json",
+            "list --json --account-stdin",
             "list AT --system",
             "list --personal --server vpn.example.org",
             "connect AT",
@@ -500,6 +512,7 @@ mod tests {
             "connect --system --server vpn.example.org",
             "connect --personal FR --tun",
             "status",
+            "status --json",
             "disconnect",
             "service",
             "service --check-config",

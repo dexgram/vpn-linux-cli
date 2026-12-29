@@ -1,0 +1,134 @@
+# Linux CLI JSON contract
+
+The Linux CLI supports `--json` on `list`, its alias `servers` and `status`.
+Place the flag after the command. Without it, the CLI prints the usual table
+or status message.
+
+## Reading a response
+
+Capture stdout and stderr separately. Each response is one UTF-8 JSON object
+followed by a newline. Diagnostics, including notices about saved profiles
+and cached loads, go to stderr. Read the exit code even when stdout contains
+valid JSON.
+
+| Command | Exit code | stdout |
+|---|---|---|
+| `list --json` or `servers --json` | 0 | A nonempty server list |
+| `list --json` or `servers --json` | 1 | Empty on account, filter, catalog or API failure, including no matches |
+| `status --json` | 0 | A connection snapshot, including `disconnected` |
+| `status --json` | 1 | An `unavailable` snapshot if the status query failed |
+| Either command | 2 | Empty on argument parsing errors, including an unsupported flag |
+
+An output failure can leave a partial document. Discard incomplete or
+malformed responses. Treat an unreadable status as unknown. A consumer
+closing a pipe early may still see a successful process exit.
+
+The integer `version` identifies the JSON contract independently of the
+package version. Check for `1` before interpreting the document. Ignore
+object key order and additional fields. Treat unknown versions, states
+and connection modes as unsupported. Keep credentials, account numbers,
+device IDs, gateway IP addresses, raw engine logs and DNS upstream URLs
+out of these documents.
+
+## Server lists
+
+```sh
+dexgram-vpn list --personal --json
+dexgram-vpn servers CA --city "Québec" --json
+sudo dexgram-vpn list --system --json
+```
+
+```json
+{"version":1,"servers":[{"country":"CA","city":"Québec","domain":"ca.test","loadRate":25,"premiumOnly":false}]}
+```
+
+The same profile selection and destination filters apply to both output
+formats. A personal query needs a saved account or a number supplied through
+`--account-stdin`. A missing account fails without prompting on the terminal.
+The keyring may still require unlocking. A system query can reuse the
+running service's catalog. Those loads reflect the time of connection.
+Listing servers never registers a device or requests VPN credentials.
+
+`servers` is ordered by increasing `loadRate`, then by `domain`. Each row has
+the following fields.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `country` | string | Two ASCII letters from the catalog |
+| `city` | string | Original city name, including Unicode characters |
+| `domain` | string | Exact server domain accepted by `--server` |
+| `loadRate` | integer | Load percentage from 0 to 100 |
+| `premiumOnly` | boolean | Whether access requires a premium plan |
+
+## Connection status
+
+```sh
+dexgram-vpn status --json
+sudo dexgram-vpn status --json
+```
+
+The query addresses the local control socket for the effective Linux user.
+The first command normally inspects a personal connection. The second
+inspects the root connection, including the system service. The query
+needs no login and does not contact the backend or test the exit country.
+
+| `state` | Additional fields | Meaning |
+|---|---|---|
+| `disconnected` | None | No control listener for this user |
+| `connecting` | Optional `server` | Starting up. The server appears once selected. |
+| `verifying` | `server`, `port` | Checking traffic through the local SOCKS5 proxy |
+| `connected` | `server`, `connection` | The supervisor confirmed the current connection |
+| `recovering` | `server` | The connection was interrupted and is awaiting confirmation |
+| `stopping` | None | Shutdown or a handoff has been requested |
+| `unavailable` | `reason` | The CLI could not obtain a reliable state |
+
+`server` contains `country`, `city` and `domain` as in the catalog.
+For status only, `city` can be `null` to keep a control reply within
+2,048 bytes. The domain still identifies the selected server. A single
+query returns a snapshot. Polling can skip intermediate states.
+
+```json
+{"version":1,"state":"disconnected"}
+```
+
+```json
+{"version":1,"state":"verifying","server":{"country":"CA","city":"Québec","domain":"ca.test"},"port":1080}
+```
+
+```json
+{"version":1,"state":"connected","server":{"country":"CA","city":"Québec","domain":"ca.test"},"connection":{"mode":"socks5","port":1080}}
+```
+
+A SOCKS5 `port` is an integer from 1 to 65535 on `127.0.0.1`. Wait for
+`connected` before using it. Recovery requires a fresh traffic check.
+
+```json
+{"version":1,"state":"connected","server":{"country":"FR","city":"Paris","domain":"fr.test"},"connection":{"mode":"tun","killSwitch":true,"dns":"custom","dnsWarning":false,"lanDnsOnly":false}}
+```
+
+| TUN field | Meaning |
+|---|---|
+| `killSwitch` | Boolean indicating whether the system kill switch is enabled for this session |
+| `dns` | `default` for TrustTunnel defaults or `custom` for configured upstreams |
+| `dnsWarning` | True if the engine reported that system DNS setup was unconfirmed |
+| `lanDnsOnly` | True when a protected session detects only LAN nameservers in `/etc/resolv.conf` at query time |
+
+A false DNS advisory cannot guarantee DNS works. For example, an unreadable
+resolver file suppresses the LAN advisory. JSON status does not inspect
+firewall rules. Blocking rules can remain after a disconnect. Use
+`sudo dexgram-vpn firewall status` for a separate [firewall check](firewall.md).
+
+### Unavailable status
+
+```json
+{"version":1,"state":"unavailable","reason":"legacy"}
+```
+
+| `reason` | Meaning |
+|---|---|
+| `legacy` | The running VPN predates structured status. Restart it with the updated CLI when convenient. Text status remains available. |
+| `control` | The query failed, timed out or received an invalid or unsupported control response. |
+| `internal` | The running process could not supply a consistent snapshot. |
+
+An unavailable status gives no evidence that the tunnel has stopped.
+Keep that state visible and let the user decide whether to restart the VPN.

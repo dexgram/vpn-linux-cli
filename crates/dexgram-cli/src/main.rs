@@ -2,13 +2,15 @@ mod cli;
 mod control;
 mod firewall_cli;
 mod identity;
+mod json;
+mod status;
 mod systemd;
 
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -23,6 +25,7 @@ use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
     Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ServiceConfig, Storage,
 };
+use status::ConnectionStatus;
 
 #[derive(Clone, Copy)]
 enum RunMode<'a> {
@@ -54,6 +57,14 @@ fn system_profile_exists(path: &Path) -> Result<bool> {
 }
 
 impl cli::Profile {
+    const fn missing_account(&self) -> MissingAccount {
+        if self.personal {
+            MissingAccount::Prompt
+        } else {
+            MissingAccount::CheckService
+        }
+    }
+
     fn use_system(&self, from_stdin: bool) -> Result<bool> {
         self.choose(
             geteuid().is_root(),
@@ -83,10 +94,17 @@ impl cli::Profile {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MissingAccount {
+    Prompt,
+    CheckService,
+    RequireLogin,
+}
+
 fn resolve_account(
     origin: &str,
     from_stdin: bool,
-    allow_service_hint: bool,
+    missing: MissingAccount,
 ) -> Result<(Account, bool)> {
     if from_stdin {
         return Ok((cli::account_id(true)?, false));
@@ -95,7 +113,10 @@ fn resolve_account(
         diagnostic("Using the saved DexGram account.");
         return Ok((account, true));
     }
-    if allow_service_hint
+    if matches!(missing, MissingAccount::RequireLogin) {
+        anyhow::bail!("No personal account saved. Run 'dexgram-vpn login' or use --account-stdin.");
+    }
+    if matches!(missing, MissingAccount::CheckService)
         && !geteuid().is_root()
         && Path::new(ServiceConfig::PATH)
             .parent()
@@ -207,13 +228,20 @@ fn run(args: Cli) -> Result<()> {
                 output("No saved account.")
             }
         }
-        Action::Status => show_status(control::status()?),
+        Action::Status { json: true } => {
+            status::write_json(control::structured_status(), io::stdout().lock())
+        }
+        Action::Status { json: false } => show_status(control::status()?),
         Action::Disconnect => show_status(control::disconnect()?),
         Action::Service {
             config,
             check_config,
         } => service(config, check_config, from_stdin),
-        Action::List { selection, profile } => list(&selection.resolve()?, &profile, from_stdin),
+        Action::List {
+            selection,
+            profile,
+            json,
+        } => list(&selection.resolve()?, &profile, from_stdin, json),
         Action::Check { selection, tunnel } => check(&selection.resolve()?, &tunnel, from_stdin),
         Action::Connect(opts) => start_connection(opts, from_stdin),
     }
@@ -305,7 +333,7 @@ fn service(config: std::path::PathBuf, check_config: bool, from_stdin: bool) -> 
     .map(drop)
 }
 
-fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool) -> Result<()> {
+fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool, json: bool) -> Result<()> {
     let servers = if profile.use_system(from_stdin)? {
         Client::check_service_env()?;
         let config = ServiceConfig::load(Path::new(ServiceConfig::PATH))?;
@@ -317,17 +345,26 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool) -> Resu
         }
     } else {
         let client = interactive_client()?;
-        let (account, _) = resolve_account(&client.origin(), from_stdin, !profile.personal)?;
+        let missing = if json {
+            MissingAccount::RequireLogin
+        } else {
+            profile.missing_account()
+        };
+        let (account, _) = resolve_account(&client.origin(), from_stdin, missing)?;
         client.list(account, selection)?
     };
-    cli::finish_output(cli::display(&servers))
+    if json {
+        json::list(&servers)
+    } else {
+        cli::finish_output(cli::display(&servers))
+    }
 }
 
 fn check(selection: &Selection, opts: &cli::Tunnel, from_stdin: bool) -> Result<()> {
     let mode = Mode::Check(opts.port.unwrap_or(0));
     let tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
     let client = interactive_client()?;
-    let (account, _) = resolve_account(&client.origin(), from_stdin, false)?;
+    let (account, _) = resolve_account(&client.origin(), from_stdin, MissingAccount::Prompt)?;
     connect(&client, account, selection, tunnel, RunMode::Check).map(drop)
 }
 
@@ -377,7 +414,8 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
     };
     let mut tunnel = prepare()?;
     let client = interactive_client()?;
-    let (mut account, saved) = resolve_account(&client.origin(), from_stdin, !profile.personal)?;
+    let (mut account, saved) =
+        resolve_account(&client.origin(), from_stdin, profile.missing_account())?;
     let socket = saved.then(control::bind).transpose()?;
     let run_mode = RunMode::Interactive {
         switch_socket: socket.as_ref(),
@@ -420,13 +458,21 @@ impl Drop for Signals {
 
 struct ForegroundSwitch {
     tun: bool,
-    online: Arc<AtomicBool>,
+    status: Arc<Mutex<ConnectionStatus>>,
     stop: Arc<AtomicBool>,
     preserve: Arc<AtomicBool>,
     next: mpsc::Sender<(Account, Selection)>,
 }
 
 impl ForegroundSwitch {
+    fn connected(&self) -> Result<bool> {
+        let status = self
+            .status
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Status unavailable."))?;
+        Ok(status.connected())
+    }
+
     fn handler(self, catalog: Arc<OnceLock<Catalog>>, origin: String) -> control::SwitchHandler {
         Arc::new(move |destination, tun| {
             self.request(destination, tun, |selection| {
@@ -451,12 +497,12 @@ impl ForegroundSwitch {
             "The active connection is a SOCKS proxy. Disconnect it before starting TUN."
         );
         ensure!(
-            self.online.load(Ordering::Acquire),
+            self.connected()?,
             "Wait for the current connection to finish starting."
         );
         let account = verify(&destination)?;
         ensure!(
-            self.online.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire),
+            self.connected()? && !self.stop.load(Ordering::Acquire),
             "The current connection is closing."
         );
         self.next
@@ -466,68 +512,6 @@ impl ForegroundSwitch {
         self.preserve.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         Ok(())
-    }
-}
-
-struct ConnectionStatus {
-    location: String,
-    protected_tun: bool,
-    dns: &'static str,
-    dns_issue: bool,
-}
-
-impl ConnectionStatus {
-    fn tun(&self) -> String {
-        let switch = if self.protected_tun { "on" } else { "off" };
-        let warning = if self.dns_issue {
-            " (system DNS setup unconfirmed)"
-        } else {
-            ""
-        };
-        format!(
-            "Connected to {} · TUN · system kill switch {switch} · DNS {}{warning}",
-            self.location, self.dns
-        )
-    }
-
-    fn update(&mut self, channel: &control::Control, online: &AtomicBool, event: &Event<'_>) {
-        match event {
-            Event::Connecting(s) => {
-                // Only omit the display city. The full catalog and selection
-                // still identify the exact same country and pinned gateway.
-                let suffix = format!("({}) · {}", s.country, s.domain);
-                self.location = if s.city.len() + 1 + suffix.len() <= control::MAX_LOCATION_BYTES {
-                    format!("{} {suffix}", s.city)
-                } else {
-                    suffix
-                };
-                channel.update(format!("Connecting to {}…", self.location));
-            }
-            Event::Verifying(_) => {
-                channel.update(format!("Verifying traffic through {}…", self.location));
-            }
-            Event::Recovering => {
-                online.store(false, Ordering::Release);
-                channel.update(format!("Reconnecting to {}…", self.location));
-            }
-            Event::DnsWarning => {
-                self.dns_issue = true;
-                channel.update_connection(self.tun(), self.protected_tun);
-            }
-            Event::Connected(mode) => {
-                let status = match mode {
-                    Mode::Socks(port) => format!(
-                        "Connected to {} · socks5h://127.0.0.1:{port}",
-                        self.location
-                    ),
-                    Mode::Tun => self.tun(),
-                    Mode::Check(_) => return,
-                };
-                online.store(true, Ordering::Release);
-                channel.update_connection(status, self.protected_tun);
-            }
-            Event::Catalog(_) | Event::Checked | Event::Retrying(_) | Event::Gateway { .. } => {}
-        }
     }
 }
 
@@ -554,12 +538,16 @@ fn connect(
         }
     }
     let (send, receive) = mpsc::channel();
-    let online = Arc::new(AtomicBool::new(false));
+    let status = Arc::new(Mutex::new(ConnectionStatus::new(
+        protection,
+        tunnel.uses_custom_dns(),
+    )));
     let catalog = Arc::new(OnceLock::<Catalog>::new());
     let control = match run_mode {
         RunMode::Check => None,
         RunMode::Service => Some(control::Control::start(
             Arc::clone(&stop),
+            status,
             None,
             Some(Arc::clone(&catalog)),
         )?),
@@ -567,7 +555,7 @@ fn connect(
             let switch = switch_socket.map(|socket| {
                 let handler = ForegroundSwitch {
                     tun: protection.is_some(),
-                    online: Arc::clone(&online),
+                    status: Arc::clone(&status),
                     stop: Arc::clone(&stop),
                     preserve: Arc::clone(&preserve),
                     next: send,
@@ -575,18 +563,13 @@ fn connect(
                 .handler(Arc::clone(&catalog), client.origin());
                 (socket, handler)
             });
-            Some(control::Control::start(Arc::clone(&stop), switch, None)?)
+            Some(control::Control::start(
+                Arc::clone(&stop),
+                status,
+                switch,
+                None,
+            )?)
         }
-    };
-    let mut status = ConnectionStatus {
-        location: String::new(),
-        protected_tun: protection.is_some_and(|p| p.enabled),
-        dns: if tunnel.uses_custom_dns() {
-            "custom"
-        } else {
-            "TrustTunnel default"
-        },
-        dns_issue: false,
     };
     let mut ready = false;
     let mut notification = Ok(());
@@ -601,7 +584,7 @@ fn connect(
                 catalog.get_or_init(|| servers);
                 return;
             }
-            status.update(channel, &online, &event);
+            channel.update(&event);
         }
         if let Err(error) = announce(&event, run_mode, &mut ready, io::stdout()) {
             // Unwind through normal engine and firewall cleanup. Losing the
@@ -615,7 +598,7 @@ fn connect(
         if let Err(shutdown) = result {
             return Err(error.context(format!("Connection shutdown failed. {shutdown:#}")));
         }
-        if status.protected_tun {
+        if protection.is_some_and(|policy| policy.enabled) {
             return Err(error.context("Internet blocked by the kill switch. Reconnect or check 'sudo dexgram-vpn firewall status'."));
         }
         return Err(error);
@@ -707,12 +690,28 @@ mod tests {
         assert!(result.unwrap());
     }
 
+    fn mark_connected(change: &ForegroundSwitch) {
+        let servers = Catalog::from_snapshot(
+            br#"[{"country":"AT","city":"Vienna","domain":"at.test","ipv4":"192.0.2.1"}]"#,
+        )
+        .unwrap()
+        .into_servers();
+        let mut status = change.status.lock().unwrap();
+        status.observe(&Event::Connecting(&servers[0]));
+        let mode = if change.tun {
+            Mode::Tun
+        } else {
+            Mode::Socks(1080)
+        };
+        status.observe(&Event::Connected(mode));
+    }
+
     #[test]
     fn a_foreground_handoff_verifies_before_stopping_and_preserves_protection() {
         let (send, receive) = mpsc::channel();
         let change = ForegroundSwitch {
             tun: true,
-            online: Arc::default(),
+            status: Arc::default(),
             stop: Arc::default(),
             preserve: Arc::default(),
             next: send,
@@ -722,7 +721,7 @@ mod tests {
             ..Default::default()
         };
         assert!(change.request(target(), true, |_| unreachable!()).is_err());
-        change.online.store(true, Ordering::Release);
+        mark_connected(&change);
         assert!(
             change
                 .request(target(), true, |_| anyhow::bail!("no matching server"))
@@ -743,15 +742,45 @@ mod tests {
     }
 
     #[test]
-    fn switching_cannot_change_modes_or_override_a_disconnect() {
+    fn recovery_during_account_lookup_cancels_the_switch_without_stopping_the_tunnel() {
         let (send, receive) = mpsc::channel();
         let change = ForegroundSwitch {
             tun: false,
-            online: Arc::new(AtomicBool::new(true)),
+            status: Arc::default(),
             stop: Arc::default(),
             preserve: Arc::default(),
             next: send,
         };
+        mark_connected(&change);
+        let target = Selection {
+            country: Some("AT".into()),
+            ..Default::default()
+        };
+        let result = change.request(target, false, |_| {
+            change
+                .status
+                .try_lock()
+                .unwrap()
+                .observe(&Event::Recovering);
+            Account::parse("0123456789012345")
+        });
+        assert!(result.is_err());
+        assert!(!change.stop.load(Ordering::Acquire));
+        assert!(!change.preserve.load(Ordering::Acquire));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_cannot_change_modes_or_override_a_disconnect() {
+        let (send, receive) = mpsc::channel();
+        let change = ForegroundSwitch {
+            tun: false,
+            status: Arc::default(),
+            stop: Arc::default(),
+            preserve: Arc::default(),
+            next: send,
+        };
+        mark_connected(&change);
         let target = || Selection {
             server: Some("vienna.test".into()),
             ..Default::default()

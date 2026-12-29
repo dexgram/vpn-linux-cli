@@ -3,10 +3,9 @@
 **0.1.4 is in development.** The Linux CLI now uses a portable Rust core.
 Linux is the only supported platform in this workspace.
 
-The proposed Linux GUI would ship separately and delegate VPN operations
-to the installed CLI. The [first proposed change](#roadmap) is
-`list --json`. The CLI already has structured server records before it
-prints the table, so this change can stay local to the Linux client.
+The proposed Iced GUI would ship separately and delegate VPN operations
+to the installed CLI. The Linux client exposes a [versioned JSON contract](cli-json.md)
+for `list --json` and `status --json`. The CLI runs independently of the GUI.
 
 ## What runs today
 
@@ -63,6 +62,18 @@ have a 2,048-byte budget. If a location would leave too little room for
 the mode and DNS warnings, `status` omits the city and keeps the country
 and full domain. The catalog and the actual selection remain intact.
 
+The [connection tracker](../crates/dexgram-cli/src/status.rs) consumes
+engine events. Text status, JSON status and the foreground switch check
+use the same state. The [control socket](../crates/dexgram-cli/src/control.rs)
+keeps `S` for text and accepts `J` for a structured snapshot. Both requests
+are one byte and require a matching Linux user ID. Older processes can
+reject `J` without reading a payload. The CLI reports this as `unavailable`
+with reason `legacy`. It never infers state from terminal messages.
+
+The [JSON list writer](../crates/dexgram-cli/src/json.rs) selects public
+fields from the same ordered and filtered catalog as the table. The
+service's internal catalog format and the portable core stay unchanged.
+
 Personal profile writes use an advisory directory lock. The client
 releases it for keyring prompts and compares the original bytes again
 before publishing a replacement or using a retrieved account. Logout
@@ -117,9 +128,9 @@ dexgram-vpn
 | User action | Existing command | What the GUI must account for |
 |---|---|---|
 | Sign in | `dexgram-vpn login --account-stdin` | Pipe the number privately. Keep it out of arguments, logs and GUI storage. The personal profile defaults to the keyring. |
-| Browse servers | `dexgram-vpn list --personal` | The current output is a table for humans. Listing servers does not register a device. |
+| Browse servers | `dexgram-vpn list --personal --json` | Use the saved account. Listing servers does not register a device. |
 | Connect or switch | `dexgram-vpn connect --personal --city "Silicon Valley"` | A new SOCKS5 connection runs in the foreground. With a saved account, a later command can request a switch. Confirm the resulting state. |
-| Inspect or stop | `dexgram-vpn status`, `dexgram-vpn disconnect` | Both address the effective Linux user. A successful status query can report a disconnected client. A stop request can still be in progress. |
+| Inspect or stop | `dexgram-vpn status --json`, `dexgram-vpn disconnect` | Both address the effective Linux user. Read the state and exit code. A stop request can still be in progress. |
 | Test traffic | `dexgram-vpn check FR` | Starts a temporary proxy and can register a device. Avoid using it for periodic status updates. |
 | Forget the account | `dexgram-vpn logout` | Removes the personal login. The active tunnel, system profile and device ID remain. |
 
@@ -140,30 +151,25 @@ on GUI exit. A stopped tunnel can still have
 
 ## Roadmap
 
-These milestones are proposals. **The current CLI has no JSON output flag.**
-
-1. **Expose server lists.** Add `list --json` beside the existing table.
-   [`main.rs`](../crates/dexgram-cli/src/main.rs) already passes the
-   filtered servers to `cli::display`. Choose the output format there.
-   Return one JSON document on stdout with the country, city, domain,
-   load and premium flag. Keep diagnostics on stderr. Test ordering,
-   Unicode cities, errors, secret exclusion and unchanged text output
-   in the [CLI tests](../crates/dexgram-cli/tests/cli.rs).
-2. **Expose connection state.** Add `status --json` from typed state.
-   [`control.rs`](../crates/dexgram-cli/src/control.rs) currently sends
-   rendered text. Extend the socket protocol compatibly and handle older
-   services explicitly. Distinguish disconnected, connecting, connected,
-   recovering, stopping and unavailable. Preserve the default text output.
-3. **Ship a separate Linux GUI.** Check for a compatible CLI at startup.
-   Avoid parsing terminal messages. Test login, list, connect, switch,
+1. **Stabilize the portable core.** Continue testing account, catalog and
+   session behavior independently of Linux.
+2. **Expose server lists and connection state.** The Linux CLI now
+   supports [JSON version 1](cli-json.md). The [CLI tests](../crates/dexgram-cli/tests/cli.rs)
+   cover the command interface, catalog output and filters. Socket tests
+   exercise both status formats.
+3. **Ship a separate Linux GUI with Iced.** Check the JSON version at startup.
+   Test login, list, connect, switch,
    disconnect and GUI restart with a personal profile. Before exposing
    system TUN controls, define authorization and test service status,
    restart and [firewall recovery](firewall.md).
-4. **Reuse the core on Windows and macOS.** Each native client supplies
-   HTTP transport, device identity, secure storage, tunnel supervision
-   and OS networking. Share additional code when a second client needs it.
-   Keep provider choices behind the DexGram backend so the server fleet
-   can evolve independently. Android remains outside this workspace.
+4. **Identify reusable components.** Extract additional shared code when
+   a second client needs it. Keep provider choices behind the DexGram backend.
+5. **Develop the Windows service.** Reuse the core and supply native HTTP
+   transport, device identity, secure storage, supervision and networking.
+6. **Integrate macOS.** Reuse the core with the platform's own storage and
+   networking facilities.
+7. **Offer a common CLI** across Linux, Windows and macOS. Android remains
+   outside this workspace.
 
 ## Where to resume
 

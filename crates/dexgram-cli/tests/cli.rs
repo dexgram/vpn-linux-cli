@@ -178,6 +178,184 @@ fn list_rejects_invalid_filters_before_reading_the_account() {
 }
 
 #[test]
+fn json_list_failures_leave_stdout_empty_and_do_not_prompt() {
+    let temp = TempDir::new();
+    for (args, reason) in [
+        (&["list", "--json", "--personal"][..], "No personal account"),
+        (&["list", "--json", "--account-stdin"][..], "16 digits"),
+        (
+            &["servers", "--server", "bad..test", "--json"][..],
+            "server must be a domain",
+        ),
+    ] {
+        let output = client()
+            .env("XDG_CONFIG_HOME", &temp.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("Hidden input"));
+    }
+}
+
+#[test]
+fn json_is_documented_only_for_list_and_status() {
+    for command in ["list", "servers", "status"] {
+        let help = client().args([command, "--help"]).output().unwrap();
+        assert!(help.status.success());
+        assert!(String::from_utf8(help.stdout).unwrap().contains("--json"));
+    }
+    for command in ["login", "connect", "check", "service", "disconnect"] {
+        let output = client().args([command, "--json"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+// Each request gets a separate connection. Verify the entire sequence so an
+// accidental device registration or a missing logout fails this test.
+fn catalog_request(listener: &std::net::TcpListener, request: &str, body: &str) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use std::io::{BufRead, BufReader, Read};
+    use std::time::Duration;
+
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    assert_eq!(poll(&mut fds, 5000).unwrap(), 1, "Missing {request}");
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut input = BufReader::new((&stream).take(8192));
+    let mut lines = input.by_ref().lines();
+    assert_eq!(
+        lines.next().unwrap().unwrap(),
+        format!("{request} HTTP/1.1")
+    );
+    let mut bearer = false;
+    let mut length = 0;
+    for line in lines {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        let (header, value) = line.split_once(':').unwrap();
+        if header.eq_ignore_ascii_case("authorization") {
+            assert!(value.trim() == "Bearer fixture.token");
+            bearer = true;
+        } else if header.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse::<usize>().unwrap();
+        }
+    }
+    assert!(length <= 128);
+    let mut payload = vec![0; length];
+    input.read_exact(&mut payload).unwrap();
+    let login = request == "POST /v1/auth/account-id";
+    assert_ne!(bearer, login);
+    if login {
+        assert!(payload == br#"{"accountId":"0123456789012345"}"#);
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn query_catalog(args: &[&str]) -> std::process::Output {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = TempDir::new();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"0123456789012345\n").unwrap();
+    drop(writer);
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            catalog_request(
+                &listener,
+                "POST /v1/auth/account-id",
+                r#"{"token":"fixture.token"}"#,
+            );
+            catalog_request(
+                &listener,
+                "GET /v1/vpn/servers",
+                r#"{"servers":[
+        {"country":"CA","city":"Québec","domain":"z.test","ipv4":"192.0.2.3","loadRate":25,"premiumOnly":true,"password":"private-field"},
+        {"country":"FR","city":"Paris","domain":"fr.test","ipv4":"192.0.2.4"},
+        {"country":"CA","city":"Montréal","domain":"m.test","ipv4":"192.0.2.2","loadRate":5},
+        {"country":"CA","city":"Québec","domain":"a.test","ipv4":"192.0.2.1","ipv6":"2001:db8::1","loadRate":25}
+    ]}"#,
+            );
+            catalog_request(&listener, "POST /v1/auth/logout", "{}");
+        });
+        client()
+            .env("DEXGRAM_BACKEND_URL", api)
+            .env("XDG_STATE_HOME", &base.0)
+            .env("XDG_CONFIG_HOME", &base.0)
+            .args(args)
+            .arg("--account-stdin")
+            .stdin(reader)
+            .output()
+            .unwrap()
+    });
+    assert!(!base.0.join("dexgram-vpn").exists());
+    for stream in [&output.stdout, &output.stderr] {
+        for secret in [
+            "0123456789012345",
+            "fixture.token",
+            "private-field",
+            "192.0.2.",
+            "2001:db8",
+        ] {
+            assert!(!String::from_utf8_lossy(stream).contains(secret));
+        }
+    }
+    output
+}
+
+#[test]
+#[ignore = "requires a TCP socket on 127.0.0.1"]
+fn list_json_preserves_filters_order_unicode_and_the_default_table() {
+    use serde_json::{Value, json};
+    let rows = json!([
+        {"country":"CA","city":"Montréal","domain":"m.test","loadRate":5,"premiumOnly":false},
+        {"country":"CA","city":"Québec","domain":"a.test","loadRate":25,"premiumOnly":false},
+        {"country":"CA","city":"Québec","domain":"z.test","loadRate":25,"premiumOnly":true}
+    ]);
+    let list = query_catalog(&["list", "ca", "--json"]);
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stderr).contains("custom DexGram API"));
+    assert_eq!(list.stdout.last(), Some(&b'\n'));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list.stdout).unwrap(),
+        json!({"version":1,"servers":rows})
+    );
+    let alias = query_catalog(&["servers", "--json", "--city", "QUÉBEC"]);
+    assert!(alias.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&alias.stdout).unwrap(),
+        json!({"version":1,"servers":[rows[1], rows[2]]})
+    );
+
+    let table = query_catalog(&["list", "--server", "Z.TEST"]);
+    assert!(table.status.success());
+    assert_eq!(
+        String::from_utf8(table.stdout).unwrap(),
+        concat!(
+            "COUNTRY  CITY                      LOAD  SERVER\n",
+            "CA       Québec                     25%  z.test  [premium]\n"
+        )
+    );
+    let missing = query_catalog(&["list", "--json", "NL"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("No matching servers."));
+}
+
+#[test]
 fn check_rejects_invalid_filters_before_preparing_the_engine() {
     assert_destination_error(
         client().args([

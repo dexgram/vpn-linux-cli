@@ -13,7 +13,11 @@ use anyhow::{Context, Result, ensure};
 use dexgram_core::{Catalog, Selection};
 use rustix::{net::sockopt::get_socket_peercred, process::geteuid};
 
+use crate::status::{ConnectionStatus, MAX_REPLY_BYTES, Status};
+
 const STATUS: u8 = b'S';
+// A single new opcode lets older peers reject this read without trailing data.
+const JSON_STATUS: u8 = b'J';
 const DISCONNECT: u8 = b'D';
 const CATALOG: u8 = b'L';
 const SWITCH: u8 = b'C';
@@ -21,12 +25,8 @@ const SWITCH_TUN: u8 = b'T';
 const ACCEPTED: &str = "Switching destination. Run 'dexgram-vpn status' to check the connection.";
 const MAX_SELECTION: u64 = 2048;
 const MAX_CATALOG: u64 = 8 * 1024 * 1024;
-// Keep short replies readable by existing clients. The longest TUN label
-// (including its DNS warning) fits in 128 bytes before the live LAN check.
-const MAX_REPLY_BYTES: usize = 2048;
-const LAN_WARNING: &str = " · Warning — /etc/resolv.conf lists only LAN DNS servers. The kill switch blocks direct DNS to them. Check systemd-resolved.";
-pub const MAX_LOCATION_BYTES: usize = MAX_REPLY_BYTES - LAN_WARNING.len() - 128;
 const UNAVAILABLE: &str = "No system catalog.";
+const UNKNOWN_COMMAND: &str = "Unknown command.";
 
 pub type SwitchHandler = Arc<dyn Fn(Selection, bool) -> Result<()> + Send + Sync>;
 
@@ -52,6 +52,20 @@ pub fn status() -> Result<Option<String>> {
     exchange(STATUS, &[])
 }
 
+pub fn structured_status() -> Result<Status> {
+    decode_status(exchange(JSON_STATUS, &[])?.as_deref())
+}
+
+// Only an absent listener means disconnected. A legacy service cannot
+// supply reliable state from its human-readable reply.
+fn decode_status(reply: Option<&str>) -> Result<Status> {
+    match reply {
+        None => Ok(Status::disconnected()),
+        Some(UNKNOWN_COMMAND) => Ok(Status::legacy()),
+        Some(text) => Status::decode(text),
+    }
+}
+
 pub fn disconnect() -> Result<Option<String>> {
     exchange(DISCONNECT, &[])
 }
@@ -72,7 +86,7 @@ pub enum ServiceCatalog {
 fn decode_catalog(response: Option<&str>) -> Result<ServiceCatalog> {
     match response {
         None | Some(UNAVAILABLE) => Ok(ServiceCatalog::Unavailable),
-        Some("Unknown command.") => Ok(ServiceCatalog::Legacy),
+        Some(UNKNOWN_COMMAND) => Ok(ServiceCatalog::Legacy),
         Some(text) => Catalog::from_snapshot(text.as_bytes()).map(ServiceCatalog::Ready),
     }
 }
@@ -93,7 +107,7 @@ pub fn switch(selection: &Selection, tun: bool) -> Result<Option<String>> {
         .context("Cannot contact the running VPN to change its destination.")?;
     if let Some(message) = &answer {
         ensure!(
-            message != "Unknown command.",
+            message != UNKNOWN_COMMAND,
             "Restart the foreground connection with the updated CLI to enable switching."
         );
         ensure!(message == ACCEPTED, "{message}");
@@ -135,22 +149,26 @@ fn read_response(action: u8, stream: impl Read) -> Result<String> {
     Ok(response)
 }
 
-fn reply(action: u8, status: &Mutex<Status>, stop: &AtomicBool) -> String {
+fn snapshot(status: &Mutex<ConnectionStatus>, stop: &AtomicBool) -> Status {
+    if stop.load(Ordering::Acquire) {
+        return Status::stopping();
+    }
+    let current = match status.lock() {
+        Ok(status) => status.snapshot(),
+        Err(_) => return Status::unavailable(),
+    };
+    // Read resolver settings outside the lock on each status request.
+    current.with_dns_advisory(dexgram_vpn::system_dns_is_lan_only)
+}
+
+fn reply(action: u8, status: &Mutex<ConnectionStatus>, stop: &AtomicBool) -> String {
     match action {
         DISCONNECT => {
             stop.store(true, Ordering::Relaxed);
             "Disconnect requested.".into()
         }
-        STATUS if stop.load(Ordering::Acquire) => "Disconnecting.".into(),
-        STATUS => {
-            // Read it on each status request so fixing DNS is reflected immediately.
-            let current = match status.lock() {
-                Ok(status) => status.clone(),
-                Err(_) => return "Status unavailable.".into(),
-            };
-            current.render(dexgram_vpn::system_dns_is_lan_only)
-        }
-        _ => "Unknown command.".into(),
+        STATUS => snapshot(status, stop).render(),
+        _ => UNKNOWN_COMMAND.into(),
     }
 }
 
@@ -165,27 +183,9 @@ fn read_selection(reader: impl Read) -> Result<Selection> {
     Ok(selection)
 }
 
-#[derive(Clone, Default)]
-struct Status {
-    text: String,
-    protected_tun: bool,
-}
-
-impl Status {
-    fn render(mut self, lan_only: impl FnOnce() -> bool) -> String {
-        if self.protected_tun && lan_only() {
-            self.text.push_str(LAN_WARNING);
-        }
-        if self.text.len() > MAX_REPLY_BYTES {
-            return "Status unavailable.".into();
-        }
-        self.text
-    }
-}
-
 fn serve(
     mut stream: impl Read + Write + Send + 'static,
-    message: &Mutex<Status>,
+    status: &Mutex<ConnectionStatus>,
     stop: &AtomicBool,
     switch: Option<&SwitchHandler>,
     catalog: Option<&OnceLock<Catalog>>,
@@ -193,6 +193,10 @@ fn serve(
 ) -> Result<()> {
     let mut action = [0];
     stream.read_exact(&mut action)?;
+    if action[0] == JSON_STATUS {
+        stream.write_all(&snapshot(status, stop).encode()?)?;
+        return Ok(());
+    }
     if action[0] == CATALOG {
         if let Some(servers) = catalog.and_then(OnceLock::get) {
             let data = serde_json::to_vec(servers)?;
@@ -239,7 +243,7 @@ fn serve(
         );
         return Ok(());
     }
-    stream.write_all(reply(action[0], message, stop).as_bytes())?;
+    stream.write_all(reply(action[0], status, stop).as_bytes())?;
     Ok(())
 }
 
@@ -269,7 +273,7 @@ fn join_switch(job: thread::JoinHandle<()>) {
 }
 
 pub struct Control {
-    message: Arc<Mutex<Status>>,
+    status: Arc<Mutex<ConnectionStatus>>,
     done: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -284,6 +288,7 @@ pub fn bind() -> Result<UnixListener> {
 impl Control {
     pub fn start(
         stop: Arc<AtomicBool>,
+        status: Arc<Mutex<ConnectionStatus>>,
         switch: Option<(&UnixListener, SwitchHandler)>,
         catalog: Option<Arc<OnceLock<Catalog>>>,
     ) -> Result<Self> {
@@ -293,12 +298,8 @@ impl Control {
             Some((socket, handler)) => (socket.try_clone()?, Some(handler)),
             None => (bind()?, None),
         };
-        let message = Arc::new(Mutex::new(Status {
-            text: "Connecting.".into(),
-            protected_tun: false,
-        }));
         let done = Arc::new(AtomicBool::new(false));
-        let status = Arc::clone(&message);
+        let shared_status = Arc::clone(&status);
         let closed = Arc::clone(&done);
         let worker = thread::Builder::new()
             .spawn(move || {
@@ -325,7 +326,7 @@ impl Control {
                     }
                     if let Err(error) = serve(
                         stream,
-                        &status,
+                        &shared_status,
                         &stop,
                         switch.as_ref(),
                         catalog.as_deref(),
@@ -349,27 +350,22 @@ impl Control {
             })
             .context("Cannot start the VPN control socket worker.")?;
         Ok(Self {
-            message,
+            status,
             done,
             worker: Some(worker),
         })
     }
 
-    pub fn update(&self, status: String) {
-        self.update_connection(status, false);
-    }
-
-    pub fn update_connection(&self, text: String, protected_tun: bool) {
-        // Replacing the entire snapshot also repairs an interrupted update.
-        let mut current = self
-            .message
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *current = Status {
-            text,
-            protected_tun,
-        };
-        self.message.clear_poison();
+    pub fn update(&self, event: &dexgram_vpn::Event<'_>) {
+        match self.status.lock() {
+            Ok(mut current) => current.observe(event),
+            // A new destination replaces the interrupted snapshot in full.
+            Err(mut interrupted) if matches!(event, dexgram_vpn::Event::Connecting(_)) => {
+                interrupted.get_mut().observe(event);
+                self.status.clear_poison();
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -438,6 +434,117 @@ mod tests {
     }
 
     #[test]
+    fn text_status_tracks_the_engine_and_retains_the_original_messages() {
+        use crate::{Event, Mode};
+
+        let channel = Control {
+            status: Arc::new(Mutex::new(ConnectionStatus::new(
+                Some(dexgram_vpn::KillSwitch::default()),
+                false,
+            ))),
+            done: Arc::default(),
+            worker: None,
+        };
+        let servers = test_catalog().into_servers();
+        for (event, expected, connected) in [
+            (
+                Event::Connecting(&servers[0]),
+                "Connecting to Vienna (AT) · at-0.test…",
+                false,
+            ),
+            (
+                Event::Verifying(1080),
+                "Verifying traffic through Vienna (AT) · at-0.test…",
+                false,
+            ),
+            (
+                Event::Connected(Mode::Socks(1080)),
+                "Connected to Vienna (AT) · at-0.test · socks5h://127.0.0.1:1080",
+                true,
+            ),
+            (
+                Event::Recovering,
+                "Reconnecting to Vienna (AT) · at-0.test…",
+                false,
+            ),
+            (
+                Event::Connected(Mode::Tun),
+                "Connected to Vienna (AT) · at-0.test · TUN · system kill switch on · DNS TrustTunnel default",
+                true,
+            ),
+            (
+                Event::DnsWarning,
+                "Connected to Vienna (AT) · at-0.test · TUN · system kill switch on · DNS TrustTunnel default (system DNS setup unconfirmed)",
+                true,
+            ),
+        ] {
+            channel.update(&event);
+            assert_eq!(channel.status.lock().unwrap().connected(), connected);
+            let snapshot = channel.status.lock().unwrap().snapshot();
+            assert_eq!(snapshot.with_dns_advisory(|| false).render(), expected);
+        }
+    }
+
+    #[test]
+    fn absence_legacy_and_invalid_status_replies_are_distinct() {
+        use serde_json::{Value, json};
+        for (reply, expected, success) in [
+            (None, json!({"version":1,"state":"disconnected"}), true),
+            (
+                Some("Unknown command."),
+                json!({"version":1,"state":"unavailable","reason":"legacy"}),
+                false,
+            ),
+            (
+                Some("Disconnected."),
+                json!({"version":1,"state":"unavailable","reason":"control"}),
+                false,
+            ),
+            (
+                Some("private-value"),
+                json!({"version":1,"state":"unavailable","reason":"control"}),
+                false,
+            ),
+            (
+                Some(r#"{"version":1,"state":"unavailable","reason":"internal"}"#),
+                json!({"version":1,"state":"unavailable","reason":"internal"}),
+                false,
+            ),
+        ] {
+            let mut output = Vec::new();
+            let result = crate::status::write_json(decode_status(reply), &mut output);
+            assert_eq!(result.is_ok(), success);
+            if let Err(error) = result {
+                assert!(!format!("{error:#}").contains("private-value"));
+            }
+            assert_eq!(output.last(), Some(&b'\n'));
+            assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_structured_query_returns_one_document_without_stopping_or_switching() {
+        let stop = AtomicBool::new(false);
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let handler: SwitchHandler = Arc::new(|_, _| panic!("unexpected switch"));
+        serve(
+            Stream(Cursor::new(vec![b'J']), Arc::clone(&output)),
+            &Mutex::default(),
+            &stop,
+            Some(&handler),
+            None,
+            &mut None,
+        )
+        .unwrap();
+        assert!(!stop.load(Ordering::Acquire));
+        let actual: serde_json::Value = serde_json::from_slice(&output.lock().unwrap()).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({"version":1,"state":"connecting"})
+        );
+    }
+
+    #[test]
     fn status_keeps_the_selected_domain_even_when_the_city_is_too_long() {
         let city = "象".repeat(1024);
         let data = serde_json::json!([{
@@ -447,17 +554,13 @@ mod tests {
             .unwrap()
             .into_servers();
         let channel = Control {
-            message: Arc::new(Mutex::new(Status::default())),
+            status: Arc::new(Mutex::new(ConnectionStatus::new(
+                Some(dexgram_vpn::KillSwitch::default()),
+                false,
+            ))),
             done: Arc::default(),
             worker: None,
         };
-        let mut status = crate::ConnectionStatus {
-            location: String::new(),
-            protected_tun: true,
-            dns: "TrustTunnel default",
-            dns_issue: false,
-        };
-        let online = AtomicBool::new(false);
         use crate::{Event, Mode};
         for event in [
             Event::Connecting(&servers[0]),
@@ -467,8 +570,14 @@ mod tests {
             Event::Connected(Mode::Tun),
             Event::DnsWarning,
         ] {
-            status.update(&channel, &online, &event);
-            let line = channel.message.lock().unwrap().clone().render(|| true);
+            channel.update(&event);
+            let line = channel
+                .status
+                .lock()
+                .unwrap()
+                .snapshot()
+                .with_dns_advisory(|| true)
+                .render();
             assert_eq!(read_response(STATUS, line.as_bytes()).unwrap(), line);
             assert!(line.contains("NL") && line.contains("long.test"));
             if matches!(event, Event::DnsWarning) {
@@ -480,10 +589,14 @@ mod tests {
 
     #[test]
     fn short_control_responses_have_a_byte_limit() {
-        let mut text = "é".repeat(1024);
-        assert_eq!(read_response(STATUS, text.as_bytes()).unwrap(), text);
-        text.push('x');
-        assert!(read_response(STATUS, text.as_bytes()).is_err());
+        for action in [STATUS, JSON_STATUS] {
+            let mut text = "é".repeat(1024);
+            assert_eq!(read_response(action, text.as_bytes()).unwrap(), text);
+            text.push('x');
+            assert!(read_response(action, text.as_bytes()).is_err());
+            assert!(read_response(action, b"{}\n".as_slice()).is_err());
+            assert!(read_response(action, b"\xff".as_slice()).is_err());
+        }
     }
 
     #[test]
@@ -552,8 +665,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_destination_restores_an_interrupted_snapshot() {
+        let channel = Control {
+            status: Arc::default(),
+            done: Arc::default(),
+            worker: None,
+        };
+        let servers = test_catalog().into_servers();
+        channel.update(&crate::Event::Connecting(&servers[0]));
+        let interrupted = std::panic::catch_unwind(|| {
+            let _guard = channel.status.lock().unwrap();
+            panic!("interrupted status update");
+        });
+        assert!(interrupted.is_err());
+        channel.update(&crate::Event::Connected(crate::Mode::Socks(1080)));
+        let stop = AtomicBool::new(false);
+        assert_eq!(reply(STATUS, &channel.status, &stop), "Status unavailable.");
+        channel.update(&crate::Event::Connecting(&servers[1]));
+        let current = snapshot(&channel.status, &stop);
+        assert_eq!(
+            serde_json::to_value(current).unwrap()["server"]["domain"],
+            servers[1].domain
+        );
+    }
+
+    #[test]
     fn a_failed_status_writer_does_not_take_down_disconnect() {
-        let message = Mutex::new(Status::default());
+        let message = Mutex::new(ConnectionStatus::default());
         let interrupted = std::panic::catch_unwind(|| {
             let _guard = message.lock().unwrap();
             panic!("interrupted status update");
@@ -561,6 +699,10 @@ mod tests {
         assert!(interrupted.is_err());
         let stop = AtomicBool::new(false);
         assert_eq!(reply(STATUS, &message, &stop), "Status unavailable.");
+        assert_eq!(
+            serde_json::to_value(snapshot(&message, &stop)).unwrap(),
+            serde_json::json!({"version":1,"state":"unavailable","reason":"internal"})
+        );
         assert_eq!(reply(DISCONNECT, &message, &stop), "Disconnect requested.");
         assert!(stop.load(Ordering::Acquire));
     }
@@ -593,6 +735,10 @@ mod tests {
     #[test]
     #[ignore = "requires local Unix sockets"]
     fn control_round_trip() {
+        use crate::{Event, Mode};
+        use serde_json::json;
+
+        let query = || serde_json::to_value(structured_status().unwrap()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let handler: SwitchHandler = Arc::new(|selection, tun| {
             assert_eq!(selection.country.as_deref(), Some("AT"));
@@ -602,6 +748,7 @@ mod tests {
         let socket = bind().unwrap();
         let control = Control::start(
             Arc::clone(&stop),
+            Arc::default(),
             Some((&socket, Arc::clone(&handler))),
             None,
         )
@@ -610,8 +757,28 @@ mod tests {
             system_catalog().unwrap(),
             ServiceCatalog::Unavailable
         ));
-        control.update("Paris (FR)".to_owned());
-        assert_eq!(status().unwrap().as_deref(), Some("Paris (FR)"));
+        let servers = test_catalog().into_servers();
+        let server = json!({"country":"AT","domain":"at-0.test","city":"Vienna"});
+        control.update(&Event::Connecting(&servers[0]));
+        assert_eq!(
+            status().unwrap().as_deref(),
+            Some("Connecting to Vienna (AT) · at-0.test…")
+        );
+        assert_eq!(
+            query(),
+            json!({"version":1,"state":"connecting","server":server})
+        );
+        control.update(&Event::Verifying(1080));
+        assert_eq!(
+            query(),
+            json!({"version":1,"state":"verifying","port":1080,"server":server})
+        );
+        control.update(&Event::Connected(Mode::Socks(1080)));
+        assert_eq!(
+            query(),
+            json!({"version":1,"state":"connected","server":server,
+            "connection":{"mode":"socks5","port":1080}})
+        );
         let destination = Selection {
             country: Some("AT".into()),
             ..Default::default()
@@ -620,28 +787,43 @@ mod tests {
             switch(&destination, false).unwrap().as_deref(),
             Some(ACCEPTED)
         );
+        control.update(&Event::Recovering);
+        assert_eq!(
+            query(),
+            json!({"version":1,"state":"recovering","server":server})
+        );
         assert!(!stop.load(Ordering::Relaxed));
         assert_eq!(
             disconnect().unwrap().as_deref(),
             Some("Disconnect requested.")
         );
         assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(query(), json!({"version":1,"state":"stopping"}));
         drop(control);
         // Queue a request in the handoff gap without replaying it.
         let mut queued = UnixStream::connect_addr(&address().unwrap()).unwrap();
         check_peer(&queued, Duration::from_secs(2)).unwrap();
         queued.write_all(&[STATUS]).unwrap();
-        let next = Control::start(Arc::default(), Some((&socket, handler)), None).unwrap();
+        let next = Control::start(
+            Arc::default(),
+            Arc::default(),
+            Some((&socket, handler)),
+            None,
+        )
+        .unwrap();
         assert_eq!(read_response(STATUS, queued).unwrap(), "Connecting.");
         drop(next);
         drop(socket);
         assert_eq!(status().unwrap(), None);
+        assert_eq!(query(), json!({"version":1,"state":"disconnected"}));
         let _service = Control::start(
+            Arc::default(),
             Arc::default(),
             None,
             Some(Arc::new(OnceLock::from(test_catalog()))),
         )
         .unwrap();
+        assert_eq!(query(), json!({"version":1,"state":"connecting"}));
         let ServiceCatalog::Ready(servers) = system_catalog().unwrap() else {
             panic!()
         };
@@ -650,30 +832,39 @@ mod tests {
 
     #[test]
     fn only_a_protected_connection_warns_about_lan_dns_on_each_status_request() {
-        let status = Status {
-            text: "Connected.".into(),
-            protected_tun: true,
-        };
-        assert!(status.clone().render(|| true).contains("systemd-resolved"));
-        assert_eq!(status.render(|| false), "Connected.");
-        let proxy = Status {
-            text: "SOCKS".into(),
-            protected_tun: false,
-        };
+        use crate::{Event, Mode};
+        let servers = test_catalog().into_servers();
+        let mut tracker =
+            crate::ConnectionStatus::new(Some(dexgram_vpn::KillSwitch::default()), false);
+        tracker.observe(&Event::Connecting(&servers[0]));
+        tracker.observe(&Event::Connected(Mode::Tun));
+        let status = tracker.snapshot();
+        assert!(
+            status
+                .clone()
+                .with_dns_advisory(|| true)
+                .render()
+                .contains("systemd-resolved")
+        );
         assert_eq!(
-            proxy.render(|| panic!("must not inspect system DNS")),
-            "SOCKS"
+            status.with_dns_advisory(|| false).render(),
+            "Connected to Vienna (AT) · at-0.test · TUN · system kill switch on · DNS TrustTunnel default"
+        );
+        tracker.observe(&Event::Connected(Mode::Socks(1080)));
+        let proxy = tracker.snapshot();
+        assert_eq!(
+            proxy
+                .with_dns_advisory(|| panic!("must not inspect system DNS"))
+                .render(),
+            "Connected to Vienna (AT) · at-0.test · socks5h://127.0.0.1:1080"
         );
     }
 
     #[test]
     fn only_disconnect_stops_the_tunnel() {
         let stop = AtomicBool::new(false);
-        let status = Mutex::new(Status {
-            text: "Paris".into(),
-            protected_tun: false,
-        });
-        assert_eq!(reply(STATUS, &status, &stop), "Paris");
+        let status = Mutex::new(ConnectionStatus::default());
+        assert_eq!(reply(STATUS, &status, &stop), "Connecting.");
         assert_eq!(reply(b'?', &status, &stop), "Unknown command.");
         assert!(!stop.load(Ordering::Relaxed));
         assert_eq!(reply(DISCONNECT, &status, &stop), "Disconnect requested.");
