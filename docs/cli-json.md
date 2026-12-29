@@ -1,8 +1,9 @@
 # Linux CLI JSON contract
 
-The Linux CLI supports `--json` on `list`, its alias `servers` and `status`.
-Place the flag after the command. Without it, the CLI prints the usual table
-or status message.
+Run `dexgram-vpn json` for a short text guide with examples. The Linux CLI
+supports `--json` on `list`, its alias `servers` and `status`. Place the flag
+after the command. Without it, the CLI prints the usual table or status
+message.
 
 ## Reading a response
 

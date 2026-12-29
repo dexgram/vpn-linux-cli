@@ -41,23 +41,34 @@ fn client() -> Command {
 fn binary_name_and_commands() {
     let help = client().arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(!String::from_utf8_lossy(&help.stdout).contains("internal-"));
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(!text.contains("internal-"));
     let output = client().arg("--version").output().unwrap();
     assert!(output.status.success());
     let version = format!("dexgram-vpn {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), version);
-    for action in [
+    let commands = [
         "login",
         "logout",
+        "status",
         "list",
         "check",
         "connect",
-        "status",
         "disconnect",
-        "service",
         "lockdown-mode",
         "firewall",
-    ] {
+        "service",
+        "json",
+    ];
+    let displayed = text
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next());
+    assert!(displayed.eq(commands.into_iter().chain(["help"])), "{text}");
+    assert!(text.contains("[alias: servers]"), "{text}");
+    for action in commands {
         let output = client().args([action, "--help"]).output().unwrap();
         assert!(output.status.success());
         assert!(
@@ -202,13 +213,31 @@ fn json_list_failures_leave_stdout_empty_and_do_not_prompt() {
 }
 
 #[test]
-fn json_is_documented_only_for_list_and_status() {
+fn json_help_shows_how_to_query_status_and_servers() -> std::io::Result<()> {
+    for args in [&["json"][..], &["json", "--help"], &["help", "json"]] {
+        let output = client().args(args).output()?;
+        assert!(output.status.success(), "{args:?} produced {output:?}");
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8_lossy(&output.stdout);
+        for example in [
+            "dexgram-vpn status --json",
+            "dexgram-vpn list --json",
+            "dexgram-vpn servers --json",
+        ] {
+            assert!(text.contains(example), "{args:?} omitted {example}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_list_and_status_accept_the_json_flag() {
     for command in ["list", "servers", "status"] {
         let help = client().args([command, "--help"]).output().unwrap();
         assert!(help.status.success());
         assert!(String::from_utf8(help.stdout).unwrap().contains("--json"));
     }
-    for command in ["login", "connect", "check", "service", "disconnect"] {
+    for command in ["login", "connect", "check", "service", "disconnect", "json"] {
         let output = client().args([command, "--json"]).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());

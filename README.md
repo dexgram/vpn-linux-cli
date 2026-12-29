@@ -349,8 +349,9 @@ running `login` again.
 
 ## Read JSON from the CLI
 
-Use `--json` on `list` (also called `servers`) or `status` for scripts
-and desktop applications. The default table and status text are unchanged.
+Run `dexgram-vpn json` to see examples without signing in. For scripts
+and desktop applications, use `--json` on `list` (also called `servers`)
+or `status`. The default table and status text are unchanged.
 
 ```sh
 dexgram-vpn list --personal --json

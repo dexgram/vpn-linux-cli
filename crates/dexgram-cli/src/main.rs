@@ -245,6 +245,7 @@ fn run(args: Cli) -> Result<()> {
         } => list(&selection.resolve()?, &profile, from_stdin, json),
         Action::Check { selection, tunnel } => check(&selection.resolve()?, &tunnel, from_stdin),
         Action::Connect(opts) => start_connection(opts, from_stdin),
+        Action::Json => output(cli::JSON_HELP),
     }
 }
 

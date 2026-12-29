@@ -7,6 +7,17 @@ use dexgram_core::{NoMatchingServers, Selection, Server, valid_country};
 use dexgram_vpn::{Account, ServiceConfig};
 use zeroize::Zeroizing;
 
+pub const JSON_HELP: &str = "\
+Use --json after status, list or its alias servers.
+
+  dexgram-vpn status --json
+  dexgram-vpn list --json
+  dexgram-vpn list FR --json
+  dexgram-vpn servers --json --city \"Paris\"
+
+Read JSON from stdout and diagnostics from stderr.
+An unavailable status returns JSON and exits with code 1.";
+
 #[derive(Parser)]
 #[command(
     name = "dexgram-vpn",
@@ -62,28 +73,6 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Stop the current Linux user's connection.
-    Disconnect,
-    /// Control persistent system-wide blocking outside a TUN session (root).
-    LockdownMode {
-        #[command(subcommand)]
-        command: Lockdown,
-    },
-    /// Inspect, test or release the system kill switch (root).
-    Firewall {
-        #[command(subcommand)]
-        command: Firewall,
-    },
-    /// Run a persistent, non-interactive connection using the system profile.
-    Service {
-        /// Private service configuration file.
-        #[arg(long, value_name = "FILE", default_value = ServiceConfig::PATH)]
-        config: PathBuf,
-
-        /// Validate permissions and settings offline, then exit.
-        #[arg(long)]
-        check_config: bool,
-    },
     /// List servers by increasing load without registering a VPN device.
     #[command(visible_alias = "servers")]
     List {
@@ -113,6 +102,31 @@ pub enum Action {
     /// Try 'dexgram-vpn connect Paris', 'dexgram-vpn connect Silicon Valley'
     /// or 'dexgram-vpn connect vpn.example.org'. Use --city for a two-letter city name.
     Connect(Connect),
+    /// Stop the current Linux user's connection.
+    Disconnect,
+    /// Control persistent system-wide blocking outside a TUN session (root).
+    LockdownMode {
+        #[command(subcommand)]
+        command: Lockdown,
+    },
+    /// Inspect, test or release the system kill switch (root).
+    Firewall {
+        #[command(subcommand)]
+        command: Firewall,
+    },
+    /// Run a persistent, non-interactive connection using the system profile.
+    Service {
+        /// Private service configuration file.
+        #[arg(long, value_name = "FILE", default_value = ServiceConfig::PATH)]
+        config: PathBuf,
+
+        /// Validate permissions and settings offline, then exit.
+        #[arg(long)]
+        check_config: bool,
+    },
+    /// Show JSON output examples for status, list and servers.
+    #[command(after_help = JSON_HELP)]
+    Json,
 }
 
 #[derive(Args)]
