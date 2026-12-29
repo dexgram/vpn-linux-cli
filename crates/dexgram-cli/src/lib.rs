@@ -43,6 +43,8 @@ pub enum Event<'a> {
     Recovering,
     DnsWarning,
     Connected(Mode),
+    /// Supervision failed. The engine and firewall may still be shutting down.
+    Failed,
     Checked,
 }
 

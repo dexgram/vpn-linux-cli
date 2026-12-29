@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::Write;
 use std::num::NonZeroU16;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use dexgram_core::{Server, valid_country, valid_domain};
 use dexgram_vpn::{Event, KillSwitch, Mode};
 use serde::{Deserialize, Serialize};
@@ -206,12 +206,26 @@ impl Status {
     }
 
     pub fn decode(text: &str) -> Result<Self> {
-        // Never forward the peer's bytes or include its input in a diagnostic.
-        let mut status: Self = serde_json::from_str(text)
-            .map_err(|_| anyhow::anyhow!("Invalid structured status from the running VPN."))?;
+        // Decode the original bounded reply so duplicate fields are rejected.
+        // Serde errors can include the peer's input. Keep it out of diagnostics.
+        let invalid = || anyhow!("Invalid structured status from the running VPN.");
+        let mut status: Self = serde_json::from_str(text).map_err(|_| invalid())?;
         ensure!(
             status.version == json::VERSION,
             "Unsupported VPN status version."
+        );
+        // Serde can also decode enum indices and positional structs. Inspect
+        // the original JSON types before trusting the normalized values.
+        let wire: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+        ensure!(
+            wire.get("state").is_some_and(serde_json::Value::is_string)
+                && wire.get("reason").is_none_or(serde_json::Value::is_string)
+                && wire.get("server").is_none_or(|s| s.get("city").is_some())
+                && wire.get("connection").is_none_or(|c| {
+                    c.get("mode").is_some_and(serde_json::Value::is_string)
+                        && c.get("dns").is_none_or(serde_json::Value::is_string)
+                }),
+            invalid()
         );
         ensure!(
             !matches!(
@@ -231,6 +245,23 @@ impl Status {
             server.validate()?;
         }
         Ok(status)
+    }
+
+    fn outcome(&self) -> Result<()> {
+        match self.state {
+            State::Disconnected
+            | State::Connecting { .. }
+            | State::Verifying { .. }
+            | State::Connected { .. }
+            | State::Recovering { .. }
+            | State::Stopping {} => Ok(()),
+            State::Unavailable {
+                reason: Reason::Legacy,
+            } => bail!(
+                "The running VPN does not support JSON status. Restart it with the updated CLI."
+            ),
+            State::Unavailable { .. } => bail!("Local VPN status unavailable."),
+        }
     }
 
     pub fn with_dns_advisory(mut self, lan_only: impl FnOnce() -> bool) -> Self {
@@ -286,26 +317,22 @@ impl Status {
 // An unavailable snapshot is still useful to the GUI. Preserve the command
 // failure so a caller that checks only the exit code also sees the problem.
 pub fn write_json(result: Result<Status>, out: impl Write) -> Result<()> {
-    let status = match result {
-        Ok(status) => status,
-        Err(error) => {
-            let error = error.context("Cannot determine the local VPN status.");
-            let unavailable = Status::new(State::Unavailable {
+    let (status, outcome) = match result {
+        Ok(status) => {
+            let outcome = status.outcome();
+            (status, outcome)
+        }
+        Err(error) => (
+            Status::new(State::Unavailable {
                 reason: Reason::Control,
-            });
-            json::write(out, &unavailable).with_context(|| format!("{error:#}"))?;
-            return Err(error);
-        }
+            }),
+            Err(error.context("Cannot determine the local VPN status.")),
+        ),
     };
-    json::write(out, &status)?;
-    match status.state {
-        State::Unavailable {
-            reason: Reason::Legacy,
-        } => {
-            bail!("The running VPN does not support JSON status. Restart it with the updated CLI.")
-        }
-        State::Unavailable { .. } => bail!("Local VPN status unavailable."),
-        _ => Ok(()),
+    match (outcome, json::write(out, &status)) {
+        (Ok(()), output) => output,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(output)) => Err(error.context(format!("{output:#}"))),
     }
 }
 
@@ -388,6 +415,7 @@ impl ConnectionStatus {
                     self.dns_issue = true;
                 }
             }
+            Event::Failed => self.current = Status::unavailable(),
             Event::Connected(Mode::Check(_))
             | Event::Catalog(_)
             | Event::Checked
@@ -551,16 +579,16 @@ mod tests {
             r#"{"version":1,"state":"unavailable","reason":"control"}"#,
             r#"{"version":1,"state":"unknown"}"#,
             r#"{"version":1,"state":"connected"}"#,
-            r#"{"version":1,"state":"verifying","server":{"country":"CA","domain":"ca.test"},"port":0}"#,
-            r#"{"version":1,"state":"connecting","server":{"country":"Canada","domain":"ca.test"}}"#,
-            r#"{"version":1,"state":"connecting","server":{"country":"CA","domain":"ca:443"}}"#,
+            r#"{"version":1,"state":"verifying","server":{"country":"CA","domain":"ca.test","city":null},"port":0}"#,
+            r#"{"version":1,"state":"connecting","server":{"country":"Canada","domain":"ca.test","city":null}}"#,
+            r#"{"version":1,"state":"connecting","server":{"country":"CA","domain":"ca:443","city":null}}"#,
             r#"{"version":1,"state":"connecting","server":{"country":"CA","domain":"ca.test","city":"private-value\n"}}"#,
             r#"{"version":1,"state":"connecting","token":"private-value"}"#,
             r#"{"version":1,"state":"stopping","token":"private-value"}"#,
             r#"{"version":1,"state":"connecting","state":"stopping"}"#,
-            r#"{"version":1,"state":"connected","server":{"country":"CA","city":"Québec","domain":"ca.test"},"connection":{"mode":"socks5","port":0}}"#,
-            r#"{"version":1,"state":"connected","server":{"country":"CA","domain":"ca.test"},"connection":{"mode":"socks5","port":1080,"password":"private-value"}}"#,
-            r#"{"version":1,"state":"connected","server":{"country":"CA","domain":"ca.test"},"connection":{"mode":"tun","killSwitch":false,"dns":"default","dnsWarning":false,"lanDnsOnly":true}}"#,
+            r#"{"version":1,"state":"connected","server":{"country":"CA","city":"Québec","domain":"ca.test","city":null},"connection":{"mode":"socks5","port":0}}"#,
+            r#"{"version":1,"state":"connected","server":{"country":"CA","domain":"ca.test","city":null},"connection":{"mode":"socks5","port":1080,"password":"private-value"}}"#,
+            r#"{"version":1,"state":"connected","server":{"country":"CA","domain":"ca.test","city":null},"connection":{"mode":"tun","killSwitch":false,"dns":"default","dnsWarning":false,"lanDnsOnly":true}}"#,
         ].into_iter().enumerate() {
             let error = Status::decode(invalid)
                 .err()
@@ -570,18 +598,85 @@ mod tests {
     }
 
     #[test]
-    fn an_incomplete_event_never_leaves_a_stale_connection_available() {
+    fn control_replies_require_named_tags_and_object_fields() -> Result<()> {
+        let valid = json!({
+            "version":1,"state":"connected",
+            "server":{"country":"FR","city":"Paris","domain":"fr.test"},
+            "connection":{"mode":"socks5","port":1080}
+        });
+        for (field, invalid) in [
+            ("state", json!(2)),
+            ("connection", json!({"mode":0,"port":1080})),
+            (
+                "connection",
+                json!({"mode":1,"killSwitch":true,"dns":"default","dnsWarning":false,"lanDnsOnly":false}),
+            ),
+            (
+                "connection",
+                json!({"mode":"tun","killSwitch":true,"dns":{"default":null},"dnsWarning":false,"lanDnsOnly":false}),
+            ),
+            ("server", json!(["FR", "Paris", "fr.test"])),
+            ("server", json!({"country":"FR","domain":"fr.test"})),
+        ] {
+            let mut reply = valid.clone();
+            reply[field] = invalid;
+            assert!(
+                Status::decode(&reply.to_string()).is_err(),
+                "accepted {reply}"
+            );
+        }
+        for reply in [
+            r#"{"version":1,"state":0}"#,
+            r#"{"version":1,"state":4}"#,
+            r#"{"version":1,"state":"connecting","server":null}"#,
+            r#"{"version":1,"state":"unavailable","reason":{"internal":null}}"#,
+            r#"{"version":1,"version":1,"state":"connecting"}"#,
+            r#"{"version":1,"state":"connecting","server":{"country":"FR","country":"FR","city":"Paris","domain":"fr.test"}}"#,
+            r#"{"version":1,"state":"connected","server":{"country":"FR","city":"Paris","domain":"fr.test"},"connection":{"mode":"socks5","port":1080,"port":1081}}"#,
+        ] {
+            assert!(Status::decode(reply).is_err(), "accepted {reply}");
+        }
+        // JSON permits escapes, whitespace and any object key order.
+        let text = r#"{ "connection":{"port":1080,"mode":"socks5"}, "state":"conn\u0065cted", "server":{"city":"Paris","country":"FR","domain":"fr.test"}, "version":1 }"#;
+        assert_eq!(round_trip(Status::decode(text)?), valid);
+        Ok(())
+    }
+
+    #[test]
+    fn an_output_failure_preserves_the_unavailable_status_diagnostic() -> Result<()> {
+        for (reply, message) in [
+            (Ok(Status::legacy()), "does not support JSON status"),
+            (Ok(Status::unavailable()), "Local VPN status unavailable"),
+            (Err(anyhow::anyhow!("socket timeout")), "socket timeout"),
+        ] {
+            let error = write_json(reply, std::io::Cursor::new(&mut [0_u8; 1][..]))
+                .err()
+                .context("An unavailable status and a failed write reported success.")?;
+            let report = format!("{error:#}");
+            assert!(report.contains(message), "{report}");
+            assert!(report.contains("Cannot write command output"), "{report}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failure_or_an_incomplete_event_invalidates_the_connected_snapshot() {
         let mut tracker = ConnectionStatus::default();
         let server = gateway("Québec");
         let unavailable = json!({"version":1,"state":"unavailable","reason":"internal"});
         tracker.observe(&Event::Connected(Mode::Tun));
         assert_eq!(round_trip(tracker.snapshot()), unavailable);
-        for event in [Event::Verifying(0), Event::Connected(Mode::Socks(0))] {
+        for event in [
+            Event::Verifying(0),
+            Event::Connected(Mode::Socks(0)),
+            Event::Failed,
+        ] {
             tracker.observe(&Event::Connecting(&server));
             tracker.observe(&Event::Connected(Mode::Socks(1080)));
             assert!(tracker.connected());
             tracker.observe(&event);
             assert!(!tracker.connected());
+            assert_eq!(tracker.snapshot().render(), "Status unavailable.");
             assert_eq!(round_trip(tracker.snapshot()), unavailable);
         }
     }

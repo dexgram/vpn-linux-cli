@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use dexgram_core::{Catalog, Selection};
 use rustix::{net::sockopt::get_socket_peercred, process::geteuid};
 
+use crate::SessionShutdown;
 use crate::status::{ConnectionStatus, MAX_REPLY_BYTES, Status};
 
 const STATUS: u8 = b'S';
@@ -149,11 +150,10 @@ fn read_response(action: u8, stream: impl Read) -> Result<String> {
     Ok(response)
 }
 
-fn snapshot(status: &Mutex<ConnectionStatus>, stop: &AtomicBool) -> Status {
-    if stop.load(Ordering::Acquire) {
-        return Status::stopping();
-    }
+fn snapshot(status: &Mutex<ConnectionStatus>, shutdown: &SessionShutdown) -> Status {
+    // A switch commits under this lock. Check the flags after acquiring it.
     let current = match status.lock() {
+        _ if shutdown.stopping() => return Status::stopping(),
         Ok(status) => status.snapshot(),
         Err(_) => return Status::unavailable(),
     };
@@ -161,13 +161,13 @@ fn snapshot(status: &Mutex<ConnectionStatus>, stop: &AtomicBool) -> Status {
     current.with_dns_advisory(dexgram_vpn::system_dns_is_lan_only)
 }
 
-fn reply(action: u8, status: &Mutex<ConnectionStatus>, stop: &AtomicBool) -> String {
+fn reply(action: u8, status: &Mutex<ConnectionStatus>, shutdown: &SessionShutdown) -> String {
     match action {
         DISCONNECT => {
-            stop.store(true, Ordering::Relaxed);
+            shutdown.stop.store(true, Ordering::Release);
             "Disconnect requested.".into()
         }
-        STATUS => snapshot(status, stop).render(),
+        STATUS => snapshot(status, shutdown).render(),
         _ => UNKNOWN_COMMAND.into(),
     }
 }
@@ -186,7 +186,7 @@ fn read_selection(reader: impl Read) -> Result<Selection> {
 fn serve(
     mut stream: impl Read + Write + Send + 'static,
     status: &Mutex<ConnectionStatus>,
-    stop: &AtomicBool,
+    shutdown: &SessionShutdown,
     switch: Option<&SwitchHandler>,
     catalog: Option<&OnceLock<Catalog>>,
     pending: &mut Option<thread::JoinHandle<()>>,
@@ -194,7 +194,7 @@ fn serve(
     let mut action = [0];
     stream.read_exact(&mut action)?;
     if action[0] == JSON_STATUS {
-        stream.write_all(&snapshot(status, stop).encode()?)?;
+        stream.write_all(&snapshot(status, shutdown).encode()?)?;
         return Ok(());
     }
     if action[0] == CATALOG {
@@ -219,7 +219,7 @@ fn serve(
             return Ok(());
         };
         reap_switch(pending);
-        if stop.load(Ordering::Acquire) || pending.is_some() {
+        if shutdown.stopping() || pending.is_some() {
             stream.write_all(b"A connection change is already in progress.")?;
             return Ok(());
         }
@@ -243,7 +243,7 @@ fn serve(
         );
         return Ok(());
     }
-    stream.write_all(reply(action[0], status, stop).as_bytes())?;
+    stream.write_all(reply(action[0], status, shutdown).as_bytes())?;
     Ok(())
 }
 
@@ -287,7 +287,7 @@ pub fn bind() -> Result<UnixListener> {
 
 impl Control {
     pub fn start(
-        stop: Arc<AtomicBool>,
+        shutdown: SessionShutdown,
         status: Arc<Mutex<ConnectionStatus>>,
         switch: Option<(&UnixListener, SwitchHandler)>,
         catalog: Option<Arc<OnceLock<Catalog>>>,
@@ -327,7 +327,7 @@ impl Control {
                     if let Err(error) = serve(
                         stream,
                         &shared_status,
-                        &stop,
+                        &shutdown,
                         switch.as_ref(),
                         catalog.as_deref(),
                         &mut pending,
@@ -342,8 +342,8 @@ impl Control {
                 // Cancel a pending keyring lookup before joining its owner.
                 // A failed accept alone is not a request to release the TUN.
                 if let Some(job) = pending {
-                    if closed.load(Ordering::Acquire) {
-                        stop.store(true, Ordering::Release);
+                    if closed.load(Ordering::Acquire) && !shutdown.switching() {
+                        shutdown.stop.store(true, Ordering::Release);
                     }
                     join_switch(job);
                 }
@@ -524,19 +524,19 @@ mod tests {
 
     #[test]
     fn a_structured_query_returns_one_document_without_stopping_or_switching() {
-        let stop = AtomicBool::new(false);
+        let shutdown = SessionShutdown::default();
         let output = Arc::new(Mutex::new(Vec::new()));
         let handler: SwitchHandler = Arc::new(|_, _| panic!("unexpected switch"));
         serve(
             Stream(Cursor::new(vec![b'J']), Arc::clone(&output)),
             &Mutex::default(),
-            &stop,
+            &shutdown,
             Some(&handler),
             None,
             &mut None,
         )
         .unwrap();
-        assert!(!stop.load(Ordering::Acquire));
+        assert!(!shutdown.stop.load(Ordering::Acquire));
         let actual: serde_json::Value = serde_json::from_slice(&output.lock().unwrap()).unwrap();
         assert_eq!(
             actual,
@@ -602,18 +602,18 @@ mod tests {
     #[test]
     fn a_local_catalog_request_does_not_stop_the_service_or_transfer_credentials() {
         let catalog = OnceLock::from(test_catalog());
-        let stop = AtomicBool::new(false);
+        let shutdown = SessionShutdown::default();
         let output = Arc::new(Mutex::new(Vec::new()));
         serve(
             Stream(Cursor::new(vec![CATALOG]), Arc::clone(&output)),
             &Mutex::default(),
-            &stop,
+            &shutdown,
             None,
             Some(&catalog),
             &mut None,
         )
         .unwrap();
-        assert!(!stop.load(Ordering::Acquire));
+        assert!(!shutdown.stop.load(Ordering::Acquire));
         let bytes = output.lock().unwrap();
         assert!(bytes.len() > 2048);
         assert!(read_response(STATUS, bytes.as_slice()).is_err());
@@ -654,7 +654,7 @@ mod tests {
         serve(
             Stream(Cursor::new(bytes), Arc::clone(&output)),
             &Mutex::default(),
-            &AtomicBool::new(false),
+            &SessionShutdown::default(),
             Some(&handler),
             None,
             &mut pending,
@@ -679,10 +679,13 @@ mod tests {
         });
         assert!(interrupted.is_err());
         channel.update(&crate::Event::Connected(crate::Mode::Socks(1080)));
-        let stop = AtomicBool::new(false);
-        assert_eq!(reply(STATUS, &channel.status, &stop), "Status unavailable.");
+        let shutdown = SessionShutdown::default();
+        assert_eq!(
+            reply(STATUS, &channel.status, &shutdown),
+            "Status unavailable."
+        );
         channel.update(&crate::Event::Connecting(&servers[1]));
-        let current = snapshot(&channel.status, &stop);
+        let current = snapshot(&channel.status, &shutdown);
         assert_eq!(
             serde_json::to_value(current).unwrap()["server"]["domain"],
             servers[1].domain
@@ -697,14 +700,17 @@ mod tests {
             panic!("interrupted status update");
         });
         assert!(interrupted.is_err());
-        let stop = AtomicBool::new(false);
-        assert_eq!(reply(STATUS, &message, &stop), "Status unavailable.");
+        let shutdown = SessionShutdown::default();
+        assert_eq!(reply(STATUS, &message, &shutdown), "Status unavailable.");
         assert_eq!(
-            serde_json::to_value(snapshot(&message, &stop)).unwrap(),
+            serde_json::to_value(snapshot(&message, &shutdown)).unwrap(),
             serde_json::json!({"version":1,"state":"unavailable","reason":"internal"})
         );
-        assert_eq!(reply(DISCONNECT, &message, &stop), "Disconnect requested.");
-        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(
+            reply(DISCONNECT, &message, &shutdown),
+            "Disconnect requested."
+        );
+        assert!(shutdown.stop.load(Ordering::Acquire));
     }
 
     #[test]
@@ -722,7 +728,7 @@ mod tests {
         serve(
             Stream(Cursor::new(bytes), Arc::clone(&output)),
             &Mutex::default(),
-            &AtomicBool::new(false),
+            &SessionShutdown::default(),
             Some(&handler),
             None,
             &mut worker,
@@ -747,7 +753,10 @@ mod tests {
         });
         let socket = bind().unwrap();
         let control = Control::start(
-            Arc::clone(&stop),
+            SessionShutdown {
+                stop: Arc::clone(&stop),
+                handoff: None,
+            },
             Arc::default(),
             Some((&socket, Arc::clone(&handler))),
             None,
@@ -805,7 +814,7 @@ mod tests {
         check_peer(&queued, Duration::from_secs(2)).unwrap();
         queued.write_all(&[STATUS]).unwrap();
         let next = Control::start(
-            Arc::default(),
+            SessionShutdown::default(),
             Arc::default(),
             Some((&socket, handler)),
             None,
@@ -817,7 +826,7 @@ mod tests {
         assert_eq!(status().unwrap(), None);
         assert_eq!(query(), json!({"version":1,"state":"disconnected"}));
         let _service = Control::start(
-            Arc::default(),
+            SessionShutdown::default(),
             Arc::default(),
             None,
             Some(Arc::new(OnceLock::from(test_catalog()))),
@@ -861,14 +870,61 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_cancels_a_verified_switch_while_the_engine_is_stopping() -> Result<()> {
+        use crate::{Account, Event, ForegroundSwitch, Mode};
+
+        let servers = test_catalog().into_servers();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let change = ForegroundSwitch {
+            tun: true,
+            status: Arc::default(),
+            stop: Arc::default(),
+            handoff: Arc::default(),
+            next: send,
+        };
+        let shutdown = SessionShutdown {
+            stop: Arc::clone(&change.stop),
+            handoff: Some(Arc::clone(&change.handoff)),
+        };
+        {
+            let mut status = change.status()?;
+            status.observe(&Event::Connecting(&servers[0]));
+            status.observe(&Event::Connected(Mode::Tun));
+        }
+        let target = Selection {
+            server: Some(servers[1].domain.clone()),
+            ..Default::default()
+        };
+        change.request(target, true, |_| Account::parse("0123456789012345"))?;
+        assert!(shutdown.switching());
+        assert!(!shutdown.stop.load(Ordering::Acquire));
+        assert_eq!(reply(STATUS, &change.status, &shutdown), "Disconnecting.");
+        assert_eq!(
+            serde_json::to_value(snapshot(&change.status, &shutdown))?,
+            serde_json::json!({"version":1,"state":"stopping"})
+        );
+        assert_eq!(
+            reply(DISCONNECT, &change.status, &shutdown),
+            "Disconnect requested."
+        );
+        assert!(shutdown.stop.load(Ordering::Acquire));
+        drop(change);
+        assert!(shutdown.next_destination(&receive)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn only_disconnect_stops_the_tunnel() {
-        let stop = AtomicBool::new(false);
+        let shutdown = SessionShutdown::default();
         let status = Mutex::new(ConnectionStatus::default());
-        assert_eq!(reply(STATUS, &status, &stop), "Connecting.");
-        assert_eq!(reply(b'?', &status, &stop), "Unknown command.");
-        assert!(!stop.load(Ordering::Relaxed));
-        assert_eq!(reply(DISCONNECT, &status, &stop), "Disconnect requested.");
-        assert!(stop.load(Ordering::Relaxed));
-        assert_eq!(reply(STATUS, &status, &stop), "Disconnecting.");
+        assert_eq!(reply(STATUS, &status, &shutdown), "Connecting.");
+        assert_eq!(reply(b'?', &status, &shutdown), "Unknown command.");
+        assert!(!shutdown.stop.load(Ordering::Relaxed));
+        assert_eq!(
+            reply(DISCONNECT, &status, &shutdown),
+            "Disconnect requested."
+        );
+        assert!(shutdown.stop.load(Ordering::Relaxed));
+        assert_eq!(reply(STATUS, &status, &shutdown), "Disconnecting.");
     }
 }

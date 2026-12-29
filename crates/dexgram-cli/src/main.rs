@@ -131,7 +131,8 @@ fn resolve_account(
 
 fn report(event: &Event<'_>, run_mode: RunMode<'_>, mut out: impl Write) -> io::Result<()> {
     match event {
-        Event::Catalog(_) => {}
+        // The connection result reports the failure and any cleanup errors.
+        Event::Catalog(_) | Event::Failed => {}
         Event::Connecting(s) => diagnostic(format_args!(
             "Connecting to {} ({}) via {}:443…",
             s.city, s.country, s.domain
@@ -456,21 +457,52 @@ impl Drop for Signals {
     }
 }
 
+// A switch only ends the current engine. A disconnect ends the entire
+// foreground session, including any destination that was already queued.
+#[derive(Clone, Default)]
+struct SessionShutdown {
+    stop: Arc<AtomicBool>,
+    handoff: Option<Arc<AtomicBool>>,
+}
+
+impl SessionShutdown {
+    fn switching(&self) -> bool {
+        self.handoff
+            .as_ref()
+            .is_some_and(|request| request.load(Ordering::Acquire))
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.switching()
+    }
+
+    fn next_destination(
+        &self,
+        queued: &mpsc::Receiver<(Account, Selection)>,
+    ) -> Result<Option<(Account, Selection)>> {
+        if self.stop.load(Ordering::Acquire) || !self.switching() {
+            return Ok(None);
+        }
+        let next = queued
+            .try_recv()
+            .context("Missing verified destination for the switch.")?;
+        Ok(Some(next))
+    }
+}
+
 struct ForegroundSwitch {
     tun: bool,
     status: Arc<Mutex<ConnectionStatus>>,
     stop: Arc<AtomicBool>,
-    preserve: Arc<AtomicBool>,
-    next: mpsc::Sender<(Account, Selection)>,
+    handoff: Arc<AtomicBool>,
+    next: mpsc::SyncSender<(Account, Selection)>,
 }
 
 impl ForegroundSwitch {
-    fn connected(&self) -> Result<bool> {
-        let status = self
-            .status
+    fn status(&self) -> Result<std::sync::MutexGuard<'_, ConnectionStatus>> {
+        self.status
             .lock()
-            .map_err(|_| anyhow::anyhow!("Status unavailable."))?;
-        Ok(status.connected())
+            .map_err(|_| anyhow::anyhow!("Status unavailable."))
     }
 
     fn handler(self, catalog: Arc<OnceLock<Catalog>>, origin: String) -> control::SwitchHandler {
@@ -497,20 +529,32 @@ impl ForegroundSwitch {
             "The active connection is a SOCKS proxy. Disconnect it before starting TUN."
         );
         ensure!(
-            self.connected()?,
-            "Wait for the current connection to finish starting."
+            self.status()?.connected(),
+            "Switching destinations requires a confirmed connection. Run 'dexgram-vpn status'."
         );
         let account = verify(&destination)?;
+        // Keep the recheck and commit together. The keyring lookup above
+        // must never hold the status lock.
+        let status = self.status()?;
         ensure!(
-            self.connected()? && !self.stop.load(Ordering::Acquire),
-            "The current connection is closing."
+            status.connected()
+                && !self.stop.load(Ordering::Acquire)
+                && !self.handoff.load(Ordering::Acquire),
+            "The current connection changed or is closing. Run 'dexgram-vpn status'."
         );
         self.next
-            .send((account, destination))
-            .map_err(|_| anyhow::anyhow!("The connection has closed."))?;
-        // Publish the handoff before waking the engine's shutdown path.
-        self.preserve.store(true, Ordering::Release);
-        self.stop.store(true, Ordering::Release);
+            .try_send((account, destination))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    anyhow::anyhow!("A connection change is already in progress.")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("The connection has closed.")
+                }
+            })?;
+        // Publish the destination before releasing the snapshot to readers.
+        self.handoff.store(true, Ordering::Release);
+        drop(status);
         Ok(())
     }
 }
@@ -519,12 +563,13 @@ fn connect(
     client: &Client,
     account: Account,
     selection: &Selection,
-    tunnel: Prepared,
+    mut tunnel: Prepared,
     run_mode: RunMode<'_>,
 ) -> Result<Option<(Account, Selection)>> {
-    let stop = Arc::new(AtomicBool::new(false));
+    let mut shutdown = SessionShutdown::default();
+    let stop = &shutdown.stop;
     let preserve = tunnel.preserve_on_stop();
-    let _signals = Signals::install(&stop, &preserve)?;
+    let _signals = Signals::install(stop, &preserve)?;
     let protection = tunnel.protection();
     if let Some(policy) = protection {
         if policy.enabled {
@@ -537,7 +582,7 @@ fn connect(
             );
         }
     }
-    let (send, receive) = mpsc::channel();
+    let (send, receive) = mpsc::sync_channel(1);
     let status = Arc::new(Mutex::new(ConnectionStatus::new(
         protection,
         tunnel.uses_custom_dns(),
@@ -546,25 +591,27 @@ fn connect(
     let control = match run_mode {
         RunMode::Check => None,
         RunMode::Service => Some(control::Control::start(
-            Arc::clone(&stop),
+            shutdown.clone(),
             status,
             None,
             Some(Arc::clone(&catalog)),
         )?),
         RunMode::Interactive { switch_socket } => {
             let switch = switch_socket.map(|socket| {
+                let handoff = tunnel.handoff_request();
+                shutdown.handoff = Some(Arc::clone(&handoff));
                 let handler = ForegroundSwitch {
                     tun: protection.is_some(),
                     status: Arc::clone(&status),
-                    stop: Arc::clone(&stop),
-                    preserve: Arc::clone(&preserve),
+                    stop: Arc::clone(stop),
+                    handoff,
                     next: send,
                 }
                 .handler(Arc::clone(&catalog), client.origin());
                 (socket, handler)
             });
             Some(control::Control::start(
-                Arc::clone(&stop),
+                shutdown.clone(),
                 status,
                 switch,
                 None,
@@ -578,7 +625,7 @@ fn connect(
     } else {
         identity::for_caller
     };
-    let result = client.connect_with_device(account, selection, tunnel, device, &stop, |event| {
+    let result = client.connect_with_device(account, selection, tunnel, device, stop, |event| {
         if let Some(channel) = &control {
             if let Event::Catalog(servers) = event {
                 catalog.get_or_init(|| servers);
@@ -594,6 +641,9 @@ fn connect(
             stop.store(true, Ordering::Release);
         }
     });
+    // Join the control worker before deciding whether an accepted disconnect
+    // cancelled the next destination.
+    drop(control);
     if let Err(error) = notification {
         if let Err(shutdown) = result {
             return Err(error.context(format!("Connection shutdown failed. {shutdown:#}")));
@@ -604,8 +654,7 @@ fn connect(
         return Err(error);
     }
     result?;
-    // Both an unused sender and a closed channel mean no handoff.
-    Ok(receive.try_recv().ok())
+    shutdown.next_destination(&receive)
 }
 
 fn main() -> ExitCode {
@@ -707,13 +756,13 @@ mod tests {
     }
 
     #[test]
-    fn a_foreground_handoff_verifies_before_stopping_and_preserves_protection() {
-        let (send, receive) = mpsc::channel();
+    fn a_foreground_handoff_verifies_before_stopping_and_preserves_protection() -> Result<()> {
+        let (send, receive) = mpsc::sync_channel(1);
         let change = ForegroundSwitch {
             tun: true,
             status: Arc::default(),
             stop: Arc::default(),
-            preserve: Arc::default(),
+            handoff: Arc::default(),
             next: send,
         };
         let target = || Selection {
@@ -728,56 +777,63 @@ mod tests {
                 .is_err()
         );
         assert!(!change.stop.load(Ordering::Acquire));
-        assert!(!change.preserve.load(Ordering::Acquire));
+        assert!(!change.handoff.load(Ordering::Acquire));
         assert!(receive.try_recv().is_err());
-        change
-            .request(target(), false, |requested| {
-                assert!(*requested == target());
-                Account::parse("0123456789012345")
-            })
-            .unwrap();
-        assert!(change.stop.load(Ordering::Acquire));
-        assert!(change.preserve.load(Ordering::Acquire));
-        assert!(receive.try_recv().unwrap().1 == target());
+        change.request(target(), false, |requested| {
+            assert!(*requested == target());
+            Account::parse("0123456789012345")
+        })?;
+        assert!(!change.stop.load(Ordering::Acquire));
+        assert!(change.handoff.load(Ordering::Acquire));
+        let shutdown = SessionShutdown {
+            stop: Arc::clone(&change.stop),
+            handoff: Some(Arc::clone(&change.handoff)),
+        };
+        drop(change);
+        let (_, selected) = shutdown
+            .next_destination(&receive)?
+            .context("Switch was lost.")?;
+        assert!(selected == target());
+        assert!(shutdown.next_destination(&receive).is_err());
+        Ok(())
     }
 
     #[test]
-    fn recovery_during_account_lookup_cancels_the_switch_without_stopping_the_tunnel() {
-        let (send, receive) = mpsc::channel();
+    fn recovery_or_failure_during_account_lookup_cancels_the_switch() {
+        let (send, receive) = mpsc::sync_channel(1);
         let change = ForegroundSwitch {
             tun: false,
             status: Arc::default(),
             stop: Arc::default(),
-            preserve: Arc::default(),
+            handoff: Arc::default(),
             next: send,
         };
-        mark_connected(&change);
-        let target = Selection {
-            country: Some("AT".into()),
-            ..Default::default()
-        };
-        let result = change.request(target, false, |_| {
-            change
-                .status
-                .try_lock()
-                .unwrap()
-                .observe(&Event::Recovering);
-            Account::parse("0123456789012345")
-        });
-        assert!(result.is_err());
-        assert!(!change.stop.load(Ordering::Acquire));
-        assert!(!change.preserve.load(Ordering::Acquire));
-        assert!(receive.try_recv().is_err());
+        for event in [Event::Recovering, Event::Failed] {
+            mark_connected(&change);
+            let target = || Selection {
+                country: Some("AT".into()),
+                ..Default::default()
+            };
+            let result = change.request(target(), false, |_| {
+                change.status.try_lock().unwrap().observe(&event);
+                Account::parse("0123456789012345")
+            });
+            assert!(result.is_err());
+            assert!(change.request(target(), false, |_| unreachable!()).is_err());
+            assert!(!change.stop.load(Ordering::Acquire));
+            assert!(!change.handoff.load(Ordering::Acquire));
+            assert!(receive.try_recv().is_err());
+        }
     }
 
     #[test]
     fn switching_cannot_change_modes_or_override_a_disconnect() {
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::sync_channel(1);
         let change = ForegroundSwitch {
             tun: false,
             status: Arc::default(),
             stop: Arc::default(),
-            preserve: Arc::default(),
+            handoff: Arc::default(),
             next: send,
         };
         mark_connected(&change);
@@ -794,7 +850,7 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(!change.preserve.load(Ordering::Acquire));
+        assert!(!change.handoff.load(Ordering::Acquire));
         assert!(receive.try_recv().is_err());
     }
 }

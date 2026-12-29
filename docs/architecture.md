@@ -62,9 +62,16 @@ have a 2,048-byte budget. If a location would leave too little room for
 the mode and DNS warnings, `status` omits the city and keeps the country
 and full domain. The catalog and the actual selection remain intact.
 
+A verified switch stops the current engine and keeps the kill switch in
+place. If the control worker accepts a `disconnect` during shutdown, the
+foreground process discards the queued destination. It joins the worker
+before deciding whether to start another connection.
+
 The [connection tracker](../crates/dexgram-cli/src/status.rs) consumes
 engine events. Text status, JSON status and the foreground switch check
-use the same state. The [control socket](../crates/dexgram-cli/src/control.rs)
+use the same state. A supervision failure makes the snapshot unavailable
+before engine and firewall cleanup can block. The
+[control socket](../crates/dexgram-cli/src/control.rs)
 keeps `S` for text and accepts `J` for a structured snapshot. Both requests
 are one byte and require a matching Linux user ID. Older processes can
 reject `J` without reading a payload. The CLI reports this as `unavailable`

@@ -96,6 +96,7 @@ pub struct Prepared {
     killswitch: KillSwitch,
     dns: DnsSettings,
     preserve: Arc<AtomicBool>,
+    handoff: Option<Arc<AtomicBool>>,
 }
 
 impl Prepared {
@@ -144,6 +145,7 @@ impl Prepared {
             killswitch: KillSwitch::default(),
             dns: DnsSettings::default(),
             preserve: Arc::default(),
+            handoff: None,
         })
     }
 
@@ -177,6 +179,12 @@ impl Prepared {
         Arc::clone(&self.preserve)
     }
 
+    /// Set this flag after verifying the next destination to stop only the
+    /// active engine. A protected tunnel stays blocked between destinations.
+    pub fn handoff_request(&mut self) -> Arc<AtomicBool> {
+        Arc::clone(self.handoff.get_or_insert_with(Arc::default))
+    }
+
     pub(crate) fn run(
         mut self,
         access: Access,
@@ -193,13 +201,14 @@ impl Prepared {
             |client, file| Running::start(Command::new(client), file),
             gateway_tcp,
         )?;
-        let result = child.supervise(
-            self.mode,
-            stop,
-            protection.as_deref_mut(),
-            probe,
-            &mut notify,
-        );
+        let result = child.supervise(&self, stop, protection.as_deref_mut(), probe, &mut notify);
+        // Retire the connected snapshot before any blocking cleanup.
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.is::<crate::StopRequested>())
+        {
+            notify(Event::Failed);
+        }
         // Close direct paths before waiting for the engine to restore routes.
         let withdrawn = protection.map_or(Ok(()), Protection::withdraw_exclusions);
         let shutdown = child.shutdown();
@@ -557,12 +566,13 @@ impl Running {
 
     fn supervise(
         &mut self,
-        mode: Mode,
+        prepared: &Prepared,
         stop: &AtomicBool,
         mut protection: Option<&mut Protection>,
         mut probe: impl FnMut(u16) -> Result<()>,
         mut notify: impl FnMut(Event<'_>),
     ) -> Result<()> {
+        let mode = prepared.mode;
         let mut confirmed = Some(self.confirm_connection(
             mode,
             stop,
@@ -575,7 +585,12 @@ impl Running {
         }
         notify(Event::Connected(mode));
         let mut warned = false;
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed)
+            && !prepared
+                .handoff
+                .as_ref()
+                .is_some_and(|request| request.load(Ordering::Acquire))
+        {
             self.ensure_running()?;
             if let Some(guard) = protection.as_deref_mut() {
                 guard.verify()?;
@@ -671,6 +686,7 @@ mod tests {
             killswitch: KillSwitch::default(),
             dns: DnsSettings::default(),
             preserve: Arc::default(),
+            handoff: None,
         }
     }
 
@@ -738,7 +754,8 @@ mod tests {
         let mut attempts = 0;
         let mut retries = 0;
         let stop = AtomicBool::new(false);
-        let mut child = for_test(Mode::Check(19876))
+        let mut prepared = for_test(Mode::Check(19876));
+        let mut child = prepared
             .open(
                 test_access(),
                 &stop,
@@ -787,7 +804,7 @@ mod tests {
         assert_eq!((attempts, retries), (2, 1));
         child
             .supervise(
-                Mode::Check(19876),
+                &prepared,
                 &stop,
                 None,
                 |_| Ok(()),
@@ -805,7 +822,8 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut order = vec![];
         let mut launches = 0;
-        let mut child = for_test(mode)
+        let mut prepared = for_test(mode);
+        let mut child = prepared
             .open(
                 test_access(),
                 &stop,
@@ -828,7 +846,7 @@ mod tests {
         let mut calls = 0;
         child
             .supervise(
-                mode,
+                &prepared,
                 &stop,
                 None,
                 |port| {
@@ -973,7 +991,7 @@ mod tests {
         let verifying = AtomicBool::new(false);
         child
             .supervise(
-                Mode::Check(19876),
+                &for_test(Mode::Check(19876)),
                 &AtomicBool::new(false),
                 None,
                 |port| {
@@ -994,12 +1012,44 @@ mod tests {
     }
 
     #[test]
+    fn a_supervision_failure_is_published_without_requesting_a_disconnect() -> Result<()> {
+        let state = crate::device::tests::StateDir::new();
+        let mut prepared = for_test(Mode::Socks(19876));
+        prepared.client = state.base().join(CLIENT);
+        std::fs::write(&prepared.client, format!("#!/bin/sh\n{READY}"))?;
+        std::fs::set_permissions(&prepared.client, std::fs::Permissions::from_mode(0o700))?;
+        let stop = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let result = prepared.run(
+            test_access(),
+            &stop,
+            |_| bail!("probe failed"),
+            |event| match event {
+                Event::Connecting(_) => events.push("connecting"),
+                Event::Verifying(19876) => events.push("verifying"),
+                Event::Failed => events.push("failed"),
+                _ => events.push("unexpected"),
+            },
+            None,
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<ProxyCheckFailed>),
+            "{result:?}"
+        );
+        assert_eq!(events, ["connecting", "verifying", "failed"]);
+        assert!(!stop.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
     fn connected_message_is_insufficient_when_proxy_fails() {
         let mut child = launch(READY);
         child.wait_connected(&AtomicBool::new(false), None).unwrap();
         let error = child
             .supervise(
-                Mode::Check(19876),
+                &for_test(Mode::Check(19876)),
                 &AtomicBool::new(false),
                 None,
                 |_| bail!("probe failed"),
@@ -1205,7 +1255,7 @@ mod tests {
             .unwrap();
         child
             .supervise(
-                config.mode,
+                &prepared,
                 &stop,
                 None,
                 |_| panic!("TUN must not run a SOCKS check"),
@@ -1231,7 +1281,7 @@ mod tests {
                 let state = Arc::clone(&child.diagnostic);
                 let mut published = false;
                 let result = child.supervise(
-                    mode,
+                    &for_test(mode),
                     &stop,
                     None,
                     |_| {
@@ -1265,7 +1315,7 @@ mod tests {
             let mut probes = 0;
             let mut events = Vec::new();
             let result = child.supervise(
-                Mode::Socks(19876),
+                &for_test(Mode::Socks(19876)),
                 &stop,
                 None,
                 |port| {
@@ -1322,7 +1372,7 @@ mod tests {
         let mut events = Vec::new();
         child
             .supervise(
-                Mode::Tun,
+                &for_test(Mode::Tun),
                 &stop,
                 None,
                 |_| panic!("unexpected proxy check"),
@@ -1357,7 +1407,7 @@ mod tests {
         let mut events = Vec::new();
         child
             .supervise(
-                Mode::Tun,
+                &for_test(Mode::Tun),
                 &stop,
                 None,
                 |_| panic!("unexpected proxy check"),
@@ -1391,13 +1441,37 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_ends_supervision_without_a_user_stop() -> Result<()> {
+        let mut prepared = for_test(Mode::Tun);
+        let handoff = prepared.handoff_request();
+        let stop = AtomicBool::new(false);
+        let mut child = launch("echo 'Successfully connected to endpoint' >&2; exec sleep 4");
+        child.wait_connected(&stop, None)?;
+        child.supervise(
+            &prepared,
+            &stop,
+            None,
+            |_| bail!("Unexpected proxy probe in TUN mode."),
+            |event| {
+                assert!(matches!(event, Event::Connected(Mode::Tun)));
+                handoff.store(true, Ordering::Release);
+            },
+        )?;
+        assert!(handoff.load(Ordering::Acquire));
+        assert!(!stop.load(Ordering::Acquire));
+        child.shutdown()?;
+        assert!(child.child.try_wait()?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn connect_ends_on_stop_signal() {
         let mut child = launch(READY);
         child.wait_connected(&AtomicBool::new(false), None).unwrap();
         let stop = AtomicBool::new(false);
         child
             .supervise(
-                Mode::Socks(19876),
+                &for_test(Mode::Socks(19876)),
                 &stop,
                 None,
                 |_| Ok(()),
