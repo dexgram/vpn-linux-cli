@@ -18,7 +18,39 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 | 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
 | 8 | Align commands, JSON responses and user experience across all three platforms. | Planned |
 
+## 0.1.5 handoff (2026-12-31)
+
+**Resume from this checkout after reboot.** A clean rebuild confirmed the
+Windows executable survived the crash. The CLI was rebuilt after the fixes
+below. For further code changes, follow the project's
+[Rust best practices](docs/rust-best-practices.md).
+
+**Next step** — verify the [native workflow](.github/workflows/native-cli.yml)
+for the corrected sources, then test the [service](docs/native-cli.md#windows-service)
+on Windows x64. Extract the full `dexgram-vpn-windows-x86_64.zip` first.
+The local `target/x86_64-pc-windows-gnu/release/dexgram-vpn-windows.exe`
+is a standalone test build. See the [remaining checks](#remaining-release-checks).
+
+- **Linux** — with Rust 1.88.0, 288 workspace tests passed in debug and
+  288 in release, including six optional socket and engine tests in each run.
+  Formatting and strict Clippy passed. The optional
+  [kernel firewall test](docs/firewall.md#verify-the-target-host) compiled
+  but was not run.
+- **Windows** — 70 Rust tests passed under Wine. Service tests used a local
+  API and a simulated engine. Live SOCKS5 passed separately. Wintun routing,
+  DNS and access from a second Windows account still need a real machine.
+- **macOS** — both targets cross-compiled. The local Intel build needed
+  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`. Native utun tests are still open.
+- **Publishing** — leave Git operations to the maintainer. The proposed
+  commit command is in the ignored local file `tmp.md`. Before publishing,
+  check that all 14 new files are included, covering the nine files in
+  [service/](crates/dexgram-cli-windows/src/service/), Windows `uninstall.rs`,
+  shared `foreground/{account,uninstall}.rs`, `scripts/native-bundle.py`
+  and `tests/native-cleanup.py`.
+
 ## 0.1.5 checklist
+
+### Completed
 
 - [x] Add separate [Windows](crates/dexgram-cli-windows/) and
       [macOS](crates/dexgram-cli-macos/) executable packages.
@@ -60,17 +92,35 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 - [x] Cross-compile the Rust CLIs for Windows x64 and both Mac architectures.
       Test the Windows CLI under Wine. Simulate TUN startup, recovery and
       failure handling for both clients on Linux.
-- [x] Run workspace tests including optional checks in debug and release on
-      Linux. Strict Clippy and Debian package smoke tests also passed.
+- [x] Prevent the Windows service and foreground commands from taking over
+      each other's sessions, including while a second terminal waits for
+      account input. Test both startup orders under Wine.
+- [x] Allow `disconnect` to stop a live foreground session even when
+      `status.json` is damaged. Keep reporting `unavailable` for invalid state.
+- [x] Preserve worker failures across a new `connect` attempt. Report the
+      failure on `disconnect` or `service stop` even if the worker has exited.
+- [x] Keep account numbers out of `login` argument errors on all three CLIs.
+      Remove saved credentials for custom API endpoints on native `logout`
+      and `--uninstall` while preserving edited login markers.
+- [x] Run Linux workspace tests in debug and release and verify the
+      temporary Debian package with checksum and CLI smoke tests.
+
+### Remaining release checks
+
 - [ ] Verify the [native workflow](.github/workflows/native-cli.yml) artifacts
-      contain the matching CLI, TrustTunnel `1.3.0-dexgram.2` and licenses.
-      Check the Windows DLL signature.
+      contain the matching CLI, TrustTunnel `1.3.0-dexgram.2`,
+      `dexgram-bundle.json` and licenses. Confirm the Authenticode signature
+      of `wintun.dll` is `Valid` before installing the Windows service.
 - [ ] On Windows x64, verify the hosted service and removal tests. Test
       the control pipe's exclusive ownership and access restrictions on
       Windows. Verify a second Windows user cannot control the tunnel.
-- [ ] Test live Wintun routing and DNS from a regular PowerShell after
-      `service install`. Close and reopen the terminal, then run `status` and
-      `disconnect`. Repeat with elevated `connect --foreground`.
+- [ ] Run `service install` in an elevated PowerShell. Use a regular
+      PowerShell under the same account for `connect FR`. Close and reopen
+      it and confirm `status --json` reports `connected` with `connection.mode`
+      set to `tun`. Verify Wintun routing and DNS, then check that `disconnect`
+      restores both. Repeat with elevated `connect FR --foreground`.
+- [ ] Reboot Windows with the service installed. Confirm it starts idle
+      and waits for an explicit connection request.
 - [ ] Test `--uninstall` on both native platforms. Verify credential removal,
       the device ID, edited files, and pending executable cleanup on Windows.
 - [ ] On Apple Silicon, run the [SOCKS5 checks](docs/native-cli.md#what-to-verify)
@@ -78,7 +128,10 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 - [ ] Complete the [live tunnel checklist](docs/native-cli.md#live-tunnel-checklist)
       for each supported target. Check IPv4, IPv6, DNS, recovery, Ctrl+C,
       device reuse, `status --json` and cleanup after failure.
-- [ ] Confirm the full NixOS package build before tagging a release.
+- [ ] Rebuild the Debian package with `./scripts/build-deb` before sharing it.
+      The copy in `target/dist/` predates the latest fixes.
+- [ ] Confirm the full NixOS package build before tagging a release. Only
+      the package expression has been evaluated so far.
 
 ## macOS build targets
 
