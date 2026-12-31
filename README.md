@@ -1,16 +1,18 @@
-# DexGram VPN for Linux
+# DexGram VPN
 
-`dexgram-vpn` is a Rust command-line client for DexGram VPN. It uses the
-official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
-to run a **SOCKS5 proxy** for selected applications or a **TUN interface**
-for the whole machine. You need an active subscription and your 16-digit
-DexGram account number.
+`dexgram-vpn` is a Rust command-line client for DexGram VPN. You need
+an active subscription and your 16-digit DexGram account number.
 
 > [!NOTE]
-> **Development version 0.1.4.** The Linux CLI now uses
-> [`dexgram-core`](#rust-workspace). This is the first step toward sharing
-> the same Rust code with future Windows and macOS clients. The VPN
-> commands and packages in this repository still target Linux.
+> **0.1.5 is in development.** Try the [Windows and macOS CLIs](docs/native-cli.md)
+> with a local SOCKS5 proxy. The [native workflow](.github/workflows/native-cli.yml)
+> builds test bundles containing the CLI and its TrustTunnel engine.
+> Native testing is in progress. See the [roadmap](todo.md).
+
+The instructions below cover **Linux**. Its independent CLI uses the
+official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
+to run a SOCKS5 proxy for selected applications or a TUN interface for
+the whole machine.
 
 | Distribution | Installation | Testing status |
 | --- | --- | --- |
@@ -64,17 +66,17 @@ or [Ubuntu 24.04 LTS](#ubuntu-2404-lts) before connecting.
 ### Test a local build on Debian or Ubuntu
 
 From the workspace root, [build the package](docs/releasing.md#test-a-local-debian-build)
-and install it locally. For the 0.1.4 development build on amd64, run
+and install it locally. For the 0.1.5 development build on amd64, run
 
 ```sh
 ./scripts/build-deb
 cd target/dist
-sha256sum --check dexgram-vpn_0.1.4-1_amd64.deb.sha256 &&
-sudo apt install ./dexgram-vpn_0.1.4-1_amd64.deb
+sha256sum --check dexgram-vpn_0.1.5-1_amd64.deb.sha256 &&
+sudo apt install ./dexgram-vpn_0.1.5-1_amd64.deb
 ```
 
 If you already installed another test build with the same version, run
-`sudo apt install --reinstall ./dexgram-vpn_0.1.4-1_amd64.deb` instead.
+`sudo apt install --reinstall ./dexgram-vpn_0.1.5-1_amd64.deb` instead.
 If upgrading a running service, restart it from a local console with
 `sudo systemctl restart dexgram-vpn`. This interrupts the connection.
 
@@ -117,7 +119,7 @@ to test network outages and recovery on a disposable machine.
 ## Install the system VPN on NixOS
 
 The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel, networking
-tools and systemd units. To build 0.1.4, use a `nixpkgs` revision that
+tools and systemd units. To build 0.1.5, use a `nixpkgs` revision that
 provides Rust and Cargo 1.88 or newer.
 
 Open `/etc/nixos/configuration.nix` with `sudoedit`.
@@ -539,32 +541,29 @@ before changing lockdown or removing the package.
 
 ## Rust workspace
 
-See the [architecture and roadmap](docs/architecture.md) for the current
-division of responsibilities and the proposed Linux GUI and native ports.
+The [workspace](Cargo.toml) builds three independent command-line clients.
+Each includes the [portable core](crates/dexgram-core) for account and device
+validation, API sessions, server selection and VPN credentials. The
+[session tests](crates/dexgram-core/tests/session.rs) run without a network.
 
-The workspace has two packages. The dependency goes from `dexgram-cli`
-to `dexgram-core`.
+- [`dexgram-cli`](crates/dexgram-cli) builds the Linux commands
+  `dexgram-vpn` and `dexgram-vpn-exclude`. It owns Linux profiles, systemd,
+  DNS, the firewall and its original TrustTunnel supervisor.
+- [`dexgram-cli-windows`](crates/dexgram-cli-windows) and
+  [`dexgram-cli-macos`](crates/dexgram-cli-macos) each build a standalone
+  CLI with native state paths, signal handling and engine launch settings.
+- [`dexgram-cli-support`](crates/dexgram-cli-support) shares HTTPS transport,
+  hidden account entry, destination syntax, JSON v1 and TrustTunnel TOML.
+  The Windows and macOS builds enable the optional foreground SOCKS5
+  supervisor. The Linux package leaves that feature off.
 
-- [`dexgram-core`](crates/dexgram-core) validates accounts and device IDs,
-  manages API sessions, filters the server catalog and selects gateways
-  according to the subscription. Its tests run without a VPN or a network.
-- [`dexgram-cli`](crates/dexgram-cli) builds `dexgram-vpn` and
-  `dexgram-vpn-exclude`. It supplies the HTTP transport, stores profiles
-  and device IDs, and manages TrustTunnel, systemd, DNS and the firewall
-  on Linux.
-
-For example, when you run `dexgram-vpn connect Paris`, the CLI parses
-the command and the core finds eligible servers. Only after a match
-does the CLI load the device ID. The core requests VPN credentials and
-closes the API session before Linux starts TrustTunnel.
-
-A future Windows or macOS client can reuse the same core by implementing
-`Transport` and supplying the installation ID. See the
-[session tests](crates/dexgram-core/tests/session.rs) for a working example
-that runs in memory. Each client will still need its own storage, tunnel
-and operating system integration. The core is compiled into the client.
+See the [architecture](docs/architecture.md) for the connection lifecycle
+and the planned Iced GUI integration. Each CLI works without a GUI.
 
 ## Build and test
+
+Use the [native build instructions](docs/native-cli.md#build-and-test-from-source)
+for Windows and macOS. Run the following workspace checks on Linux.
 
 See [Rust best practices](docs/rust-best-practices.md) for guidance on
 error handling, regression tests and code review.
@@ -630,4 +629,6 @@ numbers, profiles and raw logs private.
 
 [Apache License 2.0](LICENSE), the same license as
 [TrustTunnel Client](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/LICENSE).
-The official engine is a separate executable distributed under its own license.
+Linux uses the official engine as a separate executable. The Windows and
+macOS test bundles include a [modified build](packaging/trusttunnel/NOTICE.txt)
+of the same engine with its license and change notice.

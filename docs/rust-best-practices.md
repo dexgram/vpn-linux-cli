@@ -38,8 +38,11 @@ secrets out of conversations and examples.
 
 The [workspace](../README.md#rust-workspace) separates the shared library
 in [`crates/dexgram-core`](../crates/dexgram-core) from the Linux client in
-[`crates/dexgram-cli`](../crates/dexgram-cli). Paths in the table are relative
-to the corresponding crate's `src/` directory.
+[`crates/dexgram-cli`](../crates/dexgram-cli). The
+[CLI support library](../crates/dexgram-cli-support/src) contains shared
+input, transport, JSON and engine configuration. See the [native CLI
+checks](native-cli.md#build-and-test-from-source) for Windows and macOS.
+Paths in the table are relative to the corresponding crate's `src/` directory.
 
 | Topic | Shared core | Linux CLI | Shortcut to avoid |
 |---|---|---|---|

@@ -24,6 +24,8 @@ workspace.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
+  # Install only the two Linux executables, even when Cargo builds the workspace.
+  cargoBuildFlags = [ "-p" "dexgram-cli" ];
   # Resolve privileged tools without consulting the calling user's PATH.
   DEXGRAM_TRUSTTUNNEL = "${client}/bin/trusttunnel_client";
   DEXGRAM_SECRET_TOOL = lib.optionalString withKeyring "${pkgs.libsecret}/bin/secret-tool";

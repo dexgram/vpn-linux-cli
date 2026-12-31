@@ -1,0 +1,129 @@
+--- a/trusttunnel/src/trusttunnel_client.cpp
++++ b/trusttunnel/src/trusttunnel_client.cpp
+@@ -11,6 +11,8 @@
+ #include <thread>
+ #include <utility>
+ 
++// Modified by DexGram to read a private configuration frame and report VPN states.
++#include "dexgram_stdin.h"
+ #include <cxxopts.hpp>
+ #include <magic_enum/magic_enum.hpp>
+ #include <toml++/toml.h>
+@@ -56,7 +58,7 @@
+ 
+ static std::function<void(SocketProtectEvent *)> get_protect_socket_callback(const TrustTunnelConfig &config);
+ static std::function<void(VpnVerifyCertificateEvent *)> get_verify_certificate_callback();
+-static std::function<void(VpnStateChangedEvent *)> get_state_changed_callback();
++static std::function<void(VpnStateChangedEvent *)> get_state_changed_callback(bool managed);
+ static std::function<void(VpnConnectionInfoEvent *)> get_connection_info_callback();
+ 
+ #ifdef _WIN32
+@@ -141,6 +143,8 @@
+     // clang-format off
+     args.add_options()
+             ("v,version", "Print version")
++            ("dexgram-stdin", "Run under the DexGram CLI supervisor")
++            ("dexgram-validate", "Validate a DexGram configuration frame offline")
+             ("s", "Skip verify certificate", cxxopts::value<bool>()->default_value("false"))
+             ("c,config", "Config file name.", cxxopts::value<std::string>()->default_value(std::string(DEFAULT_CONFIG_FILE)))
+             ("l,loglevel", "Logging level. Possible values: error, warn, info, debug, trace.", cxxopts::value<std::string>()->default_value("info"))
+@@ -158,6 +162,14 @@
+     // clang-format on
+ 
+     auto result = args.parse(argc, argv);
++    if (result.count("dexgram-stdin") || result.count("dexgram-validate")) {
++        if (argc != 2) {
++            return 1;
++        }
++        // Keep parser errors and engine diagnostics out of the protocol.
++        ag::Logger::set_callback([](ag::LogLevel, std::string_view) {});
++        return run_client(result);
++    }
+     if (result.count("version")) {
+         std::cout << args.program() << " " TRUSTTUNNEL_VERSION << '\n';
+         return 0;
+@@ -238,7 +250,15 @@
+ }
+ 
+ int run_client(const cxxopts::ParseResult &cli_args) {
+-    toml::parse_result parse_result = toml::parse_file(cli_args["config"].as<std::string>());
++    const bool validate = cli_args.count("dexgram-validate") != 0;
++    const bool managed = validate || cli_args.count("dexgram-stdin") != 0;
++    std::string frame;
++    if (managed && !dexgram::read_config(frame)) {
++        return 1;
++    }
++    toml::parse_result parse_result = managed
++            ? toml::parse(std::string_view(frame))
++            : toml::parse_file(cli_args["config"].as<std::string>());
+     if (!parse_result) {
+         errlog(g_logger, "Failed parsing configuration: {}", parse_result.error().description());
+         return 1;
+@@ -253,6 +273,18 @@
+     if (!TrustTunnelCliUtils::apply_cmd_args(config, cli_args)) {
+         return 1;
+     }
++    if (managed) {
++        const auto *socks = std::get_if<TrustTunnelConfig::SocksListener>(&config.listener);
++        if (!socks || !socks->address.starts_with("127.0.0.1:") || config.location.skip_verification
++                || !config.log_file_path.empty() || config.ssl_session_storage_path.has_value()) {
++            return 1;
++        }
++        std::puts("ACCEPTED");
++        std::fflush(stdout);
++        if (validate) {
++            return 0;
++        }
++    }
+     ag::Logger::set_log_level(config.loglevel);
+ 
+     vpn_post_quantum_group_set_enabled(config.post_quantum_group_enabled);
+@@ -260,7 +292,7 @@
+     VpnCallbacks callbacks = {
+             .protect_handler = get_protect_socket_callback(config),
+             .verify_handler = get_verify_certificate_callback(),
+-            .state_changed_handler = get_state_changed_callback(),
++            .state_changed_handler = get_state_changed_callback(managed),
+             .connection_info_handler = get_connection_info_callback(),
+     };
+ 
+@@ -308,10 +340,16 @@
+             });
+ #endif
+ 
+-    std::unique_lock<std::mutex> lock(g_waiter_mutex);
+-    g_waiter.wait(lock, []() {
+-        return !keep_running.load();
+-    });
++    if (managed) {
++        // The supervisor closes stdin on stop or a terminal event. A parent
++        // crash also closes it, so the proxy cannot outlive its owner.
++        std::fgetc(stdin);
++    } else {
++        std::unique_lock<std::mutex> lock(g_waiter_mutex);
++        g_waiter.wait(lock, []() {
++            return !keep_running.load();
++        });
++    }
+ 
+ #ifdef __APPLE__
+     sleep_notifier.reset();
+@@ -390,8 +428,16 @@
+     };
+ }
+ 
+-static std::function<void(VpnStateChangedEvent *)> get_state_changed_callback() {
+-    return [](VpnStateChangedEvent *event) {
++static std::function<void(VpnStateChangedEvent *)> get_state_changed_callback(bool managed) {
++    return [managed](VpnStateChangedEvent *event) {
++        if (managed) {
++            if (event->state == VPN_SS_DISCONNECTED) {
++                std::printf("STOP %d\n", static_cast<int>(event->error.code));
++            } else {
++                std::puts(event->state == VPN_SS_CONNECTED ? "CONNECTED" : "WAIT");
++            }
++            std::fflush(stdout);
++        }
+         switch (event->state) {
+         case VPN_SS_DISCONNECTED:
+             if (event->error.code != 0) {

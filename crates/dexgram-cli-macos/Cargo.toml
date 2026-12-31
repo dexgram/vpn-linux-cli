@@ -1,0 +1,32 @@
+[package]
+name = "dexgram-cli-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "macOS command-line client for DexGram VPN using TrustTunnel"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dexgram-vpn-macos"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+signal-hook = { version = "0.3", default-features = false }
+dexgram-cli-support = { workspace = true, features = ["foreground"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "0.38.37", features = ["process"] }
+
+[[test]]
+name = "native_cli"
+path = "../dexgram-cli-support/tests/native/cli.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3.13"
+
+[lints]
+workspace = true

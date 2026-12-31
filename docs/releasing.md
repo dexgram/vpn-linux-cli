@@ -106,13 +106,13 @@ git push origin refs/tags/v0.1.4
 
 Follow **Actions → Release**. The build job runs on Debian 13 amd64.
 It checks that the compiler selected by `rust-toolchain.toml` matches
-the minimum Rust version of both crates. It also checks the release
+the minimum Rust version of every workspace crate. It also checks the release
 versions, formatting and Clippy before running
 `./scripts/build-release`. This runs the Rust tests, checks the official
 TrustTunnel engine, tests the package and builds the NixOS source archive.
 The workflow verifies both SHA-256 files and checks that the archive
 contains the Nix expressions, workspace manifest, lockfile, toolchain
-file and both crates. Both packages keep the name `dexgram-vpn`.
+file and all workspace crates. Both packages keep the name `dexgram-vpn`.
 
 Only the publish job has [`contents: write`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions).
 It downloads the artifact from that build and checks that the tag still

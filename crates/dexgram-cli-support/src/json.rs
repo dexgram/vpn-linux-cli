@@ -7,8 +7,12 @@ use serde::{Serialize, Serializer};
 
 pub const VERSION: u8 = 1;
 
+/// Write a single JSON document followed by a newline.
+///
+/// # Errors
+/// Reports serialization and output failures under the CLI output policy.
 pub fn write(out: impl Write, document: &impl Serialize) -> Result<()> {
-    crate::cli::finish_output(write_document(out, document))
+    crate::finish_output(write_document(out, document))
 }
 
 fn write_document(out: impl Write, document: &impl Serialize) -> io::Result<()> {
@@ -47,7 +51,7 @@ fn rows<S: Serializer>(servers: &[Server], serializer: S) -> Result<S::Ok, S::Er
     }))
 }
 
-pub fn list(servers: &[Server]) -> Result<()> {
+pub(super) fn list(servers: &[Server]) -> Result<()> {
     write(
         io::stdout().lock(),
         &ServerList {
@@ -112,7 +116,7 @@ mod tests {
                 let error = write_document(Fail(kind), &"x".repeat(size)).unwrap_err();
                 assert_eq!(error.kind(), kind);
                 assert_eq!(
-                    crate::cli::finish_output(Err(error)).is_ok(),
+                    crate::finish_output(Err(error)).is_ok(),
                     kind == io::ErrorKind::BrokenPipe
                 );
             }

@@ -88,6 +88,8 @@ jobs:
             "dexgram-vpn-$VERSION"/{default.nix,nixos-module.nix,rust-workspace.nix,shell.nix,trusttunnel.nix} \
             "dexgram-vpn-$VERSION"/{Cargo.toml,Cargo.lock,rust-toolchain.toml} \
             "dexgram-vpn-$VERSION"/crates/dexgram-core/{Cargo.toml,src/lib.rs} \
+            "dexgram-vpn-$VERSION"/crates/dexgram-cli-support/{Cargo.toml,src/lib.rs,src/foreground/mod.rs,tests/native/cli.rs,tests/fixtures/trusttunnel.rs} \
+            "dexgram-vpn-$VERSION"/crates/dexgram-cli-{windows,macos}/{Cargo.toml,src/main.rs} \
             "dexgram-vpn-$VERSION"/crates/dexgram-cli/{Cargo.toml,src/main.rs,src/bin/dexgram-vpn-exclude.rs}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

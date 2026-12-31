@@ -1,25 +1,37 @@
 # DexGram VPN architecture and roadmap
 
-**0.1.4 is in development.** The Linux CLI now uses a portable Rust core.
-Linux is the only supported platform in this workspace.
+**0.1.5 is in development.** The Linux CLI is independent. The
+[Windows and macOS CLIs](native-cli.md) add foreground SOCKS5 sessions.
+All three use the portable Rust core and a [versioned JSON contract](cli-json.md)
+for `list --json` and `status --json`.
 
-The proposed Iced GUI would ship separately and delegate VPN operations
-to the installed CLI. The Linux client exposes a [versioned JSON contract](cli-json.md)
-for `list --json` and `status --json`. The CLI runs independently of the GUI.
+The proposed Iced GUI will bundle or locate its platform CLI. On startup it
+will read `status --json` for the relevant user and refresh after each action.
+Only the CLI can confirm the current state. An unreadable reply or an
+unavailable state leaves the GUI in an unknown state. The CLI remains usable
+on its own.
 
 ## What runs today
 
-The [Cargo workspace](../Cargo.toml) uses edition 2024. Both crates inherit
+The [Cargo workspace](../Cargo.toml) uses edition 2024. All crates inherit
 the minimum Rust version of 1.88. The [rustup configuration](../rust-toolchain.toml)
 selects 1.88.0 for development, the release workflow and Podman. The NixOS
 package and development shell check the tools supplied by `nixpkgs` against
-the workspace minimum. `dexgram-cli` depends on `dexgram-core`. The core
-is compiled into the client and needs no separate installation.
+the workspace minimum. The core is compiled into each client and needs
+no separate installation.
+
+The internal [`dexgram-cli-support` library](../crates/dexgram-cli-support/src)
+provides the Reqwest transport, destination arguments, account input,
+catalog output, status model and TrustTunnel TOML schema. Its optional
+`foreground` feature is used by the two new clients. Linux keeps its own
+supervisor, storage, service, network and control code.
+
+### Linux client
 
 | Responsibility | [`dexgram-core`](../crates/dexgram-core/src) | [`dexgram-cli`](../crates/dexgram-cli/src) on Linux |
 |---|---|---|
 | Account and device | Normalize the 16-digit account number and validate the installation UUID | Read the account, manage profiles and the keyring, generate and persist the device ID |
-| DexGram API | Define request paths, JSON, tokens, response checks and errors | Implement `Transport` with Reqwest, configure HTTPS, timeouts and proxies |
+| DexGram API | Define request paths, JSON, tokens, response checks and errors | Use the shared HTTPS transport and pin addresses for protected TUN |
 | Destinations | Validate filters, sort by load, check plan eligibility and select a gateway and possible alternate | Parse arguments, display servers and coordinate switches |
 | Connection | Manage the API session, request VPN credentials and interpret `/health` | Configure and supervise TrustTunnel, handle retries, cancellation and diagnostics |
 | Host networking | Supply gateway addresses | Manage TUN and SOCKS5 settings, DNS, routes, nftables, kill switch, lockdown and exclusions |
@@ -77,7 +89,7 @@ are one byte and require a matching Linux user ID. Older processes can
 reject `J` without reading a payload. The CLI reports this as `unavailable`
 with reason `legacy`. It never infers state from terminal messages.
 
-The [JSON list writer](../crates/dexgram-cli/src/json.rs) selects public
+The [JSON list writer](../crates/dexgram-cli-support/src/json.rs) selects public
 fields from the same ordered and filtered catalog as the table. The
 service's internal catalog format and the portable core stay unchanged.
 
@@ -96,6 +108,30 @@ TrustTunnel separately so it can restore routes and DNS on shutdown.
 After the engine exits, the supervisor drains its closed log pipes.
 If another writer keeps a pipe open, it reports the failure and continues
 firewall cleanup. Incomplete diagnostics cannot trigger a gateway retry.
+
+### Windows and macOS supervision
+
+The [Windows](../crates/dexgram-cli-windows/src/main.rs) and
+[macOS](../crates/dexgram-cli-macos/src/main.rs) executables choose their
+own state directories, interrupt handlers and child process options. Both
+use the [foreground supervisor](../crates/dexgram-cli-support/src/foreground).
+It reserves a loopback port and verifies that the bundled engine understands
+the private protocol before contacting the backend. A catalog request uses
+neither this engine nor a device ID.
+
+The [engine patch](../packaging/trusttunnel/dexgram-stdin.patch) adds
+a length-prefixed TOML input and state events to TrustTunnel Client 1.3.0.
+The core closes its login session before the supervisor sends credentials.
+The engine uses the upstream SOCKS5 listener, HTTP/2 transport and
+certificate verification. A fresh proxied health request must succeed after
+every connection or recovery. Closing stdin requests shutdown. If necessary
+the parent terminates and reaps a stalled child before releasing the lock.
+
+The per-user session lock is held for the life of a check or connection.
+A second short lock serializes snapshot updates, queries and stop requests.
+Readers check ownership before interpreting a snapshot. A stop request
+wins over a later status update. An abandoned file cannot establish that a
+VPN is connected. See [storage and testing](native-cli.md#engine-and-local-state).
 
 ## Work completed
 
@@ -158,25 +194,15 @@ on GUI exit. A stopped tunnel can still have
 
 ## Roadmap
 
-1. **Stabilize the portable core.** Continue testing account, catalog and
-   session behavior independently of Linux.
-2. **Expose server lists and connection state.** The Linux CLI now
-   supports [JSON version 1](cli-json.md). The [CLI tests](../crates/dexgram-cli/tests/cli.rs)
-   cover the command interface, catalog output and filters. Socket tests
-   exercise both status formats.
-3. **Ship a separate Linux GUI with Iced.** Check the JSON version at startup.
-   Test login, list, connect, switch,
-   disconnect and GUI restart with a personal profile. Before exposing
-   system TUN controls, define authorization and test service status,
-   restart and [firewall recovery](firewall.md).
-4. **Identify reusable components.** Extract additional shared code when
-   a second client needs it. Keep provider choices behind the DexGram backend.
-5. **Develop the Windows service.** Reuse the core and supply native HTTP
-   transport, device identity, secure storage, supervision and networking.
-6. **Integrate macOS.** Reuse the core with the platform's own storage and
-   networking facilities.
-7. **Offer a common CLI** across Linux, Windows and macOS. Android remains
-   outside this workspace.
+Track the detailed checklist in [todo.md](../todo.md). The portable core,
+Rust 1.88 migration and Linux JSON v1 are complete. The current milestone
+is to test the [standalone native bundles](native-cli.md) on Windows and
+both Mac architectures.
+
+Next, build the optional Linux Iced GUI, evaluate shared components, then
+add the Windows service and macOS system integration. Align the public
+commands across platforms while keeping separate entry points and native
+lifecycle management.
 
 ## Where to resume
 
@@ -195,7 +221,10 @@ requests caused zero login attempts after the fix, down from 12. All 13
 simulated `list` and `connect` scenarios retained their previous behavior.
 
 The core compiled for [five Windows and macOS targets](rust-best-practices.md#additional-checks).
-Native execution and live VPN behavior on those platforms remain unverified.
+Test the [native CLI packages](native-cli.md#build-and-test-from-source)
+on their respective runners. Native execution and live VPN behavior require
+separate verification. The local API and test SOCKS5 peer use no account
+or public VPN endpoint.
 
 **Open backend question** — confirm how to interpret HTTP 200 with
 `{"success":false}` on API logout before changing session cleanup.

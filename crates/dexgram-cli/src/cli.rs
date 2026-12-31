@@ -1,11 +1,10 @@
-use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use dexgram_core::{NoMatchingServers, Selection, Server, valid_country};
+use dexgram_cli_support::selection::{CountrySelection, Destination, country_code};
+pub use dexgram_cli_support::{diagnostic, finish_output, output, server_list_hint};
 use dexgram_vpn::{Account, ServiceConfig};
-use zeroize::Zeroizing;
 
 pub const JSON_HELP: &str = "\
 Use --json after status, list or its alias servers.
@@ -198,41 +197,6 @@ pub enum Switch {
 }
 
 #[derive(Args)]
-pub struct CountrySelection {
-    /// Two-letter ISO country code, e.g. FR.
-    #[arg(value_name = "COUNTRY", value_parser = country_code, conflicts_with = "country")]
-    code: Option<String>,
-
-    #[command(flatten)]
-    filters: Filters,
-}
-
-#[derive(Args)]
-pub struct Destination {
-    /// Two-letter country code (FR), city (Paris or Silicon Valley), or server domain (vpn.example.org).
-    #[arg(value_name = "DESTINATION", num_args = 1.., conflicts_with = "country")]
-    words: Vec<String>,
-
-    #[command(flatten)]
-    filters: Filters,
-}
-
-#[derive(Args)]
-struct Filters {
-    /// Alternative way to specify the country code.
-    #[arg(long, value_parser = country_code)]
-    country: Option<String>,
-
-    /// Exact city name from the catalog.
-    #[arg(long, value_name = "CITY")]
-    city: Option<String>,
-
-    /// Use a specific server domain from the catalog and disable fallback.
-    #[arg(long, value_name = "DOMAIN")]
-    server: Option<String>,
-}
-
-#[derive(Args)]
 pub struct Tunnel {
     /// Local SOCKS5 port (1080 for connect, a free port for check).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -247,153 +211,14 @@ pub struct Tunnel {
     pub client: Option<PathBuf>,
 }
 
-fn country_code(value: &str) -> Result<String, &'static str> {
-    if valid_country(value) {
-        Ok(value.to_ascii_uppercase())
-    } else {
-        Err("the country code must contain two letters")
-    }
-}
-
 pub fn account_id(from_stdin: bool) -> Result<Account> {
-    let raw = if from_stdin {
-        use std::io::Read;
-        const MAX_ACCOUNT_LINE: u64 = 128;
-        ensure!(
-            !io::stdin().is_terminal(),
-            "Omit --account-stdin to use the hidden prompt."
-        );
-        let mut line = Zeroizing::new(String::new());
-        let bytes = io::stdin()
-            .lock()
-            .take(MAX_ACCOUNT_LINE + 1)
-            .read_line(&mut line)?;
-        ensure!(
-            bytes as u64 <= MAX_ACCOUNT_LINE || line.ends_with('\n'),
-            "Account input too long. Provide a single 16-digit account number."
-        );
-        line
-    } else {
-        Zeroizing::new(
-            rpassword::prompt_password("DexGram account number (16 digits): ")
-                .context("Hidden input unavailable. Use a terminal or --account-stdin.")?,
-        )
-    };
-    Account::parse(&raw)
-}
-
-impl Filters {
-    fn resolve(self) -> Result<Selection> {
-        let selection = Selection {
-            country: self.country,
-            city: self.city,
-            server: self.server,
-        };
-        selection.validate()?;
-        Ok(selection)
-    }
-}
-
-impl CountrySelection {
-    pub fn resolve(mut self) -> Result<Selection> {
-        self.filters.country = self.code.or(self.filters.country);
-        self.filters.resolve()
-    }
-}
-
-impl Destination {
-    pub fn resolve(self) -> Result<Selection> {
-        let Self { words, mut filters } = self;
-        if words.is_empty() {
-            return filters.resolve();
-        }
-
-        let value = words.join(" ");
-        if let Ok(code) = country_code(&value) {
-            filters.country = Some(code);
-        } else if value.contains('.') && !value.contains(char::is_whitespace) {
-            ensure!(filters.server.is_none(), "Specify the server only once.");
-            filters.server = Some(value);
-        } else {
-            ensure!(
-                filters.city.is_none(),
-                "Specify the city only once. Quote multi-word names after --city."
-            );
-            filters.city = Some(value);
-        }
-        filters.resolve()
-    }
-}
-
-pub fn server_list_hint(error: &anyhow::Error) -> &'static str {
-    if error.is::<NoMatchingServers>() {
-        " Run dexgram-vpn list to see available servers."
-    } else {
-        ""
-    }
-}
-
-// Failure to deliver a diagnostic must not interrupt cleanup or change the exit code.
-pub fn diagnostic(message: impl std::fmt::Display) {
-    let _ = writeln!(io::stderr(), "{message}");
-}
-
-// A reader such as head can finish before a one-shot command does. Only
-// apply this exception to stdout, never to an engine, socket or keyring error.
-pub fn finish_output(result: io::Result<()>) -> Result<()> {
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        other => other.context("Cannot write command output."),
-    }
-}
-
-pub fn output(message: impl std::fmt::Display) -> Result<()> {
-    finish_output(writeln!(io::stdout(), "{message}"))
-}
-
-pub fn display(servers: &[Server]) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    writeln!(out, "COUNTRY  {:<25} LOAD  SERVER", "CITY")?;
-    for server in servers {
-        let premium = if server.premium_only {
-            "  [premium]"
-        } else {
-            ""
-        };
-        writeln!(
-            out,
-            "{:<7}  {:<25} {:>3}%  {}{}",
-            server.country, server.city, server.load_rate, server.domain, premium
-        )?;
-    }
-    Ok(())
+    dexgram_cli_support::account_id(from_stdin).map(Account::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_closed_reader_is_accepted_for_one_shot_output() {
-        finish_output(Err(io::ErrorKind::BrokenPipe.into())).unwrap();
-        let kind = io::ErrorKind::StorageFull;
-        let error = finish_output(Err(kind.into())).unwrap_err();
-        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
-    }
-
-    #[test]
-    fn only_a_missing_match_suggests_listing_servers() {
-        let error = dexgram_core::Catalog::from_snapshot(b"[]").err().unwrap();
-        assert_eq!(
-            format!("{error}{}", server_list_hint(&error)),
-            "No matching servers. Run dexgram-vpn list to see available servers."
-        );
-        assert!(server_list_hint(&error.context("Switch failed")).contains("dexgram-vpn list"));
-        let malformed = dexgram_core::Catalog::from_snapshot(b"not JSON")
-            .err()
-            .unwrap();
-        assert_eq!(server_list_hint(&malformed), "");
-    }
+    use dexgram_core::Selection;
 
     fn parse_connect(args: &[&str]) -> Connect {
         let command = Cli::try_parse_from(

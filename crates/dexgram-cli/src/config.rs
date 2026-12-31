@@ -3,9 +3,9 @@ use std::io::{Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
+use dexgram_cli_support::trusttunnel::{self, Listener, LogLevel};
 use dexgram_core::Access;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-use serde::Serialize;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,43 +16,6 @@ pub enum Mode {
     Tun,
 }
 
-#[derive(Serialize)]
-struct Settings<'a> {
-    loglevel: &'static str,
-    vpn_mode: &'static str,
-    killswitch_enabled: bool,
-    exclusions: [&'static str; 0],
-    endpoint: Endpoint<'a>,
-    listener: Listener,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Listener {
-    Socks {
-        address: String,
-    },
-    Tun {
-        device_name: &'static str,
-        included_routes: [&'static str; 2],
-        excluded_routes: [&'static str; 6],
-        change_system_dns: bool,
-    },
-}
-
-#[derive(Serialize)]
-struct Endpoint<'a> {
-    hostname: &'a str,
-    addresses: Vec<String>,
-    username: &'a str,
-    password: &'a str,
-    upstream_protocol: &'static str,
-    skip_verification: bool,
-    has_ipv6: bool,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    dns_upstreams: &'a [String],
-}
-
 fn settings(
     access: &Access,
     mode: Mode,
@@ -60,9 +23,7 @@ fn settings(
     dns: &[String],
 ) -> Result<Zeroizing<String>> {
     let listener = match mode {
-        Mode::Socks(port) | Mode::Check(port) => Listener::Socks {
-            address: format!("127.0.0.1:{port}"),
-        },
+        Mode::Socks(port) | Mode::Check(port) => Listener::socks(port),
         Mode::Tun => Listener::Tun {
             device_name: crate::firewall::INTERFACE,
             included_routes: ["0.0.0.0/0", "2000::/3"],
@@ -77,32 +38,12 @@ fn settings(
             change_system_dns: true,
         },
     };
-    let config = Settings {
-        // The engine only reports per-family probe details at debug
-        // level. The log readers only emit predefined messages.
-        loglevel: if matches!(mode, Mode::Check(_)) {
-            "debug"
-        } else {
-            "info"
-        },
-        vpn_mode: "general",
-        killswitch_enabled: true,
-        exclusions: [],
-        endpoint: Endpoint {
-            hostname: &access.server().domain,
-            addresses: access.server().addresses(ipv4_only),
-            username: access.username(),
-            password: access.password(),
-            upstream_protocol: "http2",
-            skip_verification: false,
-            has_ipv6: true,
-            dns_upstreams: if mode == Mode::Tun { dns } else { &[] },
-        },
-        listener,
+    // Only the short check needs the engine's per-family debug events.
+    let loglevel = match mode {
+        Mode::Check(_) => LogLevel::Debug,
+        Mode::Socks(_) | Mode::Tun => LogLevel::Info,
     };
-    toml::to_string(&config)
-        .map(Zeroizing::new)
-        .map_err(|_| anyhow::anyhow!("Cannot generate the TrustTunnel configuration."))
+    trusttunnel::settings(access, listener, ipv4_only, dns, loglevel)
 }
 
 pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool, dns: &[String]) -> Result<File> {

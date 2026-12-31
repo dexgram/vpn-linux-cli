@@ -1,0 +1,29 @@
+[package]
+name = "dexgram-cli-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Windows command-line client for DexGram VPN using TrustTunnel"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dexgram-vpn-windows"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc = { version = "3.4", features = ["termination"] }
+dexgram-cli-support = { workspace = true, features = ["foreground"] }
+
+[[test]]
+name = "native_cli"
+path = "../dexgram-cli-support/tests/native/cli.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3.13"
+
+[lints]
+workspace = true

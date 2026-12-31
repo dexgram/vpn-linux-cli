@@ -1,340 +1,7 @@
-//! One connection snapshot drives the human-readable and versioned status replies.
-//! The wire format excludes credentials, addresses, raw engine logs and DNS URLs.
-
-use std::fmt;
-use std::io::Write;
-use std::num::NonZeroU16;
-
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use dexgram_core::{Server, valid_country, valid_domain};
+//! Translate Linux engine events into the shared status format.
+use dexgram_cli_support::status::Dns;
+pub use dexgram_cli_support::status::{MAX_REPLY_BYTES, Status, write_json};
 use dexgram_vpn::{Event, KillSwitch, Mode};
-use serde::{Deserialize, Serialize};
-
-use crate::json;
-
-pub const MAX_REPLY_BYTES: usize = 2048;
-const LAN_WARNING: &str = " · Warning — /etc/resolv.conf lists only LAN DNS servers. The kill switch blocks direct DNS to them. Check systemd-resolved.";
-// Reserve space for the longest TUN label, including its DNS warning.
-const MAX_LOCATION_BYTES: usize = MAX_REPLY_BYTES - LAN_WARNING.len() - 128;
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Location {
-    country: String,
-    city: Option<String>,
-    domain: String,
-}
-
-impl Location {
-    fn new(server: &Server) -> Self {
-        // Keep the exact gateway even for a city too long for a short reply.
-        let suffix_len = " () · ".len() + server.country.len() + server.domain.len();
-        Self {
-            country: server.country.clone(),
-            city: (server.city.len() + suffix_len <= MAX_LOCATION_BYTES)
-                .then(|| server.city.clone()),
-            domain: server.domain.clone(),
-        }
-    }
-
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            valid_country(&self.country)
-                && valid_domain(&self.domain)
-                && self
-                    .city
-                    .as_ref()
-                    .is_none_or(|city| !city.chars().any(char::is_control)),
-            "Invalid server in the local VPN status."
-        );
-        Ok(())
-    }
-}
-
-impl fmt::Display for Location {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(city) = &self.city {
-            write!(out, "{city} ")?;
-        }
-        write!(out, "({}) · {}", self.country, self.domain)
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Dns {
-    Default,
-    Custom,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "mode",
-    rename_all = "lowercase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum Connection {
-    Socks5 {
-        port: NonZeroU16,
-    },
-    Tun {
-        kill_switch: bool,
-        dns: Dns,
-        dns_warning: bool,
-        lan_dns_only: bool,
-    },
-}
-
-impl fmt::Display for Connection {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Socks5 { port } => write!(out, "socks5h://127.0.0.1:{port}"),
-            Self::Tun {
-                kill_switch,
-                dns,
-                dns_warning,
-                lan_dns_only,
-            } => {
-                let switch = if *kill_switch { "on" } else { "off" };
-                let dns = match dns {
-                    Dns::Default => "TrustTunnel default",
-                    Dns::Custom => "custom",
-                };
-                write!(out, "TUN · system kill switch {switch} · DNS {dns}")?;
-                if *dns_warning {
-                    out.write_str(" (system DNS setup unconfirmed)")?;
-                }
-                if *lan_dns_only {
-                    out.write_str(LAN_WARNING)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Reason {
-    // The CLI determines both transport failures locally.
-    #[serde(skip_deserializing)]
-    Legacy,
-    #[serde(skip_deserializing)]
-    Control,
-    Internal,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
-enum State {
-    #[serde(skip_deserializing)]
-    Disconnected,
-    Connecting {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        server: Option<Location>,
-    },
-    Verifying {
-        server: Location,
-        port: NonZeroU16,
-    },
-    Connected {
-        server: Location,
-        connection: Connection,
-    },
-    Recovering {
-        server: Location,
-    },
-    // Serde accepts unknown fields on internally tagged unit variants.
-    Stopping {},
-    Unavailable {
-        reason: Reason,
-    },
-}
-
-impl State {
-    const fn server_mut(&mut self) -> Option<&mut Location> {
-        match self {
-            Self::Connecting { server } => server.as_mut(),
-            Self::Verifying { server, .. }
-            | Self::Connected { server, .. }
-            | Self::Recovering { server } => Some(server),
-            Self::Disconnected | Self::Stopping {} | Self::Unavailable { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Status {
-    version: u8,
-    #[serde(flatten)]
-    state: State,
-}
-
-impl Default for Status {
-    fn default() -> Self {
-        Self::new(State::Connecting { server: None })
-    }
-}
-
-impl Status {
-    const fn new(state: State) -> Self {
-        Self {
-            version: json::VERSION,
-            state,
-        }
-    }
-
-    pub const fn stopping() -> Self {
-        Self::new(State::Stopping {})
-    }
-
-    pub const fn unavailable() -> Self {
-        Self::new(State::Unavailable {
-            reason: Reason::Internal,
-        })
-    }
-
-    pub const fn disconnected() -> Self {
-        Self::new(State::Disconnected)
-    }
-
-    pub const fn legacy() -> Self {
-        Self::new(State::Unavailable {
-            reason: Reason::Legacy,
-        })
-    }
-
-    pub fn decode(text: &str) -> Result<Self> {
-        // Decode the original bounded reply so duplicate fields are rejected.
-        // Serde errors can include the peer's input. Keep it out of diagnostics.
-        let invalid = || anyhow!("Invalid structured status from the running VPN.");
-        let mut status: Self = serde_json::from_str(text).map_err(|_| invalid())?;
-        ensure!(
-            status.version == json::VERSION,
-            "Unsupported VPN status version."
-        );
-        // Serde can also decode enum indices and positional structs. Inspect
-        // the original JSON types before trusting the normalized values.
-        let wire: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
-        ensure!(
-            wire.get("state").is_some_and(serde_json::Value::is_string)
-                && wire.get("reason").is_none_or(serde_json::Value::is_string)
-                && wire.get("server").is_none_or(|s| s.get("city").is_some())
-                && wire.get("connection").is_none_or(|c| {
-                    c.get("mode").is_some_and(serde_json::Value::is_string)
-                        && c.get("dns").is_none_or(serde_json::Value::is_string)
-                }),
-            invalid()
-        );
-        ensure!(
-            !matches!(
-                status.state,
-                State::Connected {
-                    connection: Connection::Tun {
-                        kill_switch: false,
-                        lan_dns_only: true,
-                        ..
-                    },
-                    ..
-                }
-            ),
-            "Unexpected DNS advisory on an unprotected tunnel."
-        );
-        if let Some(server) = status.state.server_mut() {
-            server.validate()?;
-        }
-        Ok(status)
-    }
-
-    fn outcome(&self) -> Result<()> {
-        match self.state {
-            State::Disconnected
-            | State::Connecting { .. }
-            | State::Verifying { .. }
-            | State::Connected { .. }
-            | State::Recovering { .. }
-            | State::Stopping {} => Ok(()),
-            State::Unavailable {
-                reason: Reason::Legacy,
-            } => bail!(
-                "The running VPN does not support JSON status. Restart it with the updated CLI."
-            ),
-            State::Unavailable { .. } => bail!("Local VPN status unavailable."),
-        }
-    }
-
-    pub fn with_dns_advisory(mut self, lan_only: impl FnOnce() -> bool) -> Self {
-        if let State::Connected {
-            connection:
-                Connection::Tun {
-                    kill_switch: true,
-                    lan_dns_only,
-                    ..
-                },
-            ..
-        } = &mut self.state
-        {
-            *lan_dns_only = lan_only();
-        }
-        self
-    }
-
-    pub fn encode(mut self) -> Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec(&self)?;
-        // Quotes and backslashes can fit the text budget but grow when escaped.
-        if bytes.len() > MAX_REPLY_BYTES {
-            let server = self.state.server_mut().context("Oversized VPN status.")?;
-            server.city = None;
-            bytes = serde_json::to_vec(&self)?;
-        }
-        ensure!(bytes.len() <= MAX_REPLY_BYTES, "Oversized VPN status.");
-        Ok(bytes)
-    }
-
-    pub fn render(&self) -> String {
-        let text = match &self.state {
-            State::Disconnected => "Disconnected.".into(),
-            State::Connecting { server: None } => "Connecting.".into(),
-            State::Connecting {
-                server: Some(server),
-            } => format!("Connecting to {server}…"),
-            State::Verifying { server, .. } => format!("Verifying traffic through {server}…"),
-            State::Recovering { server } => format!("Reconnecting to {server}…"),
-            State::Stopping {} => "Disconnecting.".into(),
-            State::Unavailable { .. } => "Status unavailable.".into(),
-            State::Connected { server, connection } => {
-                format!("Connected to {server} · {connection}")
-            }
-        };
-        if text.len() > MAX_REPLY_BYTES {
-            return "Status unavailable.".into();
-        }
-        text
-    }
-}
-
-// An unavailable snapshot is still useful to the GUI. Preserve the command
-// failure so a caller that checks only the exit code also sees the problem.
-pub fn write_json(result: Result<Status>, out: impl Write) -> Result<()> {
-    let (status, outcome) = match result {
-        Ok(status) => {
-            let outcome = status.outcome();
-            (status, outcome)
-        }
-        Err(error) => (
-            Status::new(State::Unavailable {
-                reason: Reason::Control,
-            }),
-            Err(error.context("Cannot determine the local VPN status.")),
-        ),
-    };
-    match (outcome, json::write(out, &status)) {
-        (Ok(()), output) => output,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(output)) => Err(error.context(format!("{output:#}"))),
-    }
-}
 
 // The socket worker and switch eligibility check read the same snapshot.
 // Keep TUN settings and the engine's DNS advisory across recovery.
@@ -366,7 +33,7 @@ impl ConnectionStatus {
     }
 
     pub const fn connected(&self) -> bool {
-        matches!(self.current.state, State::Connected { .. })
+        self.current.connected()
     }
 
     pub fn snapshot(&self) -> Status {
@@ -376,44 +43,19 @@ impl ConnectionStatus {
     pub fn observe(&mut self, event: &Event<'_>) {
         match event {
             Event::Connecting(s) => {
-                self.current.state = State::Connecting {
-                    server: Some(Location::new(s)),
-                };
+                self.current = Status::connecting(s);
                 self.dns_issue = false;
             }
-            Event::Verifying(port) => self.transition(|server| {
-                Some(State::Verifying {
-                    server,
-                    port: NonZeroU16::new(*port)?,
-                })
-            }),
-            Event::Recovering => self.transition(|server| Some(State::Recovering { server })),
-            Event::Connected(Mode::Socks(port)) => self.transition(|server| {
-                Some(State::Connected {
-                    server,
-                    connection: Connection::Socks5 {
-                        port: NonZeroU16::new(*port)?,
-                    },
-                })
-            }),
+            Event::Verifying(port) => self.current.verifying(*port),
+            Event::Recovering => self.current.recovering(),
+            Event::Connected(Mode::Socks(port)) => self.current.connected_socks(*port),
             Event::Connected(Mode::Tun) => {
-                let connection = Connection::Tun {
-                    kill_switch: self.protected_tun,
-                    dns: self.dns,
-                    dns_warning: self.dns_issue,
-                    lan_dns_only: false,
-                };
-                self.transition(|server| Some(State::Connected { server, connection }));
+                self.current
+                    .connected_tun(self.protected_tun, self.dns, self.dns_issue)
             }
             Event::DnsWarning => {
-                if let State::Connected {
-                    connection: Connection::Tun { dns_warning, .. },
-                    ..
-                } = &mut self.current.state
-                {
-                    *dns_warning = true;
-                    self.dns_issue = true;
-                }
+                self.current.dns_warning();
+                self.dns_issue = true;
             }
             Event::Failed => self.current = Status::unavailable(),
             Event::Connected(Mode::Check(_))
@@ -423,30 +65,13 @@ impl ConnectionStatus {
             | Event::Gateway { .. } => {}
         }
     }
-
-    // Move the existing location to the next state. Missing location or an
-    // invalid port cannot leave a previous connected state visible.
-    fn transition(&mut self, next: impl FnOnce(Location) -> Option<State>) {
-        let old = std::mem::replace(&mut self.current, Status::unavailable());
-        let (State::Connecting {
-            server: Some(server),
-        }
-        | State::Verifying { server, .. }
-        | State::Connected { server, .. }
-        | State::Recovering { server }) = old.state
-        else {
-            return;
-        };
-        if let Some(state) = next(server) {
-            self.current = Status::new(state);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dexgram_core::Catalog;
+    use anyhow::{Context, Result};
+    use dexgram_core::{Catalog, Server};
     use serde_json::{Value, json};
 
     fn gateway(city: &str) -> Server {

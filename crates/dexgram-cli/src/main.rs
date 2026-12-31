@@ -2,7 +2,6 @@ mod cli;
 mod control;
 mod firewall_cli;
 mod identity;
-mod json;
 mod status;
 mod systemd;
 
@@ -21,6 +20,7 @@ use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
 use cli::{Action, Cli, diagnostic, output};
+use dexgram_cli_support::write_catalog;
 use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
     Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ServiceConfig, Storage,
@@ -355,11 +355,7 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool, json: b
         let (account, _) = resolve_account(&client.origin(), from_stdin, missing)?;
         client.list(account, selection)?
     };
-    if json {
-        json::list(&servers)
-    } else {
-        cli::finish_output(cli::display(&servers))
-    }
+    write_catalog(&servers, json)
 }
 
 fn check(selection: &Selection, opts: &cli::Tunnel, from_stdin: bool) -> Result<()> {

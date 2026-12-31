@@ -1,0 +1,10 @@
+This test bundle contains DexGram VPN and a modified TrustTunnel Client.
+
+TrustTunnel Client 1.3.0
+https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0
+Licensed under the Apache License, Version 2.0. See TrustTunnel-LICENSE.txt.
+
+DexGram changes in 1.3.0-dexgram.1 add a bounded stdin configuration mode,
+offline validation, state notifications and shutdown on pipe closure.
+The changes are in packaging/trusttunnel/dexgram-stdin.patch and
+packaging/trusttunnel/dexgram_stdin.h in the DexGram VPN source tree.

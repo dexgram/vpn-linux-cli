@@ -89,6 +89,12 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
 /// A validated account with Linux profile and keyring support.
 pub struct Account(dexgram_core::Account);
 
+impl From<dexgram_core::Account> for Account {
+    fn from(account: dexgram_core::Account) -> Self {
+        Self(account)
+    }
+}
+
 impl Account {
     /// Parse an account before using it with a personal or system profile.
     ///

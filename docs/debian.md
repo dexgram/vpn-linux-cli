@@ -61,8 +61,8 @@ and verify the pinned archive as your normal user. The personal client
 can use this directory directly.
 
 ```sh
-sha256sum -c dexgram-vpn_0.1.4~external1-1_amd64.deb.sha256 &&
-sudo apt install curl ./dexgram-vpn_0.1.4~external1-1_amd64.deb
+sha256sum -c dexgram-vpn_0.1.5~external1-1_amd64.deb.sha256 &&
+sudo apt install curl ./dexgram-vpn_0.1.5~external1-1_amd64.deb
 engine="$HOME/.local/opt/trusttunnel_client"
 /usr/libexec/dexgram-vpn/fetch-engine --output "$engine"
 ```

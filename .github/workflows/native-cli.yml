@@ -1,0 +1,167 @@
+name: Native CLI tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['0.1.5']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Linux workspace and both command parsers
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets --all-features
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace
+          cargo build --locked --workspace
+          cargo build --locked -p dexgram-cli-support --features foreground --example trusttunnel-fixture
+          for platform in windows macos; do
+            python3 tests/native.py "target/debug/dexgram-vpn-$platform" target/debug/examples/trusttunnel-fixture
+          done
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            platform: windows
+            arch: x86_64
+            exe: .exe
+            archive: zip
+          - runner: macos-15
+            platform: macos
+            arch: aarch64
+            exe: ''
+            archive: tar.gz
+          - runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+            exe: ''
+            archive: tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      EXE: ${{ matrix.exe }}
+      ENGINE: target/tt/TrustTunnelClient-1.3.0
+      TT_CLIENT_VERSION: 1.3.0-dexgram.1
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      BUNDLE: dexgram-vpn-${{ matrix.platform }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+
+      - name: Build and test the platform CLI on the workspace toolchain
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          expected="${{ matrix.arch }}-apple-darwin"
+          if [[ $PLATFORM == windows ]]; then expected="${{ matrix.arch }}-pc-windows-msvc"; fi
+          echo "Building with $(rustc --version) on $host"
+          [[ "$host" == "$expected" ]]
+          cargo clippy --locked -p "dexgram-cli-$PLATFORM" -p dexgram-core -p dexgram-cli-support --all-targets --all-features -- -D warnings
+          cargo test --locked -p "dexgram-cli-$PLATFORM" -p dexgram-core -p dexgram-cli-support -- --include-ignored
+          cargo build --locked --release -p "dexgram-cli-$PLATFORM"
+          cargo build --locked -p dexgram-cli-support --features foreground --example trusttunnel-fixture
+          python tests/native.py "target/release/dexgram-vpn-$PLATFORM$EXE" "target/debug/examples/trusttunnel-fixture$EXE"
+
+      - name: Prepare the pinned engine sources and Conan recipes
+        shell: bash
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          python -m pip install conan==2.36.0
+          python scripts/prepare-native-engine.py target/tt --export-recipes
+
+      - name: Build TrustTunnel with MSVC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco install nasm strawberryperl --yes --no-progress
+          $env:PATH = "C:\Program Files\NASM;C:\Strawberry\perl\bin;$env:PATH"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Set-Location $env:ENGINE
+          cmake --preset msvc-relwithdebinfo -B build
+          cmake --build build --parallel 3 --target trusttunnel_client
+
+      - name: Build TrustTunnel with Clang
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: |
+          # Use the runner's matched Apple SDK and Clang on both CPU families.
+          command -v ninja || python -m pip install ninja
+          cc=$(xcrun --find clang)
+          cxx=$(xcrun --find clang++)
+          cd "$ENGINE"
+          cmake --preset clang-relwithdebinfo -B build \
+            -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_SKIP_BUILD_RPATH=ON \
+            -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx"
+          cmake --build build --parallel 3 --target trusttunnel_client
+
+      - name: Assemble and verify the test bundle
+        shell: bash
+        run: |
+          mkdir "$BUNDLE"
+          cp "target/release/dexgram-vpn-$PLATFORM$EXE" "$BUNDLE/dexgram-vpn$EXE"
+          cp "$ENGINE/build/trusttunnel/trusttunnel_client$EXE" "$BUNDLE/"
+          cp LICENSE "$BUNDLE/LICENSE.txt"
+          cp "$ENGINE/LICENSE" "$BUNDLE/TrustTunnel-LICENSE.txt"
+          cp packaging/trusttunnel/NOTICE.txt docs/native-cli.md "$BUNDLE/"
+          if [[ $PLATFORM == macos ]]; then
+            strip -S "$BUNDLE/trusttunnel_client"
+            for binary in "$BUNDLE/trusttunnel_client" "$BUNDLE/dexgram-vpn"; do
+              lipo "$binary" -verify_arch "$(uname -m)"
+              codesign --force --sign - "$binary"
+              codesign --verify --strict "$binary"
+              # Neither executable may depend on the runner's build tree.
+              otool -L "$binary" | awk 'NR > 1 && $1 !~ "^/(usr/lib|System/Library)/" {
+                print "Unexpected runtime dependency", $1
+                exit 1
+              }'
+            done
+          fi
+          "$BUNDLE/dexgram-vpn$EXE" --version
+          version=$("$BUNDLE/trusttunnel_client$EXE" --version | tr -d '\r')
+          echo "$version"
+          [[ "$version" == "trusttunnel_client $TT_CLIENT_VERSION" ]]
+          python tests/native.py "$BUNDLE/dexgram-vpn$EXE" "target/debug/examples/trusttunnel-fixture$EXE" --engine "$BUNDLE/trusttunnel_client$EXE"
+          if [[ $PLATFORM == macos ]]; then
+            tar -czf "$BUNDLE.tar.gz" "$BUNDLE"
+          else
+            python -m zipfile -c "$BUNDLE.zip" "$BUNDLE"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.BUNDLE }}.${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

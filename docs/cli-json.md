@@ -1,7 +1,7 @@
-# Linux CLI JSON contract
+# DexGram CLI JSON contract
 
-Run `dexgram-vpn json` for a short text guide with examples. The Linux CLI
-supports `--json` on `list`, its alias `servers` and `status`. Place the flag
+Run `dexgram-vpn json` for a short text guide with examples. All three CLIs
+support `--json` on `list`, its alias `servers` and `status`. Place the flag
 after the command. Without it, the CLI prints the usual table or status
 message.
 
@@ -30,6 +30,17 @@ object key order and additional fields. Treat unknown versions, states
 and connection modes as unsupported. Keep credentials, account numbers,
 device IDs, gateway IP addresses, raw engine logs and DNS upstream URLs
 out of these documents.
+
+## Platform differences
+
+Windows and macOS use the same schema for the [foreground SOCKS5 preview](native-cli.md).
+Use `list --account-stdin --json` with a private input pipe. There are no
+saved profiles, `--personal` or `--system` flags in these clients.
+`status --json` reads the current user's local session state without a login.
+Only a live supervisor can report an active proxy. The GUI should query
+this command when it opens, even if it did not launch the connection.
+
+The examples below include Linux-only profile, service and TUN options.
 
 ## Server lists
 
@@ -68,14 +79,14 @@ dexgram-vpn status --json
 sudo dexgram-vpn status --json
 ```
 
-The query addresses the local control socket for the effective Linux user.
+On Linux, the query addresses the local control socket for the effective Linux user.
 The first command normally inspects a personal connection. The second
 inspects the root connection, including the system service. The query
 needs no login and does not contact the backend or test the exit country.
 
 | `state` | Additional fields | Meaning |
 |---|---|---|
-| `disconnected` | None | No control listener for this user |
+| `disconnected` | None | No active supervisor for this user |
 | `connecting` | Optional `server` | Starting up. The server appears once selected. |
 | `verifying` | `server`, `port` | Checking traffic through the local SOCKS5 proxy |
 | `connected` | `server`, `connection` | The supervisor confirmed the current connection |
