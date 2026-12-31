@@ -112,7 +112,7 @@ fn read_status(file: &File) -> Result<Status> {
     file.take(MAX_REPLY_BYTES as u64 + 1)
         .read_to_string(&mut text)?;
     ensure!(text.len() <= MAX_REPLY_BYTES, "Oversized VPN status.");
-    Status::decode_socks(&text)
+    Status::decode_foreground(&text)
 }
 
 fn write_status(mut file: &File, status: Status) -> Result<()> {
@@ -235,6 +235,42 @@ mod tests {
         assert!(!next.stopping()?);
         next.release()?;
         assert!(fs::read(dir.join(SNAPSHOT))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_foreground_tun_has_no_proxy_port_or_persistent_kill_switch() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("private");
+        let session = SessionLock::acquire(dir.clone())?;
+        let mut status = Status::decode(
+            r#"{"version":1,"state":"connecting","server":{"country":"CA","city":"Québec","domain":"ca.test"}}"#,
+        )?;
+        status.connected_tun(false, crate::status::Dns::Default, false);
+        assert!(session.publish(status.clone())?);
+        let reply: serde_json::Value = serde_json::from_slice(&query(&dir, false)?.encode()?)?;
+        assert_eq!(reply["state"], "connected");
+        assert_eq!(
+            reply["connection"],
+            serde_json::json!({
+                "mode":"tun","killSwitch":false,"dns":"default","dnsWarning":false,"lanDnsOnly":false
+            })
+        );
+        for field in ["killSwitch", "dnsWarning", "lanDnsOnly", "dns", "port"] {
+            let mut unsupported = reply.clone();
+            unsupported["connection"][field] = match field {
+                "dns" => "custom".into(),
+                "port" => 1080.into(),
+                _ => true.into(),
+            };
+            assert!(Status::decode_foreground(&unsupported.to_string()).is_err());
+        }
+        status.recovering();
+        assert!(session.publish(status)?);
+        assert!(!query(&dir, false)?.connected());
+        assert!(query(&dir, true)?.is_stopping());
+        session.release()?;
+        assert_eq!(query(&dir, false)?.render(), "Disconnected.");
         Ok(())
     }
 

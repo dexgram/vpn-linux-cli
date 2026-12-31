@@ -5,9 +5,11 @@ an active subscription and your 16-digit DexGram account number.
 
 > [!NOTE]
 > **0.1.5 is in development.** Try the [Windows and macOS CLIs](docs/native-cli.md)
-> with a local SOCKS5 proxy. The [native workflow](.github/workflows/native-cli.yml)
-> builds test bundles containing the CLI and its TrustTunnel engine.
-> Native testing is in progress. See the [roadmap](todo.md).
+> with an experimental [system tunnel](docs/native-cli.md#system-tunnel).
+> `connect FR` uses Wintun on Windows and utun on macOS by default.
+> Use `connect FR --socks5` for a local proxy without administrator rights.
+> The [native workflow](.github/workflows/native-cli.yml) builds test bundles
+> with the matching TrustTunnel engine. See the [roadmap](todo.md).
 
 The instructions below cover **Linux**. Its independent CLI uses the
 official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
@@ -554,7 +556,7 @@ validation, API sessions, server selection and VPN credentials. The
   CLI with native state paths, signal handling and engine launch settings.
 - [`dexgram-cli-support`](crates/dexgram-cli-support) shares HTTPS transport,
   hidden account entry, destination syntax, JSON v1 and TrustTunnel TOML.
-  The Windows and macOS builds enable the optional foreground SOCKS5
+  The Windows and macOS builds enable the optional foreground SOCKS5 and TUN
   supervisor. The Linux package leaves that feature off.
 
 See the [architecture](docs/architecture.md) for the connection lifecycle
@@ -632,3 +634,8 @@ numbers, profiles and raw logs private.
 Linux uses the official engine as a separate executable. The Windows and
 macOS test bundles include a [modified build](packaging/trusttunnel/NOTICE.txt)
 of the same engine with its license and change notice.
+
+The Windows x64 bundle also ships the unmodified, signed `wintun.dll` from
+[Wintun 0.14.1](https://www.wintun.net/). WireGuard LLC's separate Prebuilt
+Binaries License applies to this DLL. Read `Wintun-LICENSE.txt` in the
+bundle before redistributing it. macOS supplies its own utun interface.

@@ -6,14 +6,17 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use dexgram_cli_support::foreground::{self, Action, Platform};
+use dexgram_cli_support::foreground::{self, Action, Platform, TunDevice};
+
+#[cfg(windows)]
+mod wintun;
 
 #[derive(Parser)]
 #[command(
     name = "dexgram-vpn",
     bin_name = "dexgram-vpn",
     version,
-    about = "DexGram VPN for Windows · local SOCKS5 proxy",
+    about = "DexGram VPN for Windows · SOCKS5 and Wintun",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -28,8 +31,20 @@ const HOST: Platform = Platform {
     state_dir,
     engine_name: "trusttunnel_client.exe",
     command,
+    tun,
     on_interrupt,
 };
+
+#[cfg(windows)]
+fn tun(path: &Path) -> Result<(Command, TunDevice)> {
+    let driver = wintun::open_driver(&path.with_file_name("wintun.dll"))?;
+    Ok((command(path), TunDevice::Wintun(driver)))
+}
+
+#[cfg(not(windows))]
+fn tun(_: &Path) -> Result<(Command, TunDevice)> {
+    anyhow::bail!("Wintun requires Windows.");
+}
 
 fn on_interrupt(stop: Arc<AtomicBool>) -> Result<()> {
     ctrlc::set_handler(move || stop.store(true, std::sync::atomic::Ordering::Relaxed))?;

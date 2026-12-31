@@ -309,18 +309,24 @@ impl Status {
     }
 
     #[cfg(feature = "foreground")]
-    pub(crate) fn decode_socks(text: &str) -> Result<Self> {
+    pub(crate) fn decode_foreground(text: &str) -> Result<Self> {
         let status = Self::decode(text)?;
-        ensure!(
-            !matches!(
-                status.state,
-                State::Connected {
-                    connection: Connection::Tun { .. },
-                    ..
-                }
-            ),
-            "Unexpected tunnel mode in local proxy status."
-        );
+        if let State::Connected {
+            connection:
+                Connection::Tun {
+                    kill_switch,
+                    dns,
+                    dns_warning,
+                    lan_dns_only,
+                },
+            ..
+        } = status.state
+        {
+            ensure!(
+                !kill_switch && matches!(dns, Dns::Default) && !dns_warning && !lan_dns_only,
+                "Unexpected system tunnel settings in local status."
+            );
+        }
         Ok(status)
     }
 

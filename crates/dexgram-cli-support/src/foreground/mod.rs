@@ -1,4 +1,4 @@
-//! Foreground SOCKS5 operations used by the Windows and macOS binaries.
+//! Foreground SOCKS5 and TUN operations for Windows and macOS.
 //! Neither platform depends on Linux profiles, systemd or firewall code.
 mod engine;
 mod state;
@@ -22,19 +22,51 @@ pub struct Platform {
     pub state_dir: fn() -> Result<PathBuf>,
     pub engine_name: &'static str,
     pub command: fn(&Path) -> Command,
+    pub tun: fn(&Path) -> Result<(Command, TunDevice)>,
     pub on_interrupt: fn(Arc<AtomicBool>) -> Result<()>,
 }
 
+/// Keep the verified driver handle alive until the Windows engine exits.
+pub enum TunDevice {
+    Wintun(std::fs::File),
+    Utun,
+}
+
 impl Platform {
-    fn engine(&self, explicit: Option<PathBuf>) -> Result<PathBuf> {
+    fn engine(&self, explicit: Option<PathBuf>, mode: tunnel::Mode) -> Result<PathBuf> {
         let path = match explicit {
-            Some(path) => path,
+            Some(path) => {
+                ensure!(
+                    mode != tunnel::Mode::Tun,
+                    "System tunnels require the bundled engine."
+                );
+                path
+            }
             None => std::env::current_exe()?.with_file_name(self.engine_name),
         };
+        if mode == tunnel::Mode::Tun {
+            // An elevated launch must not follow a link to a different engine.
+            let metadata = path.symlink_metadata().context(
+                "Cannot locate the bundled TrustTunnel engine. Extract the complete bundle for --tun.",
+            )?;
+            ensure!(
+                metadata.is_file(),
+                "Expected the bundled TrustTunnel executable."
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                ensure!(
+                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "The bundled TrustTunnel engine must not be a reparse point."
+                );
+            }
+        }
         // Always start the selected file. Never search PATH or the working
         // directory for a program that will receive VPN credentials.
         let path = path.canonicalize().context(
-            "Cannot locate the DexGram build of TrustTunnel. Install the complete bundle or use --client PATH.",
+            "Cannot locate the DexGram build of TrustTunnel. Install the complete bundle.",
         )?;
         ensure!(
             path.metadata()?.is_file(),
@@ -75,13 +107,13 @@ pub enum Action {
     /// List matching servers by load without registering a device.
     #[command(visible_alias = "servers")]
     List(List),
-    /// Verify traffic through TrustTunnel and stop the proxy.
+    /// Verify traffic through a temporary SOCKS5 proxy without changing system routes.
     Check(Check),
-    /// Run a foreground proxy for a country, city or server. Press Ctrl+C to stop.
+    /// Start a system VPN by default. Use --socks5 for a local proxy. Press Ctrl+C to stop.
     Connect(Connect),
     /// Show the current user's local connection state.
     Status(Status),
-    /// Ask the current user's foreground proxy to stop.
+    /// Ask the current user's foreground connection to stop.
     Disconnect,
     /// Show how to read JSON responses.
     Json,
@@ -137,13 +169,13 @@ impl List {
 
 #[derive(Args)]
 struct Tunnel {
-    /// Local SOCKS5 port (1080 for connect, a free port for check).
+    /// Local proxy port (1080 for connect --socks5, a free port for check).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
     /// Use only IPv4 to reach the server.
     #[arg(long)]
     ipv4_only: bool,
-    /// Path to a trusted DexGram build of trusttunnel_client.
+    /// Path to a trusted DexGram build of trusttunnel_client for SOCKS5 only.
     #[arg(long, value_name = "PATH")]
     client: Option<PathBuf>,
 }
@@ -172,15 +204,26 @@ impl Check {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("proxy_options")
+    .args(["port", "client"])
+    .multiple(true)
+    .requires("socks5")
+))]
 pub struct Connect {
     #[command(flatten)]
     selection: Destination,
     #[command(flatten)]
     tunnel: Tunnel,
+    /// Change system routes and DNS using Wintun or utun (default). Requires elevated privileges.
+    #[arg(long, conflicts_with_all = ["socks5", "port", "client"])]
+    tun: bool,
+    /// Run only a SOCKS5 proxy on 127.0.0.1. No administrator privileges required.
+    #[arg(long)]
+    socks5: bool,
 }
 
 impl Connect {
-    /// Run a foreground proxy until disconnect or Ctrl+C.
+    /// Run a foreground connection until disconnect or Ctrl+C.
     ///
     /// # Errors
     /// Reports preparation, connection, verification and cleanup failures.
@@ -189,7 +232,11 @@ impl Connect {
             host,
             from_stdin,
             self.selection.resolve()?,
-            tunnel::Mode::Connect,
+            if self.socks5 {
+                tunnel::Mode::Socks
+            } else {
+                tunnel::Mode::Tun
+            },
         )
     }
 }

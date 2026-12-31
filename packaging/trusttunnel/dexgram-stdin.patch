@@ -1,15 +1,17 @@
 --- a/trusttunnel/src/trusttunnel_client.cpp
 +++ b/trusttunnel/src/trusttunnel_client.cpp
-@@ -11,6 +11,8 @@
- #include <thread>
- #include <utility>
+@@ -28,6 +28,10 @@
+ #include "vpn/trusttunnel/config.h"
+ #include "vpn/trusttunnel/version.h"
  
-+// Modified by DexGram to read a private configuration frame and report VPN states.
++// Modified by DexGram to supervise private SOCKS5 and system tunnel sessions.
 +#include "dexgram_stdin.h"
- #include <cxxopts.hpp>
- #include <magic_enum/magic_enum.hpp>
- #include <toml++/toml.h>
-@@ -56,7 +58,7 @@
++#include "dexgram_tun.h"
++
+ #ifdef __mips__
+ #include <mimalloc.h>
+ #endif
+@@ -56,7 +60,7 @@
  
  static std::function<void(SocketProtectEvent *)> get_protect_socket_callback(const TrustTunnelConfig &config);
  static std::function<void(VpnVerifyCertificateEvent *)> get_verify_certificate_callback();
@@ -18,20 +20,23 @@
  static std::function<void(VpnConnectionInfoEvent *)> get_connection_info_callback();
  
  #ifdef _WIN32
-@@ -141,6 +143,8 @@
+@@ -141,6 +145,10 @@
      // clang-format off
      args.add_options()
              ("v,version", "Print version")
-+            ("dexgram-stdin", "Run under the DexGram CLI supervisor")
-+            ("dexgram-validate", "Validate a DexGram configuration frame offline")
++            ("dexgram-stdin", "Run a SOCKS5 proxy under the DexGram CLI supervisor")
++            ("dexgram-tun", "Run a system tunnel under the DexGram CLI supervisor")
++            ("dexgram-validate", "Validate a DexGram SOCKS5 configuration frame offline")
++            ("dexgram-validate-tun", "Validate a DexGram system tunnel configuration frame offline")
              ("s", "Skip verify certificate", cxxopts::value<bool>()->default_value("false"))
              ("c,config", "Config file name.", cxxopts::value<std::string>()->default_value(std::string(DEFAULT_CONFIG_FILE)))
              ("l,loglevel", "Logging level. Possible values: error, warn, info, debug, trace.", cxxopts::value<std::string>()->default_value("info"))
-@@ -158,6 +162,14 @@
+@@ -158,6 +166,15 @@
      // clang-format on
  
      auto result = args.parse(argc, argv);
-+    if (result.count("dexgram-stdin") || result.count("dexgram-validate")) {
++    if (result.count("dexgram-stdin") || result.count("dexgram-validate")
++            || result.count("dexgram-tun") || result.count("dexgram-validate-tun")) {
 +        if (argc != 2) {
 +            return 1;
 +        }
@@ -42,15 +47,23 @@
      if (result.count("version")) {
          std::cout << args.program() << " " TRUSTTUNNEL_VERSION << '\n';
          return 0;
-@@ -238,7 +250,15 @@
+@@ -238,12 +255,31 @@
  }
  
  int run_client(const cxxopts::ParseResult &cli_args) {
 -    toml::parse_result parse_result = toml::parse_file(cli_args["config"].as<std::string>());
-+    const bool validate = cli_args.count("dexgram-validate") != 0;
-+    const bool managed = validate || cli_args.count("dexgram-stdin") != 0;
++    const bool tun = cli_args.count("dexgram-tun") || cli_args.count("dexgram-validate-tun");
++    const bool validate = cli_args.count("dexgram-validate") || cli_args.count("dexgram-validate-tun");
++    const bool managed = validate || tun || cli_args.count("dexgram-stdin");
++    dexgram::TunGuard guard;
++    if (tun && !validate) {
++        if (const char *error = guard.prepare()) {
++            dexgram::report(error);
++            return 1;
++        }
++    }
 +    std::string frame;
-+    if (managed && !dexgram::read_config(frame)) {
++    if (managed && !dexgram::read_config(frame, tun)) {
 +        return 1;
 +    }
 +    toml::parse_result parse_result = managed
@@ -59,18 +72,23 @@
      if (!parse_result) {
          errlog(g_logger, "Failed parsing configuration: {}", parse_result.error().description());
          return 1;
-@@ -253,6 +273,18 @@
+     }
+ 
++    if (tun && !dexgram::tun_schema(parse_result.table())) {
++        return 1;
++    }
+     std::optional config_res = TrustTunnelConfig::build_config(parse_result.table());
+     if (!config_res) {
+         errlog(g_logger, "Failed to parse config");
+@@ -253,6 +289,15 @@
      if (!TrustTunnelCliUtils::apply_cmd_args(config, cli_args)) {
          return 1;
      }
 +    if (managed) {
-+        const auto *socks = std::get_if<TrustTunnelConfig::SocksListener>(&config.listener);
-+        if (!socks || !socks->address.starts_with("127.0.0.1:") || config.location.skip_verification
-+                || !config.log_file_path.empty() || config.ssl_session_storage_path.has_value()) {
++        if (!dexgram::valid_config(config, tun)) {
 +            return 1;
 +        }
-+        std::puts("ACCEPTED");
-+        std::fflush(stdout);
++        dexgram::report("ACCEPTED");
 +        if (validate) {
 +            return 0;
 +        }
@@ -78,7 +96,7 @@
      ag::Logger::set_log_level(config.loglevel);
  
      vpn_post_quantum_group_set_enabled(config.post_quantum_group_enabled);
-@@ -260,7 +292,7 @@
+@@ -260,7 +305,7 @@
      VpnCallbacks callbacks = {
              .protect_handler = get_protect_socket_callback(config),
              .verify_handler = get_verify_certificate_callback(),
@@ -87,7 +105,62 @@
              .connection_info_handler = get_connection_info_callback(),
      };
  
-@@ -308,10 +340,16 @@
+@@ -274,18 +319,53 @@
+     AutoNetworkMonitor network_monitor(client.get(), std::move(bound_if));
+     if (!network_monitor.start()) {
+         errlog(g_logger, "Failed to start network monitor");
++        if (tun) {
++            dexgram::report("TUN_FAILED");
++        }
+         return 1;
+     }
+ 
+     auto res = client->set_system_dns();
+     if (res) {
+         errlog(g_logger, "{}", res->str());
++        if (tun) {
++            dexgram::report("DNS_FAILED");
++        }
++        network_monitor.stop();
+         return 1;
+     }
+     res = client->connect(TrustTunnelClient::AutoSetup{}, TrustTunnelClient::ConnectOptions{});
+     if (res) {
+         errlog(g_logger, "{}", res->str());
+-        return 1;
++        if (tun) {
++            dexgram::report("TUN_FAILED");
++        }
++        network_monitor.stop();
++        return 1;
++    }
++    if (tun) {
++        // The gateway callback may run before vpn_listen and DNS setup finish.
++        // Confirm both separately before the supervisor tests this interface.
++        if (!client->tunnel_dns_ready()) {
++            dexgram::report("DNS_FAILED");
++            network_monitor.stop();
++            client->disconnect();
++            return 1;
++        }
++#ifdef _WIN32
++        const std::string name = "WINTUN";
++#else
++        const std::string name = client->tunnel_name();
++        if (!name.starts_with("utun") || name.size() < 5 || name.size() > 14
++                || name.find_first_not_of("0123456789", 4) != std::string::npos) {
++            dexgram::report("TUN_FAILED");
++            network_monitor.stop();
++            client->disconnect();
++            return 1;
++        }
++#endif
++        std::printf("TUN %s %s\n", vpn_os_tunnel_settings_defaults()->ipv4_address, name.c_str());
++        std::fflush(stdout);
+     }
+ 
+ #ifdef _WIN32
+@@ -308,10 +388,16 @@
              });
  #endif
  
@@ -97,7 +170,7 @@
 -    });
 +    if (managed) {
 +        // The supervisor closes stdin on stop or a terminal event. A parent
-+        // crash also closes it, so the proxy cannot outlive its owner.
++        // crash also closes it, so the engine cannot outlive its owner.
 +        std::fgetc(stdin);
 +    } else {
 +        std::unique_lock<std::mutex> lock(g_waiter_mutex);
@@ -108,7 +181,7 @@
  
  #ifdef __APPLE__
      sleep_notifier.reset();
-@@ -390,8 +428,16 @@
+@@ -390,8 +476,16 @@
      };
  }
  
@@ -127,3 +200,20 @@
          switch (event->state) {
          case VPN_SS_DISCONNECTED:
              if (event->error.code != 0) {
+--- a/trusttunnel/include/vpn/trusttunnel/client.h
++++ b/trusttunnel/include/vpn/trusttunnel/client.h
+@@ -85,6 +85,14 @@
+     Error<ConnectResultError> connect(ListenerSettings listener_settings, ConnectOptions options);
+     Error<ConnectResultError> set_system_dns();
+ 
++    // Modified by DexGram to report local readiness after listener setup.
++    bool tunnel_dns_ready() const {
++        return m_tunnel && m_tunnel->get_system_dns_setup_success();
++    }
++    std::string tunnel_name() const {
++        return m_tunnel ? m_tunnel->get_name() : std::string{};
++    }
++
+     int disconnect();
+ 
+     void notify_network_change(VpnNetworkState state);

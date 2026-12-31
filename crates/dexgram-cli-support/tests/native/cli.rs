@@ -5,10 +5,19 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+fn binary() -> &'static Path {
+    Path::new(
+        option_env!("CARGO_BIN_EXE_dexgram-vpn-windows")
+            .or(option_env!("CARGO_BIN_EXE_dexgram-vpn-macos"))
+            .unwrap(),
+    )
+}
+
 fn run(home: &Path, args: &[&str], input: &[u8]) -> Output {
-    let binary = option_env!("CARGO_BIN_EXE_dexgram-vpn-windows")
-        .or(option_env!("CARGO_BIN_EXE_dexgram-vpn-macos"))
-        .unwrap();
+    run_binary(binary(), home, args, input)
+}
+
+fn run_binary(binary: &Path, home: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(binary)
         .env("HOME", home)
         .env("LOCALAPPDATA", home)
@@ -81,7 +90,13 @@ fn filters_and_account_errors_do_not_prompt_disclose_input_or_create_a_profile()
         (&["connect", "Paris", "--city", "Paris"], 1),
         (&["check", "France"], 2),
         (&["connect", "--port", "0"], 2),
-        (&["connect", "--tun"], 2),
+        (&["connect", "--port", "1081"], 2),
+        (&["connect", "--client", "custom"], 2),
+        (&["connect", "--tun", "--socks5"], 2),
+        (&["connect", "--socks5", "--port", "0"], 2),
+        (&["connect", "--tun", "--port", "1081"], 2),
+        (&["connect", "--tun", "--client", "untrusted"], 2),
+        (&["check", "--tun"], 2),
     ] {
         let reply = run(home.path(), args, &[]);
         assert_eq!(reply.status.code(), Some(code), "{args:?}");
@@ -96,5 +111,25 @@ fn filters_and_account_errors_do_not_prompt_disclose_input_or_create_a_profile()
     assert_eq!(reply.status.code(), Some(1));
     assert!(reply.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&reply.stderr).contains("private-test-value"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn tun_is_the_default_and_requires_the_bundled_engine_before_login() {
+    let home = tempfile::tempdir().unwrap();
+    let help = run(home.path(), &["connect", "--help"], &[]);
+    let text = std::str::from_utf8(&help.stdout).unwrap();
+    assert!(text.contains("--tun") && text.contains("--socks5") && text.contains("default"));
+
+    let bundle = tempfile::tempdir().unwrap();
+    let cli = bundle.path().join(binary().file_name().unwrap());
+    std::fs::copy(binary(), &cli).unwrap();
+    let reply = run_binary(&cli, home.path(), &["connect", "CA", "--ipv4-only"], &[]);
+    assert_eq!(reply.status.code(), Some(1));
+    assert!(reply.stdout.is_empty());
+    let error = String::from_utf8_lossy(&reply.stderr);
+    assert!(error.contains("TrustTunnel"), "{error}");
+    assert!(error.contains("--tun"), "{error}");
+    assert!(!error.contains("Hidden input"));
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }

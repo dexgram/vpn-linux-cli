@@ -33,14 +33,24 @@ out of these documents.
 
 ## Platform differences
 
-Windows and macOS use the same schema for the [foreground SOCKS5 preview](native-cli.md).
+Windows and macOS use the same schema for [foreground SOCKS5 and TUN](native-cli.md).
 Use `list --account-stdin --json` with a private input pipe. There are no
 saved profiles, `--personal` or `--system` flags in these clients.
 `status --json` reads the current user's local session state without a login.
-Only a live supervisor can report an active proxy. The GUI should query
+Only a live supervisor can report an active session. The GUI should query
 this command when it opens, even if it did not launch the connection.
 
-The examples below include Linux-only profile, service and TUN options.
+In the default TUN mode the state stays `connecting` or `recovering` until
+the gateway, local interface and tunnel-bound health request are confirmed.
+The `verifying` state and `port` field apply only to SOCKS5. The native
+preview uses TrustTunnel's default DNS and has no persistent system kill
+switch. Unconfirmed engine DNS setup prevents a connected reply.
+
+```json
+{"version":1,"state":"connected","server":{"country":"FR","city":"Paris","domain":"fr.test"},"connection":{"mode":"tun","killSwitch":false,"dns":"default","dnsWarning":false,"lanDnsOnly":false}}
+```
+
+The examples below include Linux-only profile, service and firewall options.
 
 ## Server lists
 
@@ -127,8 +137,8 @@ A SOCKS5 `port` is an integer from 1 to 65535 on `127.0.0.1`. Wait for
 
 A false DNS advisory cannot guarantee DNS works. For example, an unreadable
 resolver file suppresses the LAN advisory. JSON status does not inspect
-firewall rules. Blocking rules can remain after a disconnect. Use
-`sudo dexgram-vpn firewall status` for a separate [firewall check](firewall.md).
+firewall rules. On Linux, blocking rules can remain after a disconnect.
+Use `sudo dexgram-vpn firewall status` for a separate [firewall check](firewall.md).
 
 ### Unavailable status
 

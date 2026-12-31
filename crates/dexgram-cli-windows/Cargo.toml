@@ -17,6 +17,9 @@ clap.workspace = true
 ctrlc = { version = "3.4", features = ["termination"] }
 dexgram-cli-support = { workspace = true, features = ["foreground"] }
 
+[target.'cfg(windows)'.dependencies]
+ring = "0.17"
+
 [[test]]
 name = "native_cli"
 path = "../dexgram-cli-support/tests/native/cli.rs"

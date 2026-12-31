@@ -59,7 +59,7 @@ jobs:
       PLATFORM: ${{ matrix.platform }}
       EXE: ${{ matrix.exe }}
       ENGINE: target/tt/TrustTunnelClient-1.3.0
-      TT_CLIENT_VERSION: 1.3.0-dexgram.1
+      TT_CLIENT_VERSION: 1.3.0-dexgram.2
       MACOSX_DEPLOYMENT_TARGET: '12.0'
       BUNDLE: dexgram-vpn-${{ matrix.platform }}-${{ matrix.arch }}
     steps:
@@ -89,7 +89,9 @@ jobs:
         run: |
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
           python -m pip install conan==2.36.0
-          python scripts/prepare-native-engine.py target/tt --export-recipes
+          options=(--export-recipes)
+          if [[ $PLATFORM == windows ]]; then options+=(--wintun-amd64); fi
+          python scripts/prepare-native-engine.py target/tt "${options[@]}"
 
       - name: Build TrustTunnel with MSVC
         if: runner.os == 'Windows'
@@ -99,6 +101,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $signature = Get-AuthenticodeSignature -FilePath target/tt/wintun.dll
+          if ($signature.Status -ne 'Valid') { throw "Invalid Wintun signature ($($signature.Status))" }
           choco install nasm strawberryperl --yes --no-progress
           $env:PATH = "C:\Program Files\NASM;C:\Strawberry\perl\bin;$env:PATH"
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -135,6 +139,9 @@ jobs:
           cp LICENSE "$BUNDLE/LICENSE.txt"
           cp "$ENGINE/LICENSE" "$BUNDLE/TrustTunnel-LICENSE.txt"
           cp packaging/trusttunnel/NOTICE.txt docs/native-cli.md "$BUNDLE/"
+          if [[ $PLATFORM == windows ]]; then
+            cp target/tt/wintun.dll target/tt/Wintun-LICENSE.txt "$BUNDLE/"
+          fi
           if [[ $PLATFORM == macos ]]; then
             strip -S "$BUNDLE/trusttunnel_client"
             for binary in "$BUNDLE/trusttunnel_client" "$BUNDLE/dexgram-vpn"; do

@@ -24,19 +24,7 @@ fn settings(
 ) -> Result<Zeroizing<String>> {
     let listener = match mode {
         Mode::Socks(port) | Mode::Check(port) => Listener::socks(port),
-        Mode::Tun => Listener::Tun {
-            device_name: crate::firewall::INTERFACE,
-            included_routes: ["0.0.0.0/0", "2000::/3"],
-            excluded_routes: [
-                "0.0.0.0/8",
-                "10.0.0.0/8",
-                "169.254.0.0/16",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "224.0.0.0/3",
-            ],
-            change_system_dns: true,
-        },
+        Mode::Tun => Listener::tun(crate::firewall::INTERFACE),
     };
     // Only the short check needs the engine's per-family debug events.
     let loglevel = match mode {

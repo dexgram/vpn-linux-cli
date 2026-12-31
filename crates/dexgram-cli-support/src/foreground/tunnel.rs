@@ -1,4 +1,4 @@
-//! One foreground TrustTunnel session with an anonymous, proxied health check.
+//! Supervise one foreground TrustTunnel session and its anonymous health checks.
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use dexgram_core::{Access, Selection, Session};
 
-use super::engine::{Engine, Event, stopped};
+use super::engine::{Engine, Event, Protocol, TunInterface, stopped};
 use super::state::SessionLock;
-use super::{Platform, Tunnel, api, warn, with_cleanup};
+use super::{Platform, TunDevice, Tunnel, api, warn, with_cleanup};
 use crate::http::HttpTransport;
-use crate::status::Status;
+use crate::status::{Dns, Status};
 use crate::trusttunnel::{self, Listener, LogLevel};
 use crate::{account_id, diagnostic, output};
 
@@ -21,7 +21,75 @@ const STARTUP: Duration = Duration::from_secs(40);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Check,
-    Connect,
+    Socks,
+    Tun,
+}
+
+enum Link {
+    Check(u16),
+    Proxy(u16),
+    Tun(TunDevice),
+}
+
+impl Link {
+    fn listener(&self) -> Listener {
+        match self {
+            Self::Check(port) | Self::Proxy(port) => Listener::socks(*port),
+            Self::Tun(TunDevice::Wintun(_)) => Listener::tun("DexGram VPN"),
+            // Leave the utun number to the kernel.
+            Self::Tun(TunDevice::Utun) => Listener::tun(""),
+        }
+    }
+
+    fn socks_port(&self) -> Option<u16> {
+        match self {
+            Self::Check(port) | Self::Proxy(port) => Some(*port),
+            Self::Tun(_) => None,
+        }
+    }
+}
+
+enum Probe {
+    Proxy(u16),
+    Tun(TunInterface),
+}
+
+// The gateway callback and local interface setup can finish in either order.
+// A WAIT invalidates the gateway signal without removing the interface.
+#[derive(Default)]
+struct Startup {
+    connected: bool,
+    interface: Option<TunInterface>,
+}
+
+impl Startup {
+    fn advance(&mut self, link: &Link, event: Event) -> Result<Option<Probe>> {
+        match event {
+            Event::Connected => self.connected = true,
+            Event::Waiting => self.connected = false,
+            Event::Interface(interface) => {
+                let matches_host = match link {
+                    Link::Tun(TunDevice::Wintun(_)) => interface.name == "WINTUN",
+                    Link::Tun(TunDevice::Utun) => interface.name.starts_with("utun"),
+                    _ => false,
+                };
+                ensure!(
+                    matches_host && self.interface.is_none(),
+                    "Unexpected TrustTunnel interface."
+                );
+                self.interface = Some(interface);
+            }
+            Event::Stopped(code) => return Err(stopped(code)),
+            Event::Ready(_) | Event::Accepted => bail!("Unexpected TrustTunnel startup event."),
+        }
+        if !self.connected {
+            return Ok(None);
+        }
+        Ok(match link.socks_port() {
+            Some(port) => Some(Probe::Proxy(port)),
+            None => self.interface.take().map(Probe::Tun),
+        })
+    }
 }
 
 fn reserve(port: u16) -> Result<TcpListener> {
@@ -39,42 +107,69 @@ impl Tunnel {
     ) -> Result<()> {
         let filter = selection.filter()?;
         let api = api()?;
-        let client = host.engine(self.client)?;
+        let client = host.engine(self.client, mode)?;
         let dir = (host.state_dir)()?;
-        let guard = reserve(self.port.unwrap_or(match mode {
-            Mode::Check => 0,
-            Mode::Connect => 1080,
-        }))?;
-        let port = guard.local_addr()?.port();
-        let account = account_id(from_stdin)?;
+        let (link, guard, engine, account) = match mode {
+            Mode::Tun => {
+                ensure!(
+                    api.is_default_origin(),
+                    "System tunnels require the built-in DexGram API. Unset DEXGRAM_BACKEND_URL."
+                );
+                diagnostic(
+                    "TUN mode will change system routes and DNS. Use --socks5 for a local proxy.",
+                );
+                // Confirm privileges and driver availability before prompting.
+                let (command, device) = (host.tun)(&client)?;
+                let engine = Engine::start(command, Protocol::Tun)?;
+                (Link::Tun(device), None, engine, account_id(from_stdin)?)
+            }
+            Mode::Check | Mode::Socks => {
+                let default_port = if mode == Mode::Check { 0 } else { 1080 };
+                let guard = reserve(self.port.unwrap_or(default_port))?;
+                let port = guard.local_addr()?.port();
+                let link = if mode == Mode::Check {
+                    Link::Check(port)
+                } else {
+                    Link::Proxy(port)
+                };
+                let account = account_id(from_stdin)?;
+                let engine = Engine::start((host.command)(&client), Protocol::Socks)?;
+                (link, Some(guard), engine, account)
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         (host.on_interrupt)(Arc::clone(&stop)).context("Cannot install the shutdown handler.")?;
         let session = SessionLock::acquire(dir)?;
         let supervisor = Supervisor {
-            mode,
+            link,
             api,
             session,
             stop,
-            port,
             ipv4_only: self.ipv4_only,
         };
         let result = (|| {
-            // Complete the engine handshake before login or device registration.
-            let retry = Engine::run((host.command)(&client), |engine| {
+            let retry = engine.run(|engine| {
                 ensure!(!supervisor.stopping()?, "Connection cancelled.");
+                // A user may have left the account prompt open for a long time.
+                engine.ensure_running()?;
                 let login = Session::login(&supervisor.api, &account, &warn)?;
                 drop(account);
                 let (_, access) = login.provision_for(&filter, || {
                     ensure!(!supervisor.stopping()?, "Connection cancelled.");
+                    engine.ensure_running()?;
                     supervisor.session.device()
                 })?;
                 supervisor.attempt(engine, guard, access)
             })?;
             if let Some(alternate) = retry {
+                let port = supervisor
+                    .link
+                    .socks_port()
+                    .context("Unexpected tunnel retry.")?;
                 diagnostic("Gateway probe failed. Trying one alternate in the same country.");
                 let guard = reserve(port)?;
-                Engine::run((host.command)(&client), |engine| {
-                    let retry = supervisor.attempt(engine, guard, alternate)?;
+                Engine::start((host.command)(&client), Protocol::Socks)?.run(|engine| {
+                    let retry = supervisor.attempt(engine, Some(guard), alternate)?;
                     ensure!(retry.is_none(), "No further gateway retries allowed.");
                     Ok(())
                 })?;
@@ -86,17 +181,16 @@ impl Tunnel {
             Mode::Check => {
                 output("Traffic verified through TrustTunnel. The test proxy has stopped.")
             }
-            Mode::Connect => output("Disconnected."),
+            Mode::Socks | Mode::Tun => output("Disconnected."),
         }
     }
 }
 
 struct Supervisor {
-    mode: Mode,
+    link: Link,
     api: HttpTransport,
     session: SessionLock,
     stop: Arc<AtomicBool>,
-    port: u16,
     ipv4_only: bool,
 }
 
@@ -119,7 +213,7 @@ impl Supervisor {
     fn attempt(
         &self,
         engine: &mut Engine,
-        guard: TcpListener,
+        guard: Option<TcpListener>,
         access: Access,
     ) -> Result<Option<Access>> {
         let result = self.connect(engine, guard, access);
@@ -136,7 +230,7 @@ impl Supervisor {
     fn connect(
         &self,
         engine: &mut Engine,
-        guard: TcpListener,
+        guard: Option<TcpListener>,
         mut access: Access,
     ) -> Result<Option<Access>> {
         ensure!(!self.stopping()?, "Connection cancelled.");
@@ -144,7 +238,7 @@ impl Supervisor {
         self.publish(&status)?;
         let config = trusttunnel::settings(
             &access,
-            Listener::socks(self.port),
+            self.link.listener(),
             self.ipv4_only,
             &[],
             LogLevel::Info,
@@ -152,37 +246,51 @@ impl Supervisor {
         drop(guard);
         engine.configure(config)?;
         let start = Instant::now();
-        loop {
+        let mut startup = Startup::default();
+        let probe = loop {
             ensure!(!self.stopping()?, "Connection cancelled.");
             ensure!(
                 start.elapsed() < STARTUP,
                 "TrustTunnel connection unconfirmed after 40 seconds."
             );
-            match engine.next(POLL)? {
-                None | Some(Event::Waiting) => {}
-                Some(Event::Connected) => break,
-                Some(Event::Stopped(6)) if access.switch_to_alternate() => return Ok(Some(access)),
-                Some(Event::Stopped(code)) => return Err(stopped(code)),
-                Some(Event::Ready | Event::Accepted) => {
-                    bail!("Unexpected TrustTunnel startup event.")
-                }
+            let Some(event) = engine.next(POLL)? else {
+                continue;
+            };
+            if event == Event::Stopped(6)
+                && self.link.socks_port().is_some()
+                && access.switch_to_alternate()
+            {
+                return Ok(Some(access));
             }
-        }
+            if let Some(probe) = startup.advance(&self.link, event)? {
+                break probe;
+            }
+        };
         drop(access);
-        self.verify(engine, &mut status)?;
-        if self.mode == Mode::Connect {
-            self.supervise(engine, &mut status)?;
+        self.verify(engine, &mut status, &probe)?;
+        if !matches!(self.link, Link::Check(_)) {
+            self.supervise(engine, &mut status, &probe)?;
         }
         Ok(None)
     }
 
-    fn verify(&self, engine: &mut Engine, status: &mut Status) -> Result<()> {
-        status.verifying(self.port);
-        self.publish(status)?;
+    fn verify(&self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
         engine.ensure_running()?;
-        self.api
-            .check_proxy(self.port)
-            .context("Traffic verification through SOCKS5 failed.")?;
+        match probe {
+            Probe::Proxy(port) => {
+                status.verifying(*port);
+                self.publish(status)?;
+                self.api
+                    .check_proxy(*port)
+                    .context("Traffic verification through SOCKS5 failed.")?;
+            }
+            Probe::Tun(interface) => {
+                diagnostic("Verifying traffic through the system tunnel…");
+                self.api
+                    .check_tun(interface.source, &interface.name)
+                    .context("Traffic verification through the system tunnel failed.")?;
+            }
+        }
         ensure!(!self.stopping()?, "Verification cancelled.");
         engine.ensure_running()?;
         // Never confirm a previous connection if recovery began during /health.
@@ -191,14 +299,17 @@ impl Supervisor {
             Some(Event::Stopped(code)) => return Err(stopped(code)),
             Some(_) => bail!("TrustTunnel changed state during verification."),
         }
-        if self.mode == Mode::Connect {
-            status.connected_socks(self.port);
+        if !matches!(self.link, Link::Check(_)) {
+            match probe {
+                Probe::Proxy(port) => status.connected_socks(*port),
+                Probe::Tun(_) => status.connected_tun(false, Dns::Default, false),
+            }
             self.publish(status)?;
         }
         Ok(())
     }
 
-    fn supervise(&self, engine: &mut Engine, status: &mut Status) -> Result<()> {
+    fn supervise(&self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
         while !self.stopping()? {
             match engine.next(POLL)? {
                 None => engine.ensure_running()?,
@@ -206,14 +317,78 @@ impl Supervisor {
                     status.recovering();
                     self.publish(status)?;
                 }
-                Some(Event::Connected) if !status.connected() => self.verify(engine, status)?,
+                Some(Event::Connected) if !status.connected() => {
+                    self.verify(engine, status, probe)?
+                }
                 Some(Event::Stopped(code)) => return Err(stopped(code)),
-                Some(Event::Ready | Event::Accepted) => {
+                Some(Event::Ready(_) | Event::Interface(_) | Event::Accepted) => {
                     bail!("Unexpected TrustTunnel control event.")
                 }
                 Some(Event::Connected | Event::Waiting) => {}
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interface(name: &str) -> Event {
+        Event::Interface(TunInterface {
+            source: Ipv4Addr::new(172, 16, 219, 2),
+            name: name.into(),
+        })
+    }
+
+    #[test]
+    fn tun_requires_both_gateway_and_local_interface_in_either_order() -> Result<()> {
+        let link = Link::Tun(TunDevice::Utun);
+        let mut startup = Startup::default();
+        assert!(startup.advance(&link, Event::Connected)?.is_none());
+        assert!(matches!(
+            startup.advance(&link, interface("utun2"))?,
+            Some(Probe::Tun(_))
+        ));
+
+        let link = Link::Tun(TunDevice::Wintun(tempfile::tempfile()?));
+        let mut startup = Startup::default();
+        assert!(startup.advance(&link, interface("WINTUN"))?.is_none());
+        assert!(matches!(
+            startup.advance(&link, Event::Connected)?,
+            Some(Probe::Tun(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_revokes_the_previous_gateway_confirmation() -> Result<()> {
+        let link = Link::Tun(TunDevice::Utun);
+        let mut startup = Startup::default();
+        assert!(startup.advance(&link, Event::Connected)?.is_none());
+        assert!(startup.advance(&link, Event::Waiting)?.is_none());
+        assert!(startup.advance(&link, interface("utun0"))?.is_none());
+        assert!(matches!(
+            startup.advance(&link, Event::Connected)?,
+            Some(Probe::Tun(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_or_repeated_interface_events_fail_closed() -> Result<()> {
+        let link = Link::Tun(TunDevice::Utun);
+        let mut startup = Startup::default();
+        assert!(
+            startup
+                .advance(&Link::Check(9876), interface("utun1"))
+                .is_err()
+        );
+        assert!(startup.advance(&link, interface("WINTUN")).is_err());
+        assert!(startup.advance(&link, interface("utun1"))?.is_none());
+        assert!(startup.advance(&link, interface("utun2")).is_err());
+        assert!(startup.advance(&link, Event::Stopped(6)).is_err());
         Ok(())
     }
 }

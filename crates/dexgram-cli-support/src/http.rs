@@ -16,6 +16,7 @@ pub const DEFAULT_ORIGIN: &str = "https://prod-internalapi.dexgram.app";
 pub struct HttpTransport {
     origin: Url,
     client: Client,
+    via_proxy: bool,
 }
 
 fn parse_origin(raw: &str) -> Result<Url> {
@@ -93,6 +94,7 @@ impl HttpTransport {
         Ok(Self {
             origin,
             client: http_client(None)?,
+            via_proxy: false,
         })
     }
 
@@ -119,6 +121,7 @@ impl HttpTransport {
         Ok(Self {
             origin: self.origin.clone(),
             client: http_builder().resolve_to_addrs(host, peers).build()?,
+            via_proxy: false,
         })
     }
 
@@ -130,6 +133,25 @@ impl HttpTransport {
         self.origin() == DEFAULT_ORIGIN
     }
 
+    // Never reuse a TLS connection established for provisioning on the
+    // physical interface. This request is anonymous and has no direct retry.
+    #[cfg(feature = "foreground")]
+    pub(crate) fn check_tun(&self, source: std::net::Ipv4Addr, interface: &str) -> Result<()> {
+        let builder = http_builder().local_address(std::net::IpAddr::V4(source));
+        #[cfg(target_os = "macos")]
+        let builder = builder.interface(interface);
+        #[cfg(not(target_os = "macos"))]
+        let _ = interface;
+        let probe = Self {
+            origin: self.origin.clone(),
+            client: builder
+                .build()
+                .context("Cannot create the system tunnel probe.")?,
+            via_proxy: false,
+        };
+        check_health(&probe)
+    }
+
     /// Verify the anonymous health endpoint through the local SOCKS5 listener.
     ///
     /// # Errors
@@ -138,6 +160,7 @@ impl HttpTransport {
         let probe = Self {
             origin: self.origin.clone(),
             client: http_client(Some(port))?,
+            via_proxy: true,
         };
         probe_health(|| check_health(&probe))
     }
@@ -282,7 +305,7 @@ impl Transport for HttpTransport {
                 if error.is_timeout() {
                     NetworkIssue::Message("request timed out")
                 } else if error.is_connect() {
-                    connection_issue(&error, matches!(request, Request::Health))
+                    connection_issue(&error, self.via_proxy)
                 } else {
                     NetworkIssue::Message("HTTP request failed")
                 }
@@ -306,6 +329,7 @@ mod tests {
         let api = HttpTransport {
             origin: parse_origin("https://api.test").unwrap(),
             client: http_client(None).unwrap(),
+            via_proxy: false,
         };
         let login = api
             .request(&Request::Login(&Account::parse(ACCOUNT).unwrap()))
@@ -413,6 +437,47 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "foreground")]
+    #[ignore = "requires a TCP socket on 127.0.0.1"]
+    fn tun_probe_is_anonymous_and_never_retries_with_an_unbound_source() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let api = HttpTransport::new(parse_origin(&format!("http://{}", listener.local_addr()?))?)?;
+        // A nonlocal source cannot reach the listener. A direct retry would
+        // leave a connection queued even if the request eventually timed out.
+        listener.set_nonblocking(true)?;
+        let error = api
+            .check_tun(Ipv4Addr::new(192, 0, 2, 1), "lo0")
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("SOCKS"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false)?;
+        let peer = std::thread::spawn(move || -> Result<()> {
+            let (mut stream, source) = listener.accept()?;
+            assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut lines = BufReader::new(&stream).lines();
+            assert_eq!(lines.next().unwrap()?, "GET /health HTTP/1.1");
+            for line in lines {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                assert!(!line.to_ascii_lowercase().contains("authorization:"));
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}")?;
+            Ok(())
+        });
+        api.check_tun(Ipv4Addr::LOCALHOST, "lo0")?;
+        peer.join().unwrap()
+    }
+
+    #[test]
     #[ignore = "requires a TCP socket on 127.0.0.1"]
     fn health_reaches_socks_with_remote_dns_and_no_authorization() {
         use std::io::{BufRead, BufReader, Write};
@@ -424,6 +489,7 @@ mod tests {
         let api = HttpTransport {
             origin: Url::parse("http://api.example.invalid/").unwrap(),
             client: http_client(None).unwrap(),
+            via_proxy: false,
         };
         let proxy = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();

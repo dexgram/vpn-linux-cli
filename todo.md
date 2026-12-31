@@ -31,11 +31,18 @@ macOS bundles](docs/native-cli.md) on native machines. Keep the
       including HTTP/2 traffic, rejected credentials and parent shutdown.
 - [x] Prepare [GitHub Actions](.github/workflows/native-cli.yml) to build
       Windows x64, macOS Apple Silicon and macOS Intel test bundles.
+- [x] Confirm a live foreground SOCKS5 connection on Windows.
+- [x] Make `connect` start the system tunnel by default with signed Wintun
+      on Windows x64 and kernel-assigned utun on macOS. Keep the local
+      proxy available through `connect --socks5`.
+- [x] Verify the TUN configuration offline, check the privilege and driver
+      preflight, and test the tunnel-bound health request and JSON v1 state.
 - [ ] Verify all three artifacts on native runners. Confirm each contains
-      the matching CLI, engine and licenses.
-- [ ] Run the [live checklist](docs/native-cli.md#what-to-verify) on both
-      systems with an active test subscription. Verify Ctrl+C, recovery,
-      device reuse and status from a second terminal.
+      the matching CLI, engine and licenses. Check the Windows DLL signature.
+- [ ] Run the [SOCKS5 checks](docs/native-cli.md#what-to-verify) on macOS.
+- [ ] Run [live system tunnel checks](docs/native-cli.md#system-tunnel) on
+      Windows x64, macOS Apple Silicon and macOS Intel. Confirm routing,
+      DNS, recovery, Ctrl+C, device reuse, status and cleanup after failure.
 - [x] Run the Linux regression suite and Debian package smoke tests.
 - [ ] Confirm the full NixOS package build before tagging a release.
       The native bundles remain experimental.

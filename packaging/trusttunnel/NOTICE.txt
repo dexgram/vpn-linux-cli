@@ -4,7 +4,15 @@ TrustTunnel Client 1.3.0
 https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0
 Licensed under the Apache License, Version 2.0. See TrustTunnel-LICENSE.txt.
 
-DexGram changes in 1.3.0-dexgram.1 add a bounded stdin configuration mode,
+DexGram changes in 1.3.0-dexgram.2 add a bounded stdin configuration mode,
 offline validation, state notifications and shutdown on pipe closure.
-The changes are in packaging/trusttunnel/dexgram-stdin.patch and
-packaging/trusttunnel/dexgram_stdin.h in the DexGram VPN source tree.
+The system tunnel mode checks privileges, reserves a machine-wide lock,
+restricts the configuration and reports interface and DNS setup separately
+from the gateway state. The modified files are trusttunnel_client.cpp and
+vpn/trusttunnel/client.h. See dexgram-stdin.patch, dexgram_stdin.h and
+dexgram_tun.h under packaging/trusttunnel in the DexGram VPN source tree.
+
+Windows x64 bundles also include the original, signed wintun.dll from
+Wintun 0.14.1, copyright WireGuard LLC. This separate binary is distributed
+under its own Prebuilt Binaries License. See Wintun-LICENSE.txt in the
+Windows bundle and https://www.wintun.net/ for the upstream distribution.

@@ -49,6 +49,23 @@ struct Endpoint<'a> {
 }
 
 impl Listener {
+    /// Route public traffic and use TrustTunnel's system DNS integration.
+    pub fn tun(device_name: &'static str) -> Self {
+        Self::Tun {
+            device_name,
+            included_routes: ["0.0.0.0/0", "2000::/3"],
+            excluded_routes: [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/3",
+            ],
+            change_system_dns: true,
+        }
+    }
+
     pub fn socks(port: u16) -> Self {
         Self::Socks {
             address: format!("127.0.0.1:{port}"),

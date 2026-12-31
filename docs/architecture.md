@@ -1,7 +1,8 @@
 # DexGram VPN architecture and roadmap
 
 **0.1.5 is in development.** The Linux CLI is independent. The
-[Windows and macOS CLIs](native-cli.md) add foreground SOCKS5 sessions.
+[Windows and macOS CLIs](native-cli.md) support foreground SOCKS5 and
+experimental system tunnel sessions.
 All three use the portable Rust core and a [versioned JSON contract](cli-json.md)
 for `list --json` and `status --json`.
 
@@ -115,17 +116,36 @@ The [Windows](../crates/dexgram-cli-windows/src/main.rs) and
 [macOS](../crates/dexgram-cli-macos/src/main.rs) executables choose their
 own state directories, interrupt handlers and child process options. Both
 use the [foreground supervisor](../crates/dexgram-cli-support/src/foreground).
-It reserves a loopback port and verifies that the bundled engine understands
-the private protocol before contacting the backend. A catalog request uses
-neither this engine nor a device ID.
+It verifies the engine's mode-specific greeting before contacting the
+backend. Catalog requests use neither the engine nor a device ID.
 
 The [engine patch](../packaging/trusttunnel/dexgram-stdin.patch) adds
 a length-prefixed TOML input and state events to TrustTunnel Client 1.3.0.
 The core closes its login session before the supervisor sends credentials.
-The engine uses the upstream SOCKS5 listener, HTTP/2 transport and
-certificate verification. A fresh proxied health request must succeed after
-every connection or recovery. Closing stdin requests shutdown. If necessary
-the parent terminates and reaps a stalled child before releasing the lock.
+Both listeners use the upstream HTTP/2 transport and certificate validation.
+
+- `check` and `connect --socks5` reserve a loopback port. A fresh, anonymous
+  `/health` request uses SOCKS5 with remote name resolution. Only a failed
+  initial gateway probe may select one eligible alternate.
+- `connect` defaults to TUN and accepts `--tun` explicitly. It uses the
+  bundled engine and the built-in API.
+  The [engine preflight](../packaging/trusttunnel/dexgram_tun.h) requires
+  elevated rights and holds a machine-wide lock through teardown. Windows
+  verifies and holds the [Wintun DLL](../crates/dexgram-cli-windows/src/wintun.rs)
+  open before launching the engine. On macOS only the engine runs under
+  `sudo -n`. The kernel selects an available utun number.
+- The engine accepts only the [managed TUN configuration](../packaging/trusttunnel/dexgram_stdin.h).
+  TrustTunnel configures the interface, excludes the gateway addresses,
+  installs routes and requests system DNS. Its gateway callback can precede
+  listener setup. The CLI waits for both events and then binds an anonymous
+  HTTPS health request to the tunnel IPv4 address, also binding the interface
+  by name on macOS. A recovery requires a fresh check. Setup and verification
+  errors stop the session. TUN has no automatic fallback or persistent
+  system kill switch.
+
+Closing stdin requests normal shutdown. The supervisor waits for the
+engine to release the network resources before clearing the session. It
+reports cleanup errors if the child stalls or exits unsuccessfully.
 
 The per-user session lock is held for the life of a check or connection.
 A second short lock serializes snapshot updates, queries and stop requests.

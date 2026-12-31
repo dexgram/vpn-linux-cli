@@ -6,14 +6,14 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use dexgram_cli_support::foreground::{self, Action, Platform};
+use dexgram_cli_support::foreground::{self, Action, Platform, TunDevice};
 
 #[derive(Parser)]
 #[command(
     name = "dexgram-vpn",
     bin_name = "dexgram-vpn",
     version,
-    about = "DexGram VPN for macOS · local SOCKS5 proxy",
+    about = "DexGram VPN for macOS · SOCKS5 and utun",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -28,8 +28,28 @@ const HOST: Platform = Platform {
     state_dir,
     engine_name: "trusttunnel_client",
     command,
+    tun,
     on_interrupt,
 };
+
+#[cfg(target_os = "macos")]
+fn tun(path: &Path) -> Result<(Command, TunDevice)> {
+    use anyhow::ensure;
+    ensure!(
+        !rustix::process::geteuid().is_root(),
+        "Run the CLI as your own user. Run sudo -v first to authorize the utun engine."
+    );
+    // Never let sudo read the account or the private configuration frame.
+    // The supervisor, status files and device ID stay with the invoking user.
+    let mut command = Command::new("/usr/bin/sudo");
+    command.args(["-n", "--"]).arg(path).current_dir("/");
+    Ok((command, TunDevice::Utun))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tun(_: &Path) -> Result<(Command, TunDevice)> {
+    anyhow::bail!("utun requires macOS.");
+}
 
 fn on_interrupt(stop: Arc<AtomicBool>) -> Result<()> {
     use signal_hook::consts::{SIGINT, SIGTERM};

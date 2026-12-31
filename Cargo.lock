@@ -260,6 +260,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "dexgram-cli-support",
+ "ring",
  "serde_json",
  "tempfile",
 ]

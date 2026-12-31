@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Exercise a native CLI against an isolated API and a test-only SOCKS5 peer."""
+"""Exercise the native CLIs and engine without changing host routes or DNS."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -106,7 +109,83 @@ def probe_engine(engine, config):
         assert b"WAIT" in events and b"CONNECTED" not in events
 
 
-def validate_engine(engine):
+def check_windows_bundle(cli, engine, elevated):
+    # An empty account stops the CLI after the engine handshake, before login.
+    # Check that the CLI can hold the verified file while the engine loads it.
+    env = os.environ.copy()
+    for key in ["DEXGRAM_BACKEND_URL", "DEXGRAM_PIN_PRIMARY", "DEXGRAM_PIN_BACKUP"]:
+        env.pop(key, None)
+
+    def reject(executable, diagnostic):
+        run = subprocess.run([executable, "connect", "CA", "--account-stdin"],
+                             input=b"", env=env, capture_output=True, timeout=20)
+        assert run.returncode == 1 and not run.stdout
+        assert diagnostic in run.stderr, run.stderr.decode(errors="replace")
+
+    reject(cli, b"16 digits" if elevated else b"administrator")
+    with tempfile.TemporaryDirectory() as tmp:
+        isolated = Path(tmp) / cli.name
+        shutil.copyfile(cli, isolated)
+        shutil.copyfile(engine, Path(tmp) / engine.name)
+        reject(isolated, b"Cannot open wintun.dll")
+        (Path(tmp) / "wintun.dll").write_bytes(b"invalid")
+        reject(isolated, b"Invalid wintun.dll")
+
+
+def validate_tun(cli, engine, socks):
+    # Never send a valid frame to the privileged runtime in CI. The offline
+    # validator uses the same parser and policy without opening an interface.
+    tun = socks.partition(b"[listener.socks]")[0] + b'''[listener.tun]
+device_name = ""
+included_routes = ["0.0.0.0/0", "2000::/3"]
+excluded_routes = ["0.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"]
+change_system_dns = true
+'''
+    wintun = tun.replace(b'device_name = ""', b'device_name = "DexGram VPN"')
+    expected = wintun if os.name == "nt" else tun
+    for data, valid in [
+        (tun, os.name != "nt"), (wintun, sys.platform != "darwin"),
+        (socks, False),
+        (expected.replace(b"skip_verification = false", b"skip_verification = true"), False),
+        (expected.replace(b"change_system_dns = true", b"change_system_dns = false"), False),
+        (expected.replace(b"killswitch_enabled = true", b"killswitch_enabled = false"), False),
+        (expected.replace(b"2000::/3", b"::/0"), False),
+        (expected.replace(b"10.0.0.0/8", b"10.0.0.0/7"), False),
+        (expected + b'use_existing = true\n', False),
+        (expected + b'bound_if = "external"\n', False),
+        (expected + b'netns = "outside"\n', False),
+        (b'ssl_session_cache_path = "fixture-private"\n' + expected, False),
+        (b'dns_upstreams = ["192.0.2.1:53"]\n' + expected, False),
+    ]:
+        run = subprocess.run([engine, "--dexgram-validate-tun"], input=frame(data),
+                             capture_output=True, timeout=15)
+        assert (run.returncode == 0) == valid
+        assert run.stdout.splitlines() == ([b"DGTT/1 TUN", b"ACCEPTED"] if valid else [b"DGTT/1 TUN"])
+        assert not any(value in run.stderr for value in PRIVATE)
+    for args in [["--dexgram-validate"], ["--dexgram-stdin"], ["--dexgram-validate-tun", "-s"]]:
+        run = subprocess.run([engine, *args], input=frame(expected), capture_output=True, timeout=15)
+        assert run.returncode != 0 and b"ACCEPTED" not in run.stdout
+        assert not any(value in run.stdout + run.stderr for value in PRIVATE)
+
+    # EOF immediately after preflight cannot start a listener or install a driver.
+    run = subprocess.run([engine, "--dexgram-tun"], input=b"", capture_output=True, timeout=15)
+    assert run.returncode != 0
+    if os.name == "nt":
+        dll = engine.with_name("wintun.dll")
+        assert hashlib.sha256(dll.read_bytes()).hexdigest() == (
+            "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce")
+        assert b"Prebuilt Binaries License" in engine.with_name("Wintun-LICENSE.txt").read_bytes()
+        assert run.stdout.splitlines() in ([b"DGTT/1 TUN"], [b"ADMIN"])
+        if cli.parent == engine.parent:
+            check_windows_bundle(cli, engine, run.stdout.splitlines() == [b"DGTT/1 TUN"])
+    elif sys.platform == "darwin":
+        assert not engine.with_name("wintun.dll").exists()
+        assert run.stdout.splitlines() == ([b"DGTT/1 TUN"] if os.geteuid() == 0 else [b"ADMIN"])
+    else:
+        assert run.stdout.splitlines() == [b"UNSUPPORTED"]
+
+
+def validate_engine(cli, engine):
     # The real build runs the upstream TOML parser without starting a tunnel.
     config = b'''loglevel = "info"
 vpn_mode = "general"
@@ -136,8 +215,9 @@ address = "127.0.0.1:1081"
         assert (run.returncode == 0) == valid
         assert run.stdout.splitlines() == ([b"DGTT/1", b"ACCEPTED"] if valid else [b"DGTT/1"])
         assert not any(value in run.stderr for value in PRIVATE)
+    validate_tun(cli, engine, config)
     probe_engine(engine, config)
-    print("Bundled TrustTunnel configuration, loopback TLS and shutdown passed.")
+    print("Bundled TrustTunnel SOCKS5 and TUN configuration, preflight, loopback TLS and shutdown passed.")
 
 
 def exercise(cli, fixture, api, home, engine=None):
@@ -206,6 +286,10 @@ def exercise(cli, fixture, api, home, engine=None):
         # A bundle must find its companion without an override. The empty
         # selection stops after handshake and catalog, before any tunnel.
         options = [] if cli.parent == engine.parent else ["--client", engine]
+        if not options:
+            run("connect", "CA", "--account-stdin", expected=1, diagnostic=b"built-in DexGram API")
+            run("connect", "CA", "--tun", "--account-stdin", expected=1, diagnostic=b"built-in DexGram API")
+            assert not api.calls and not list(home.rglob("device-id"))
         run("check", "FR", "--account-stdin", *options, expected=1)
         assert api.calls == ["/v1/auth/account-id", "/v1/vpn/servers", "/v1/auth/logout"]
         assert status() == DISCONNECTED
@@ -242,7 +326,7 @@ def exercise(cli, fixture, api, home, engine=None):
 
     api.catalog = [server("recovery.test")]
     port = free_port()
-    args = ["connect", "Québec", *tunnel, "--port", str(port)]
+    args = ["connect", "Québec", "--socks5", *tunnel, "--port", str(port)]
     with foreground(args) as proc:
         connected = wait_for("connected", proc)
         assert connected["version"] == 1 and connected["server"]["domain"] == "recovery.test"
@@ -263,7 +347,7 @@ def exercise(cli, fixture, api, home, engine=None):
     # Under a compatibility wrapper the subprocess is not the actual CLI.
     if os.name == "nt" or fixture.suffix != ".exe":
         port = free_port()
-        args = ["connect", "CA", *tunnel, "--port", str(port)]
+        args = ["connect", "CA", "--socks5", *tunnel, "--port", str(port)]
         with foreground(args) as proc:
             wait_for("connected", proc)
             with socket.create_connection(("127.0.0.1", port), timeout=3):
@@ -281,7 +365,7 @@ def exercise(cli, fixture, api, home, engine=None):
         else:
             raise AssertionError("Orphaned proxy after CLI exit")
     if os.name == "posix" and fixture.suffix != ".exe":
-        args = ["connect", "CA", *tunnel, "--port", str(free_port())]
+        args = ["connect", "CA", "--socks5", *tunnel, "--port", str(free_port())]
         with foreground(args) as proc:
             wait_for("connected", proc)
             proc.send_signal(signal.SIGINT)
@@ -306,7 +390,7 @@ def main():
     args = parser.parse_args()
     engine = args.engine.resolve() if args.engine else None
     if engine:
-        validate_engine(engine)
+        validate_engine(args.cli.resolve(), engine)
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(("127.0.0.1", 0), Api) as api:
         api.calls = []
         api.devices = set()

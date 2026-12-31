@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import urllib.request
+import zipfile
 
 EXTENSION = Path(__file__).resolve().parents[1] / "packaging" / "trusttunnel"
 CLIENT = (
@@ -26,16 +27,32 @@ DNS = (
     "https://codeload.github.com/AdguardTeam/DnsLibs/tar.gz/refs/tags/v2.11.0-alpha.2",
     "407d0f3d069121f3509bb9fb749dff114b62b6f7bb04f5a245169ddca7831b78",
 )
+WINTUN = (
+    "https://www.wintun.net/builds/wintun-0.14.1.zip",
+    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+)
 
 
-def extract(source, directory):
+def download(source):
     url, expected = source
     with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read(8 * 1024 * 1024)
     if hashlib.sha256(data).hexdigest() != expected:
         raise SystemExit(f"Unexpected SHA-256 for {url}")
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+    return io.BytesIO(data)
+
+
+def extract(source, directory):
+    with tarfile.open(fileobj=download(source), mode="r:gz") as archive:
         archive.extractall(directory, filter="data")
+
+
+def stage_wintun(directory):
+    # Keep the signed upstream binary byte-for-byte intact. The Windows CLI
+    # also checks the DLL digest before each privileged launch.
+    with zipfile.ZipFile(download(WINTUN)) as archive:
+        (directory / "wintun.dll").write_bytes(archive.read("wintun/bin/amd64/wintun.dll"))
+        (directory / "Wintun-LICENSE.txt").write_bytes(archive.read("wintun/LICENSE.txt"))
 
 
 def export_recipes(directory):
@@ -60,15 +77,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="New build directory")
     parser.add_argument("--export-recipes", action="store_true", help="Bootstrap a Conan 2 cache")
+    parser.add_argument("--wintun-amd64", action="store_true", help="Stage the Windows x64 driver and license")
     args = parser.parse_args()
     args.destination.mkdir(parents=True, exist_ok=False)
+    if args.wintun_amd64:
+        stage_wintun(args.destination)
     extract(CLIENT, args.destination)
     root = args.destination / "TrustTunnelClient-1.3.0"
 
     # Preinstall the matching Conan provider so CMake never fetches 'latest'.
     extract(PROVIDER, root / "conan")
     (root / "conan/conan_provider.cmake").rename(root / "cmake/conan_provider.cmake")
-    shutil.copyfile(EXTENSION / "dexgram_stdin.h", root / "trusttunnel/src/dexgram_stdin.h")
+    for header in ("dexgram_stdin.h", "dexgram_tun.h"):
+        shutil.copyfile(EXTENSION / header, root / "trusttunnel/src" / header)
     subprocess.run(
         ["patch", "-p1", "-t", "-F0", "-N"],
         input=(EXTENSION / "dexgram-stdin.patch").read_text(encoding="utf-8").encode(),
