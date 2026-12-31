@@ -194,6 +194,14 @@ impl Status {
         matches!(self.state, State::Connected { .. })
     }
 
+    pub const fn is_disconnected(&self) -> bool {
+        matches!(self.state, State::Disconnected)
+    }
+
+    pub const fn is_unavailable(&self) -> bool {
+        matches!(self.state, State::Unavailable { .. })
+    }
+
     pub const fn is_stopping(&self) -> bool {
         matches!(self.state, State::Stopping {})
     }
@@ -327,6 +335,27 @@ impl Status {
                 "Unexpected system tunnel settings in local status."
             );
         }
+        Ok(status)
+    }
+
+    /// Decode a service snapshot using the same TUN policy as the native CLI.
+    ///
+    /// # Errors
+    /// Rejects proxy state and unsupported DNS or kill switch claims.
+    #[cfg(feature = "foreground")]
+    pub fn decode_managed_tun(text: &str) -> Result<Self> {
+        let status = Self::decode_foreground(text)?;
+        ensure!(
+            !matches!(
+                status.state,
+                State::Verifying { .. }
+                    | State::Connected {
+                        connection: Connection::Socks5 { .. },
+                        ..
+                    }
+            ),
+            "The Windows service only supports system tunnels."
+        );
         Ok(status)
     }
 

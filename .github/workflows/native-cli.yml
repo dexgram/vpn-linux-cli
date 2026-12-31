@@ -82,7 +82,7 @@ jobs:
           cargo test --locked -p "dexgram-cli-$PLATFORM" -p dexgram-core -p dexgram-cli-support -- --include-ignored
           cargo build --locked --release -p "dexgram-cli-$PLATFORM"
           cargo build --locked -p dexgram-cli-support --features foreground --example trusttunnel-fixture
-          python tests/native.py "target/release/dexgram-vpn-$PLATFORM$EXE" "target/debug/examples/trusttunnel-fixture$EXE"
+          python tests/native.py "target/release/dexgram-vpn-$PLATFORM$EXE" "target/debug/examples/trusttunnel-fixture$EXE" --credentials
 
       - name: Prepare the pinned engine sources and Conan recipes
         shell: bash
@@ -155,11 +155,13 @@ jobs:
               }'
             done
           fi
+          python scripts/native-bundle.py "$BUNDLE" "$PLATFORM"
           "$BUNDLE/dexgram-vpn$EXE" --version
           version=$("$BUNDLE/trusttunnel_client$EXE" --version | tr -d '\r')
           echo "$version"
           [[ "$version" == "trusttunnel_client $TT_CLIENT_VERSION" ]]
           python tests/native.py "$BUNDLE/dexgram-vpn$EXE" "target/debug/examples/trusttunnel-fixture$EXE" --engine "$BUNDLE/trusttunnel_client$EXE"
+          python tests/native-cleanup.py "$BUNDLE" "target/debug/examples/trusttunnel-fixture$EXE"
           if [[ $PLATFORM == macos ]]; then
             tar -czf "$BUNDLE.tar.gz" "$BUNDLE"
           else

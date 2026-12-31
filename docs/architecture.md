@@ -2,7 +2,8 @@
 
 **0.1.5 is in development.** The Linux CLI is independent. The
 [Windows and macOS CLIs](native-cli.md) support foreground SOCKS5 and
-experimental system tunnel sessions.
+experimental system tunnel sessions. The optional Windows service can
+own the system tunnel after the invoking CLI exits.
 All three use the portable Rust core and a [versioned JSON contract](cli-json.md)
 for `list --json` and `status --json`.
 
@@ -115,9 +116,17 @@ firewall cleanup. Incomplete diagnostics cannot trigger a gateway retry.
 The [Windows](../crates/dexgram-cli-windows/src/main.rs) and
 [macOS](../crates/dexgram-cli-macos/src/main.rs) executables choose their
 own state directories, interrupt handlers and child process options. Both
-use the [foreground supervisor](../crates/dexgram-cli-support/src/foreground).
+use the [native supervisor](../crates/dexgram-cli-support/src/foreground).
 It verifies the engine's mode-specific greeting before contacting the
 backend. Catalog requests use neither the engine nor a device ID.
+
+The [native login commands](../crates/dexgram-cli-support/src/foreground/account.rs)
+verify an account and close the API session before saving the number.
+The host provides a local Windows Credential Manager entry or a macOS user
+Keychain entry. A custom API gets a separate entry using the same origin
+fingerprint as Linux. Only a missing entry allows a prompt, and JSON listings
+never prompt for a number. A private pipe takes priority over saved logins.
+Local `logout` deletes just the current origin's credential.
 
 The [engine patch](../packaging/trusttunnel/dexgram-stdin.patch) adds
 a length-prefixed TOML input and state events to TrustTunnel Client 1.3.0.
@@ -133,7 +142,9 @@ Both listeners use the upstream HTTP/2 transport and certificate validation.
   elevated rights and holds a machine-wide lock through teardown. Windows
   verifies and holds the [Wintun DLL](../crates/dexgram-cli-windows/src/wintun.rs)
   open before launching the engine. On macOS only the engine runs under
-  `sudo -n`. The kernel selects an available utun number.
+  `sudo -n`. The kernel selects an available utun number. The engine
+  checks the lock file's device and inode after acquiring the lock and
+  again before removing it during shutdown.
 - The engine accepts only the [managed TUN configuration](../packaging/trusttunnel/dexgram_stdin.h).
   TrustTunnel configures the interface, excludes the gateway addresses,
   installs routes and requests system DNS. Its gateway callback can precede
@@ -147,11 +158,56 @@ Closing stdin requests normal shutdown. The supervisor waits for the
 engine to release the network resources before clearing the session. It
 reports cleanup errors if the child stalls or exits unsuccessfully.
 
-The per-user session lock is held for the life of a check or connection.
+The per-user session lock is held for the life of a foreground check or connection.
 A second short lock serializes snapshot updates, queries and stop requests.
 Readers check ownership before interpreting a snapshot. A stop request
 wins over a later status update. An abandoned file cannot establish that a
 VPN is connected. See [storage and testing](native-cli.md#engine-and-local-state).
+
+### Windows service
+
+The [Windows CLI](../crates/dexgram-cli-windows/src/service) also implements
+the `DexGramVPN` service entry point. Installation copies the distribution
+to a fresh Program Files directory. The Service Control Manager launches
+the installed executable as LocalSystem. The service starts idle at boot.
+It accepts a single Wintun connection. The CLI continues to own the
+personal login, installation ID and foreground SOCKS5 operations.
+
+The service creates a [local named pipe](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+with an explicit access list for the service and the installing user's SID.
+The first pipe instance requests [exclusive creation](https://learn.microsoft.com/en-us/windows/desktop/api/winbase/nf-winbase-createnamedpipea).
+Before reporting readiness, the service opens the local channel anonymously
+and verifies that both ends of this connection belong to its own process.
+The client disables impersonation and checks the pipe server's process ID
+against the running service before sending a request. The channel accepts
+bounded messages for status, disconnect and connect. A connect request
+supplies validated selection fields, the IPv4 preference and a separate
+16-digit account message. No caller path, API origin, TOML or executable
+is accepted. The service uses the built-in HTTPS transport and requests the
+personal installation ID only after matching the catalog.
+
+One worker owns the engine. The control loop remains available for status
+and stop while the worker waits on the network. The CLI acknowledges the
+verified connection before the service keeps the tunnel independently.
+The worker publishes recovery and verification through the same JSON v1
+snapshot as the foreground clients. Service stop and shutdown signal the
+worker and wait for engine cleanup. The service does not yet enforce a
+Windows firewall kill switch.
+
+### Native removal
+
+The [native uninstaller](../crates/dexgram-cli-support/src/foreground/uninstall.rs)
+stops the session before removing the current user's credentials, device
+ID and state. A separate account lock serializes changes to saved logins.
+An empty file indexes each custom API by its origin hash so the CLI can
+remove its own credentials without enumerating the user's keychain.
+
+The [bundle inventory](../scripts/native-bundle.py) contains SHA-256 hashes
+of the packaged files. The CLI accepts only a fixed set of filenames for
+its platform and keeps modified files. The inventory cannot establish the
+identity of the publisher. On Windows, service removal and full removal
+are separate operations. Only full removal clears the user's data.
+See the [uninstall guide](native-cli.md#uninstall) for the exact scope.
 
 ## Work completed
 
@@ -219,8 +275,9 @@ Rust 1.88 migration and Linux JSON v1 are complete. The current milestone
 is to test the [standalone native bundles](native-cli.md) on Windows and
 both Mac architectures.
 
-Next, build the optional Linux Iced GUI, evaluate shared components, then
-add the Windows service and macOS system integration. Align the public
+Verify the Windows service and native removal on live machines. Then build
+the optional Linux Iced GUI, evaluate shared components and plan the Windows
+firewall integration and macOS privileged helper. Align the public
 commands across platforms while keeping separate entry points and native
 lifecycle management.
 

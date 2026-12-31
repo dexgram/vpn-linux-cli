@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 # Only the Windows and macOS CLIs supervise the framed TrustTunnel process.
-foreground = ["dep:fs2", "dep:rustix", "dep:tempfile", "dep:uuid"]
+foreground = ["dep:fs2", "dep:keyring-core", "dep:rustix", "dep:tempfile", "dep:uuid"]
 
 [dependencies]
 fs2 = { version = "0.4", optional = true }
@@ -18,8 +18,10 @@ uuid = { version = "1", features = ["v4"], optional = true }
 anyhow.workspace = true
 clap.workspace = true
 dexgram-core.workspace = true
+keyring-core = { workspace = true, optional = true }
 reqwest.workspace = true
-rpassword = "7.2"
+ring = "0.17"
+rpassword = "7.5.5"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

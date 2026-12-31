@@ -26,7 +26,6 @@ clap.workspace = true
 dexgram-core.workspace = true
 dexgram-cli-support.workspace = true
 reqwest.workspace = true
-ring = "0.17"
 rustix = { version = "0.38.37", features = ["event", "fs", "process", "net", "mount"] }
 serde.workspace = true
 serde_json.workspace = true

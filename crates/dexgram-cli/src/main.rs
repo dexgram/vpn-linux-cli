@@ -15,12 +15,11 @@ use std::sync::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
 use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
 use cli::{Action, Cli, diagnostic, output};
-use dexgram_cli_support::write_catalog;
+use dexgram_cli_support::{parse_cli, write_catalog};
 use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
     Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ServiceConfig, Storage,
@@ -655,7 +654,7 @@ fn connect(
 }
 
 fn main() -> ExitCode {
-    let args = Cli::parse();
+    let args: Cli = parse_cli();
     let service = matches!(args.action, Action::Service { .. });
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,

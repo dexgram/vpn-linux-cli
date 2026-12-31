@@ -18,9 +18,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ACCOUNT = b"0123456789012345\n"
+REJECTED = b"1111222233334444\n"
 TOKEN = "fixture.session"
 PASSWORD = 'fixture-"password\\é'
-PRIVATE = (ACCOUNT.strip(), TOKEN.encode(), b"fixture-private", b"fixture-user", b"password", b"192.0.2.")
+PRIVATE = (ACCOUNT.strip(), REJECTED.strip(), TOKEN.encode(), b"fixture-private", b"fixture-user", b"password", b"192.0.2.")
 DISCONNECTED = {"version": 1, "state": "disconnected"}
 
 
@@ -45,12 +46,20 @@ class Api(BaseHTTPRequestHandler):
         bearer = self.headers.get("Authorization")
         self.server.calls.append(self.path)
         if self.path == "/v1/auth/account-id":
-            assert data == {"accountId": ACCOUNT.decode().strip()} and not bearer
+            assert self.command == "POST" and not bearer
+            if data == {"accountId": REJECTED.decode().strip()}:
+                self.send_error(401, "fixture-private")
+                return
+            assert data == {"accountId": ACCOUNT.decode().strip()}
             reply = {"token": TOKEN}
         else:
             assert bearer == f"Bearer {TOKEN}"
             if self.path == "/v1/vpn/servers":
                 assert self.command == "GET" and data is None
+                if pause := getattr(self.server, "pause_catalog", None):
+                    received, resume = pause
+                    received.set()
+                    assert resume.wait(15), "Catalog response never released"
                 reply = {"servers": self.server.catalog}
             elif self.path == "/v1/vpn/token":
                 fingerprint = uuid.UUID(data["deviceFingerprint"])
@@ -220,7 +229,7 @@ address = "127.0.0.1:1081"
     print("Bundled TrustTunnel SOCKS5 and TUN configuration, preflight, loopback TLS and shutdown passed.")
 
 
-def exercise(cli, fixture, api, home, engine=None):
+def exercise(cli, fixture, api, home, engine=None, credentials=False):
     env = os.environ.copy()
     env.update(HOME=str(home), LOCALAPPDATA=str(home), NO_PROXY="*",
                DEXGRAM_BACKEND_URL=f"http://127.0.0.1:{api.server_port}")
@@ -232,8 +241,10 @@ def exercise(cli, fixture, api, home, engine=None):
         assert code == expected, (args, code, stderr.decode(errors="replace"))
         return stdout
 
-    def run(*args, expected=0, diagnostic=None):
-        proc = subprocess.run([cli, *args], env=env, input=ACCOUNT, capture_output=True, timeout=30)
+    def run(*args, expected=0, diagnostic=None, account=None, environment=env):
+        if account is None:
+            account = ACCOUNT if "--account-stdin" in args else b""
+        proc = subprocess.run([cli, *args], env=environment, input=account, capture_output=True, timeout=30)
         output = verify(args, proc.returncode, proc.stdout, proc.stderr, expected)
         if diagnostic:
             assert diagnostic in proc.stderr, (args, proc.stderr.decode(errors="replace"))
@@ -262,7 +273,8 @@ def exercise(cli, fixture, api, home, engine=None):
         with subprocess.Popen([cli, *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as proc:
             try:
-                proc.stdin.write(ACCOUNT)
+                if "--account-stdin" in args:
+                    proc.stdin.write(ACCOUNT)
                 proc.stdin.close()
                 proc.stdin = None
                 yield proc
@@ -273,6 +285,32 @@ def exercise(cli, fixture, api, home, engine=None):
 
     assert status() == DISCONNECTED
     api.catalog = [server("one.test")]
+    if credentials:
+        # A separate credential for this ephemeral origin keeps the user's
+        # production account out of the test. Never replace an existing entry.
+        assert not run("list", "--json", expected=1, diagnostic=b"No personal account saved")
+        try:
+            run("login", "--account-stdin", account=b"0123-4567 8901-2345\r\n")
+            assert api.calls == ["/v1/auth/account-id", "/v1/auth/logout"]
+            api.calls.clear()
+            run("login", "--account-stdin", account=REJECTED, expected=1, diagnostic=b"401")
+            assert not run("list", "--json", "--account-stdin", account=REJECTED,
+                           expected=1, diagnostic=b"401")
+            assert api.calls == ["/v1/auth/account-id"] * 2
+            api.calls.clear()
+            other = dict(env, DEXGRAM_BACKEND_URL=f"http://127.0.0.1:{free_port()}")
+            assert not run("list", "--json", expected=1, diagnostic=b"No personal account saved",
+                           environment=other)
+            saved = run("servers", "CA", "--json", diagnostic=b"Using the saved")
+            assert json.loads(saved)["servers"][0]["domain"] == "one.test"
+            assert api.calls == ["/v1/auth/account-id", "/v1/vpn/servers", "/v1/auth/logout"]
+            assert not api.devices and not list(home.rglob("device-id"))
+            api.calls.clear()
+        finally:
+            run("logout")
+        assert b"No saved account" in run("logout")
+        assert not run("list", "--json", expected=1, diagnostic=b"No personal account saved")
+        assert not api.calls
     catalog = json.loads(run("servers", "ca", "--city", "Québec", "--account-stdin", "--json"))
     assert catalog == {"version": 1, "servers": [
         dict(country="CA", city="Québec", domain="one.test", loadRate=1, premiumOnly=False)]}
@@ -303,6 +341,28 @@ def exercise(cli, fixture, api, home, engine=None):
         busy.listen()
         run("check", "CA", *tunnel, "--port", str(busy.getsockname()[1]), expected=1)
     assert not api.calls, "A busy port must fail before login"
+
+    # Hold the session in a request so the owner cannot exit or rewrite
+    # its snapshot between the damaged read and the stop request.
+    received, resume = threading.Event(), threading.Event()
+    api.pause_catalog = (received, resume)
+    args = ["connect", "CA", "--socks5", *tunnel, "--port", str(free_port())]
+    with foreground(args) as proc:
+        try:
+            assert received.wait(10), "Missing catalog request"
+            snapshot, = home.rglob("status.json")
+            snapshot.write_bytes(b'{"version":1,"state":')
+            assert json.loads(run("status", "--json", expected=1))["state"] == "unavailable"
+            assert b"Disconnecting." in run("disconnect")
+            assert status()["state"] == "stopping"
+        finally:
+            resume.set()
+            del api.pause_catalog
+        stdout, stderr = proc.communicate(timeout=10)
+        verify(args, proc.returncode, stdout, stderr, 1)
+        assert b"Connection cancelled" in stderr
+    assert api.calls == ["/v1/auth/account-id", "/v1/vpn/servers", "/v1/auth/logout"]
+    assert status() == DISCONNECTED and not api.devices and not list(home.rglob("device-id"))
 
     # A terminal event can arrive during /health or while closing the pipe.
     # The cause must survive both a successful and a failed HTTP response.
@@ -342,6 +402,7 @@ def exercise(cli, fixture, api, home, engine=None):
         stdout, stderr = proc.communicate(timeout=10)
         verify(args, proc.returncode, stdout, stderr, 0)
         assert stderr.count(b"Verifying traffic") == 2
+        assert stderr.count(b"Ctrl+C") == 1 and b"second terminal" in stderr
     assert status() == DISCONNECTED
     api.catalog = [server("one.test")]
     # Under a compatibility wrapper the subprocess is not the actual CLI.
@@ -374,6 +435,29 @@ def exercise(cli, fixture, api, home, engine=None):
         assert status() == DISCONNECTED
     assert len(api.devices) == 1
     assert len(list(home.rglob("device-id"))) == 1
+    if credentials:
+        device = next(home.rglob("device-id"))
+        original = device.read_bytes()
+        try:
+            run("login", "--account-stdin")
+            run("check", "CA", "--client", fixture, diagnostic=b"Using the saved")
+            args = ["connect", "CA", "--socks5", "--client", fixture, "--port", str(free_port())]
+            with foreground(args) as proc:
+                wait_for("connected", proc)
+                api.calls.clear()
+                assert b"Saved account removed" in run("logout")
+                assert status()["state"] == "connected"
+                assert not run("list", "--json", expected=1, diagnostic=b"No personal account saved")
+                run("disconnect")
+                stdout, stderr = proc.communicate(timeout=10)
+                verify(args, proc.returncode, stdout, stderr, 0)
+                assert b"Using the saved" in stderr
+                assert not api.calls
+        finally:
+            run("logout")
+        assert device.read_bytes() == original and len(api.devices) == 1
+        assert status() == DISCONNECTED
+        print("Native login, per-origin storage, account reuse and offline logout passed.")
     for path in home.rglob("*"):
         if path.is_file():
             assert not any(value in path.read_bytes() for value in PRIVATE)
@@ -387,6 +471,8 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--engine", type=Path)
+    parser.add_argument("--credentials", action="store_true",
+                        help="Exercise the native credential store with a temporary loopback login")
     args = parser.parse_args()
     engine = args.engine.resolve() if args.engine else None
     if engine:
@@ -397,7 +483,8 @@ def main():
         thread = threading.Thread(target=api.serve_forever)
         thread.start()
         try:
-            exercise(args.cli.resolve(), args.fixture.resolve(), api, Path(home).resolve(), engine)
+            exercise(args.cli.resolve(), args.fixture.resolve(), api, Path(home).resolve(), engine,
+                     args.credentials)
         finally:
             api.shutdown()
             thread.join()

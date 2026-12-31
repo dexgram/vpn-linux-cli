@@ -9,8 +9,23 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use dexgram_core::{Request, Transport, check_health};
 use reqwest::{Proxy, Url, blocking::Client, redirect::Policy};
+use ring::digest::{SHA256, digest};
 
 pub const DEFAULT_ORIGIN: &str = "https://prod-internalapi.dexgram.app";
+
+/// Bind stored accounts to the canonical API origin without storing its URL.
+/// A missing ID always means the built-in API, even with environment overrides.
+#[must_use]
+pub fn api_id(origin: &str) -> Option<String> {
+    use std::fmt::Write;
+    (origin != DEFAULT_ORIGIN).then(|| {
+        let mut id = String::with_capacity(64);
+        for byte in digest(&SHA256, origin.as_bytes()).as_ref() {
+            write!(id, "{byte:02x}").expect("writing to a String is infallible");
+        }
+        id
+    })
+}
 
 #[derive(Clone)]
 pub struct HttpTransport {

@@ -1,5 +1,5 @@
 //! Per-user lifetime lock, bounded status and installation identity.
-//! Only the process holding the lifetime lock can provision a new device.
+//! Provisioning requires a foreground lock or a service reservation.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use crate::status::{MAX_REPLY_BYTES, Status};
 const INSTANCE: &str = "session.lock";
 const SNAPSHOT: &str = "status.json";
 const DEVICE: &str = "device-id";
+const LOGINS: &str = "accounts.lock";
 
 fn check_entry(meta: &fs::Metadata, directory: bool) -> Result<()> {
     ensure!(
@@ -82,14 +83,18 @@ fn open(path: &Path, create: bool) -> Result<File> {
     Ok(file)
 }
 
-fn try_lock(file: &File) -> Result<bool> {
-    match FileExt::try_lock_exclusive(file) {
+fn lock_acquired(result: io::Result<()>) -> Result<bool> {
+    match result {
         Ok(()) => Ok(true),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
             Ok(false)
         }
         Err(error) => Err(error).context("Cannot lock DexGram VPN state."),
     }
+}
+
+fn try_lock(file: &File) -> Result<bool> {
+    lock_acquired(FileExt::try_lock_exclusive(file))
 }
 
 // Serialize startup, status queries and stop requests. The lifetime lock
@@ -129,7 +134,9 @@ pub(super) fn query(dir: &Path, stop: bool) -> Result<Status> {
     }
     let snapshot = snapshot_file(dir)?;
     let instance = open(&dir.join(INSTANCE), true)?;
-    if try_lock(&instance)? {
+    // Only an exclusive holder is a foreground session. A shared holder
+    // preparing the service's device ID must not intercept its stop request.
+    if lock_acquired(FileExt::try_lock_shared(&instance))? {
         // A crash can leave a well-formed snapshot behind. Never trust it.
         snapshot.set_len(0)?;
         return Ok(Status::disconnected());
@@ -141,32 +148,157 @@ pub(super) fn query(dir: &Path, stop: bool) -> Result<Status> {
     read_status(&snapshot)
 }
 
+fn prepare_dir(dir: &Path) -> Result<()> {
+    if !inspect(dir, true)? {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .context("Cannot create the DexGram VPN state directory.")?;
+        check_entry(&dir.symlink_metadata()?, true)?;
+    }
+    Ok(())
+}
+
+pub(super) fn change_login<T>(dir: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    prepare_dir(dir)?;
+    let file = open(&dir.join(LOGINS), true)?;
+    ensure!(try_lock(&file)?, "Another account change is in progress.");
+    change()
+}
+
+// The native stores have no shared, scoped enumeration API. Index only
+// custom API hashes with empty files. The account stays in the OS vault.
+const ORIGIN: &str = "login-";
+
+pub(super) fn index_origin(dir: &Path, id: &str) -> Result<()> {
+    ensure!(
+        super::uninstall::hash_string(id),
+        "Invalid API fingerprint."
+    );
+    let path = dir.join(format!("{ORIGIN}{id}"));
+    let marker = open(&path, true)?;
+    ensure!(
+        marker.metadata()?.len() == 0,
+        "Move the modified login marker {} aside before saving this account.",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(super) fn remove_origin(dir: &Path, id: &str) -> Result<()> {
+    ensure!(
+        super::uninstall::hash_string(id),
+        "Invalid API fingerprint."
+    );
+    let marker = dir.join(format!("{ORIGIN}{id}"));
+    if inspect(&marker, false)? {
+        if marker.metadata()?.len() != 0 {
+            crate::diagnostic(format_args!(
+                "Kept modified login marker {}.",
+                marker.display()
+            ));
+            return Ok(());
+        }
+        fs::remove_file(marker)?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_origins(dir: &Path, forget: impl Fn(&str) -> Result<()>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|name| name.strip_prefix(ORIGIN))
+            && super::uninstall::hash_string(id)
+            && inspect(&entry.path(), false)?
+        {
+            // The name identifies the vault entry even if the file was edited.
+            forget(id)?;
+            remove_origin(dir, id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask the live owner to stop before removing any state. Only the known
+/// private files are ours. Never recurse into an application data directory.
+pub(super) fn uninstall(dir: &Path, forget: impl FnOnce() -> Result<()>) -> Result<()> {
+    prepare_dir(dir)?;
+    let logins = open(&dir.join(LOGINS), true)?;
+    ensure!(try_lock(&logins)?, "Another account change is in progress.");
+    let device = dir.join(DEVICE);
+    inspect(&device, false)?;
+    // Login, catalog, token, logout and the bounded engine shutdown can all
+    // still be pending when a foreground connection is cancelled.
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let (snapshot, instance) = loop {
+        let snapshot = snapshot_file(dir)?;
+        let instance = open(&dir.join(INSTANCE), true)?;
+        if try_lock(&instance)? {
+            break (snapshot, instance);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "The VPN is still stopping. Retry --uninstall once it has stopped."
+        );
+        write_status(&snapshot, Status::stopping())?;
+        drop(snapshot);
+        thread::sleep(Duration::from_millis(150));
+    };
+    forget()?;
+    for name in [DEVICE, SNAPSHOT, INSTANCE, LOGINS] {
+        let path = dir.join(name);
+        if inspect(&path, false)? {
+            fs::remove_file(path).with_context(|| format!("Cannot remove {name}."))?;
+        }
+    }
+    drop((snapshot, instance, logins));
+    super::uninstall::remove_empty_dir(dir)
+}
+
 pub(super) struct SessionLock {
     dir: PathBuf,
     _instance: File,
 }
 
 impl SessionLock {
-    pub(super) fn acquire(dir: PathBuf) -> Result<Self> {
-        if !inspect(&dir, true)? {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(&dir)
-                .context("Cannot create the DexGram VPN state directory.")?;
-            check_entry(&dir.symlink_metadata()?, true)?;
-        }
+    /// The service serializes workers. Exclude foreground starts and removal
+    /// until the ID request completes, leaving status and stop to the service.
+    pub(super) fn for_service(dir: PathBuf) -> Result<Self> {
+        prepare_dir(&dir)?;
+        let instance = open(&dir.join(INSTANCE), true)?;
+        ensure!(
+            lock_acquired(FileExt::try_lock_shared(&instance))?,
+            "A foreground session is running. Use status or disconnect first."
+        );
+        Ok(Self {
+            dir,
+            _instance: instance,
+        })
+    }
+
+    pub(super) fn acquire(
+        dir: PathBuf,
+        check_service_idle: Option<fn() -> Result<()>>,
+    ) -> Result<Self> {
+        prepare_dir(&dir)?;
         let snapshot = snapshot_file(&dir)?;
         let instance = open(&dir.join(INSTANCE), true)?;
         ensure!(
             try_lock(&instance)?,
             "Another DexGram VPN session is running. Use status or disconnect."
         );
+        // The service could have connected while the user was at the account
+        // prompt. Recheck under the lock before publishing a foreground owner.
+        if let Some(check_idle) = check_service_idle {
+            check_idle()?;
+        }
         write_status(&snapshot, Status::default())?;
         Ok(Self {
             dir,
@@ -218,20 +350,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uninstall_waits_for_the_owner_and_keeps_unrelated_files() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        let session = SessionLock::acquire(dir.clone(), None)?;
+        session.device()?;
+        let id = "a".repeat(64);
+        change_login(&dir, || index_origin(&dir, &id))?;
+        fs::write(dir.join("login-not-an-id"), b"user")?;
+        let owner = thread::spawn(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !session.stopping()? {
+                ensure!(Instant::now() < deadline, "Missing stop request.");
+                thread::sleep(Duration::from_millis(5));
+            }
+            session.release()
+        });
+        let removed = std::cell::Cell::new(0);
+        uninstall(&dir, || {
+            remove_origins(&dir, |key| {
+                assert_eq!(key, id);
+                removed.set(removed.get() + 1);
+                Ok(())
+            })
+        })?;
+        owner.join().unwrap()?;
+        assert_eq!(removed.get(), 1);
+        assert_eq!(fs::read(dir.join("login-not-an-id"))?, b"user");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_forgets_the_login_but_preserves_an_edited_marker() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        let id = "b".repeat(64);
+        change_login(&dir, || index_origin(&dir, &id))?;
+        let marker = dir.join(format!("login-{id}"));
+        fs::write(&marker, b"edited")?;
+        assert!(index_origin(&dir, &id).is_err());
+        let forgotten = std::cell::Cell::new(false);
+        uninstall(&dir, || {
+            remove_origins(&dir, |key| {
+                assert_eq!(key, id);
+                forgotten.set(true);
+                Ok(())
+            })
+        })?;
+        assert!(forgotten.get());
+        assert_eq!(fs::read(marker)?, b"edited");
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_locked_vault_preserves_the_device_and_origin_for_retry() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        let id = "f".repeat(64);
+        let session = SessionLock::acquire(dir.clone(), None)?;
+        let device = session.device()?;
+        session.release()?;
+        change_login(&dir, || index_origin(&dir, &id))?;
+        let failed = uninstall(&dir, || remove_origins(&dir, |_| bail!("Locked")));
+        assert!(failed.is_err());
+        assert!(dir.join(format!("login-{id}")).is_file());
+        let session = SessionLock::acquire(dir.clone(), None)?;
+        assert_eq!(device.as_str(), session.device()?.as_str());
+        session.release()?;
+        uninstall(&dir, || remove_origins(&dir, |_| Ok(())))?;
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_started_during_the_prompt_prevents_foreground_publication() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("private");
+        let result = SessionLock::acquire(dir.clone(), Some(|| bail!("Service busy.")));
+        let error = result.err().context("Unexpected foreground session.")?;
+        assert_eq!(error.to_string(), "Service busy.");
+        assert!(fs::read(dir.join(SNAPSHOT))?.is_empty());
+        assert!(!dir.join(DEVICE).exists());
+        SessionLock::acquire(dir, None)?.release()
+    }
+
+    #[test]
+    fn service_device_access_excludes_foreground_without_claiming_its_status() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("private");
+        let service = SessionLock::for_service(dir.clone())?;
+        assert!(SessionLock::acquire(dir.clone(), None).is_err());
+        assert!(query(&dir, false)?.is_disconnected());
+        assert!(query(&dir, true)?.is_disconnected());
+        assert!(fs::read(dir.join(SNAPSHOT))?.is_empty());
+        assert!(!dir.join(DEVICE).exists());
+        let device = service.device()?;
+        drop(service);
+        let foreground = SessionLock::acquire(dir.clone(), None)?;
+        assert!(SessionLock::for_service(dir.clone()).is_err());
+        assert_eq!(foreground.device()?.as_str(), device.as_str());
+        assert!(query(&dir, true)?.is_stopping());
+        foreground.release()
+    }
+
+    #[test]
     fn only_a_live_owner_can_publish_and_a_stop_request_wins() -> Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path().join("DexGram VPN");
         assert_eq!(query(&dir, false)?.render(), "Disconnected.");
         assert!(!dir.exists());
-        let session = SessionLock::acquire(dir.clone())?;
-        assert!(SessionLock::acquire(dir.clone()).is_err());
+        let session = SessionLock::acquire(dir.clone(), None)?;
+        assert!(SessionLock::acquire(dir.clone(), None).is_err());
         assert_eq!(query(&dir, false)?.render(), "Connecting.");
         assert!(query(&dir, true)?.is_stopping());
         assert!(!session.publish(Status::default())?);
         assert!(session.stopping()?);
         drop(session);
         assert_eq!(query(&dir, false)?.render(), "Disconnected.");
-        let next = SessionLock::acquire(dir.clone())?;
+        let next = SessionLock::acquire(dir.clone(), None)?;
         assert!(!next.stopping()?);
         next.release()?;
         assert!(fs::read(dir.join(SNAPSHOT))?.is_empty());
@@ -242,7 +480,7 @@ mod tests {
     fn a_verified_foreground_tun_has_no_proxy_port_or_persistent_kill_switch() -> Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path().join("private");
-        let session = SessionLock::acquire(dir.clone())?;
+        let session = SessionLock::acquire(dir.clone(), None)?;
         let mut status = Status::decode(
             r#"{"version":1,"state":"connecting","server":{"country":"CA","city":"Québec","domain":"ca.test"}}"#,
         )?;
@@ -278,7 +516,7 @@ mod tests {
     fn malformed_or_unsupported_snapshots_are_unknown_while_the_owner_is_alive() -> Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path().join("private");
-        let session = SessionLock::acquire(dir.clone())?;
+        let session = SessionLock::acquire(dir.clone(), None)?;
         let invalid_mode = r#"{"version":1,"state":"connected","server":{"country":"CA","city":"Québec","domain":"ca.test"},"connection":{"mode":"tun","killSwitch":true,"dns":"default","dnsWarning":false,"lanDnsOnly":false}}"#;
         for invalid in [
             invalid_mode,
@@ -305,11 +543,11 @@ mod tests {
     fn only_device_provisioning_creates_an_id_and_corruption_never_replaces_it() -> Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path().join("private");
-        let first = SessionLock::acquire(dir.clone())?;
+        let first = SessionLock::acquire(dir.clone(), None)?;
         assert!(!dir.join(DEVICE).exists());
         let id = first.device()?;
         first.release()?;
-        let second = SessionLock::acquire(dir.clone())?;
+        let second = SessionLock::acquire(dir.clone(), None)?;
         assert_eq!(id.as_str(), second.device()?.as_str());
         fs::write(dir.join(DEVICE), "private-broken-value")?;
         let error = second.device().err().context("Regenerated an invalid ID")?;
@@ -327,7 +565,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let home = tempfile::tempdir()?;
         let dir = home.path().join("private");
-        let session = SessionLock::acquire(dir.clone())?;
+        let session = SessionLock::acquire(dir.clone(), None)?;
         symlink(dir.join(SNAPSHOT), dir.join(DEVICE))?;
         assert!(session.device().is_err());
         session.release()?;

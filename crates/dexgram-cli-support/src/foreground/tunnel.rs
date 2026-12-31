@@ -1,19 +1,20 @@
-//! Supervise one foreground TrustTunnel session and its anonymous health checks.
+//! Supervise one TrustTunnel session and its anonymous health checks.
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use dexgram_core::{Access, Selection, Session};
+use dexgram_core::{Access, Account, DeviceFingerprint, Selection, ServerFilter, Session};
 
+use super::account::{self, Prompt};
 use super::engine::{Engine, Event, Protocol, TunInterface, stopped};
 use super::state::SessionLock;
 use super::{Platform, TunDevice, Tunnel, api, warn, with_cleanup};
 use crate::http::HttpTransport;
 use crate::status::{Dns, Status};
 use crate::trusttunnel::{self, Listener, LogLevel};
-use crate::{account_id, diagnostic, output};
+use crate::{diagnostic, output};
 
 const POLL: Duration = Duration::from_millis(150);
 const STARTUP: Duration = Duration::from_secs(40);
@@ -106,22 +107,23 @@ impl Tunnel {
         mode: Mode,
     ) -> Result<()> {
         let filter = selection.filter()?;
+        if let Some(check_idle) = host.check_service_idle {
+            check_idle()?;
+        }
         let api = api()?;
         let client = host.engine(self.client, mode)?;
         let dir = (host.state_dir)()?;
+        let resolve_account = || account::resolve(host, &api, from_stdin, Prompt::IfMissing);
         let (link, guard, engine, account) = match mode {
             Mode::Tun => {
-                ensure!(
-                    api.is_default_origin(),
-                    "System tunnels require the built-in DexGram API. Unset DEXGRAM_BACKEND_URL."
-                );
+                super::require_builtin(&api)?;
                 diagnostic(
                     "TUN mode will change system routes and DNS. Use --socks5 for a local proxy.",
                 );
                 // Confirm privileges and driver availability before prompting.
                 let (command, device) = (host.tun)(&client)?;
                 let engine = Engine::start(command, Protocol::Tun)?;
-                (Link::Tun(device), None, engine, account_id(from_stdin)?)
+                (Link::Tun(device), None, engine, resolve_account()?)
             }
             Mode::Check | Mode::Socks => {
                 let default_port = if mode == Mode::Check { 0 } else { 1080 };
@@ -132,35 +134,26 @@ impl Tunnel {
                 } else {
                     Link::Proxy(port)
                 };
-                let account = account_id(from_stdin)?;
+                let account = resolve_account()?;
                 let engine = Engine::start((host.command)(&client), Protocol::Socks)?;
                 (link, Some(guard), engine, account)
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
         (host.on_interrupt)(Arc::clone(&stop)).context("Cannot install the shutdown handler.")?;
-        let session = SessionLock::acquire(dir)?;
-        let supervisor = Supervisor {
+        let mut foreground = Foreground {
+            session: SessionLock::acquire(dir, host.check_service_idle)?,
+            stop,
+            instructions_shown: false,
+        };
+        let mut supervisor = Supervisor {
             link,
             api,
-            session,
-            stop,
+            control: &mut foreground,
             ipv4_only: self.ipv4_only,
         };
         let result = (|| {
-            let retry = engine.run(|engine| {
-                ensure!(!supervisor.stopping()?, "Connection cancelled.");
-                // A user may have left the account prompt open for a long time.
-                engine.ensure_running()?;
-                let login = Session::login(&supervisor.api, &account, &warn)?;
-                drop(account);
-                let (_, access) = login.provision_for(&filter, || {
-                    ensure!(!supervisor.stopping()?, "Connection cancelled.");
-                    engine.ensure_running()?;
-                    supervisor.session.device()
-                })?;
-                supervisor.attempt(engine, guard, access)
-            })?;
+            let retry = supervisor.start(engine, guard, account, &filter)?;
             if let Some(alternate) = retry {
                 let port = supervisor
                     .link
@@ -176,7 +169,7 @@ impl Tunnel {
             }
             Ok(())
         })();
-        with_cleanup(result, supervisor.session.release())?;
+        with_cleanup(result, foreground.session.release())?;
         match mode {
             Mode::Check => {
                 output("Traffic verified through TrustTunnel. The test proxy has stopped.")
@@ -186,32 +179,131 @@ impl Tunnel {
     }
 }
 
-struct Supervisor {
-    link: Link,
-    api: HttpTransport,
-    session: SessionLock,
-    stop: Arc<AtomicBool>,
-    ipv4_only: bool,
+/// The foreground CLI owns a lifetime lock. A system service owns its
+/// in-memory state and requests the device ID from the personal CLI.
+pub trait TunnelControl {
+    /// Return the caller's installation ID after the catalog has matched.
+    ///
+    /// # Errors
+    /// Reports an invalid ID, inaccessible profile or lost caller.
+    fn device(&mut self) -> Result<DeviceFingerprint>;
+    /// Check for cancellation without waiting for the engine.
+    ///
+    /// # Errors
+    /// Reports a failure to read the local control state.
+    fn stopping(&self) -> Result<bool>;
+    /// Publish the snapshot or return false if a stop request won the race.
+    ///
+    /// # Errors
+    /// Reports failed writes or a missing startup acknowledgement.
+    fn publish(&mut self, status: Status) -> Result<bool>;
 }
 
-impl Supervisor {
+struct Foreground {
+    session: SessionLock,
+    stop: Arc<AtomicBool>,
+    instructions_shown: bool,
+}
+
+impl TunnelControl for Foreground {
+    fn device(&mut self) -> Result<DeviceFingerprint> {
+        self.session.device()
+    }
+
     fn stopping(&self) -> Result<bool> {
         Ok(self.stop.load(Ordering::Relaxed) || self.session.stopping()?)
     }
 
-    fn publish(&self, status: &Status) -> Result<()> {
+    fn publish(&mut self, status: Status) -> Result<bool> {
+        let message = status.render();
+        let connected = status.connected();
+        if !self.session.publish(status)? {
+            return Ok(false);
+        }
+        diagnostic(message);
+        if connected && !self.instructions_shown {
+            diagnostic(
+                "Keep this terminal open. Press Ctrl+C here or run 'dexgram-vpn disconnect' in a second terminal as the same user.",
+            );
+            self.instructions_shown = true;
+        }
+        Ok(true)
+    }
+}
+
+/// Run a system tunnel using only the service's own engine and the built-in
+/// API. No caller-supplied paths, environment or engine configuration cross
+/// the privilege boundary.
+///
+/// # Errors
+/// Reports validation, authentication, connection, control and cleanup failures.
+pub fn run_managed_tun(
+    host: &Platform,
+    selection: &Selection,
+    ipv4_only: bool,
+    account: Account,
+    control: &mut dyn TunnelControl,
+) -> Result<()> {
+    let filter = selection.filter()?;
+    let api = HttpTransport::built_in()?;
+    let client = host.engine(None, Mode::Tun)?;
+    let (command, device) = (host.tun)(&client)?;
+    let engine = Engine::start(command, Protocol::Tun)?;
+    let mut supervisor = Supervisor {
+        link: Link::Tun(device),
+        api,
+        control,
+        ipv4_only,
+    };
+    let retry = supervisor.start(engine, None, account, &filter)?;
+    ensure!(retry.is_none(), "Unexpected system tunnel retry.");
+    Ok(())
+}
+
+struct Supervisor<'a> {
+    link: Link,
+    api: HttpTransport,
+    control: &'a mut dyn TunnelControl,
+    ipv4_only: bool,
+}
+
+impl Supervisor<'_> {
+    fn start(
+        &mut self,
+        engine: Engine,
+        guard: Option<TcpListener>,
+        account: Account,
+        filter: &ServerFilter<'_>,
+    ) -> Result<Option<Access>> {
+        engine.run(|engine| {
+            ensure!(!self.control.stopping()?, "Connection cancelled.");
+            // A user may have left the account prompt open for a long time.
+            engine.ensure_running()?;
+            let login = Session::login(&self.api, &account, &warn)?;
+            drop(account);
+            let (_, access) = login.provision_for(filter, || {
+                ensure!(!self.control.stopping()?, "Connection cancelled.");
+                engine.ensure_running()?;
+                let device = self.control.device()?;
+                ensure!(!self.control.stopping()?, "Connection cancelled.");
+                Ok(device)
+            })?;
+            self.attempt(engine, guard, access)
+        })
+    }
+
+    fn publish(&mut self, status: &Status) -> Result<()> {
         ensure!(
-            self.session.publish(status.clone())?,
+            self.control.publish(status.clone())?,
             "Connection cancelled."
         );
-        diagnostic(status.render());
         Ok(())
     }
 
     // Return credentials only for the core's single permitted alternate.
     // The caller must reap the first engine before reusing its port.
     fn attempt(
-        &self,
+        &mut self,
         engine: &mut Engine,
         guard: Option<TcpListener>,
         access: Access,
@@ -224,16 +316,16 @@ impl Supervisor {
             Ok(None) => Status::stopping(),
             Err(_) => Status::unavailable(),
         };
-        with_cleanup(result, self.session.publish(final_state).map(drop))
+        with_cleanup(result, self.control.publish(final_state).map(drop))
     }
 
     fn connect(
-        &self,
+        &mut self,
         engine: &mut Engine,
         guard: Option<TcpListener>,
         mut access: Access,
     ) -> Result<Option<Access>> {
-        ensure!(!self.stopping()?, "Connection cancelled.");
+        ensure!(!self.control.stopping()?, "Connection cancelled.");
         let mut status = Status::connecting(access.server());
         self.publish(&status)?;
         let config = trusttunnel::settings(
@@ -248,7 +340,7 @@ impl Supervisor {
         let start = Instant::now();
         let mut startup = Startup::default();
         let probe = loop {
-            ensure!(!self.stopping()?, "Connection cancelled.");
+            ensure!(!self.control.stopping()?, "Connection cancelled.");
             ensure!(
                 start.elapsed() < STARTUP,
                 "TrustTunnel connection unconfirmed after 40 seconds."
@@ -274,7 +366,7 @@ impl Supervisor {
         Ok(None)
     }
 
-    fn verify(&self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
+    fn verify(&mut self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
         engine.ensure_running()?;
         match probe {
             Probe::Proxy(port) => {
@@ -291,7 +383,7 @@ impl Supervisor {
                     .context("Traffic verification through the system tunnel failed.")?;
             }
         }
-        ensure!(!self.stopping()?, "Verification cancelled.");
+        ensure!(!self.control.stopping()?, "Verification cancelled.");
         engine.ensure_running()?;
         // Never confirm a previous connection if recovery began during /health.
         match engine.next(Duration::ZERO)? {
@@ -309,8 +401,8 @@ impl Supervisor {
         Ok(())
     }
 
-    fn supervise(&self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
-        while !self.stopping()? {
+    fn supervise(&mut self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
+        while !self.control.stopping()? {
             match engine.next(POLL)? {
                 None => engine.ensure_running()?,
                 Some(Event::Waiting) if status.connected() => {
@@ -318,7 +410,7 @@ impl Supervisor {
                     self.publish(status)?;
                 }
                 Some(Event::Connected) if !status.connected() => {
-                    self.verify(engine, status, probe)?
+                    self.verify(engine, status, probe)?;
                 }
                 Some(Event::Stopped(code)) => return Err(stopped(code)),
                 Some(Event::Ready(_) | Event::Interface(_) | Event::Accepted) => {

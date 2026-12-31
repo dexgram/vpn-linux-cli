@@ -1,19 +1,21 @@
 # DexGram VPN roadmap
 
-**0.1.5 is in development.** The current goal is to verify the [Windows and
-macOS bundles](docs/native-cli.md) on native machines. Keep the
-[Linux CLI](crates/dexgram-cli/) independent. All three CLIs must use
+**0.1.5 is in development.** The current focus is to validate the
+[Windows service](docs/native-cli.md#windows-service), both native CLIs
+and [full removal](docs/native-cli.md#uninstall). Windows SOCKS5 has passed
+a live test. Wintun and utun still need live routing and DNS checks.
+Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 [dexgram-core](crates/dexgram-core/) and work without a GUI.
 
 | Step | Goal | Status |
 |---|---|---|
 | 1 | Stabilize `dexgram-core` and adopt Rust 1.88 across the project. | Done |
 | 2 | Expose Linux server lists and connection status through [JSON v1](docs/cli-json.md). | Done |
-| 3 | Build and test separate Windows and macOS CLIs. | Current focus for 0.1.5 |
-| 4 | Build the first Linux GUI with Iced. | Planned |
-| 5 | Identify and extract components that multiple clients actually need. | Planned |
-| 6 | Develop the Windows service and integrate it with the Iced GUI. | Planned |
-| 7 | Implement macOS system integration and bring the Iced GUI to macOS. | Planned |
+| 3 | Build and test separate Windows and macOS CLIs. | Native validation in progress |
+| 4 | Run Wintun in the Windows service and manage it from a regular PowerShell. | Implemented, live validation pending |
+| 5 | Build the first Linux GUI with Iced and identify shared components. | Planned |
+| 6 | Develop the Windows system kill switch and Iced integration. | Planned |
+| 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
 | 8 | Align commands, JSON responses and user experience across all three platforms. | Planned |
 
 ## 0.1.5 checklist
@@ -32,20 +34,81 @@ macOS bundles](docs/native-cli.md) on native machines. Keep the
 - [x] Prepare [GitHub Actions](.github/workflows/native-cli.yml) to build
       Windows x64, macOS Apple Silicon and macOS Intel test bundles.
 - [x] Confirm a live foreground SOCKS5 connection on Windows.
+- [x] Add masked `login`, local `logout`, OS credential storage and grouped
+      help to both native CLIs. Keep `--account-stdin` for private pipes.
+- [x] Install an optional Windows service. Verify traffic before returning
+      from `connect`, keep `--foreground` for diagnostics and support
+      `status --json` and `disconnect` in the same terminal.
+- [x] Add `--uninstall` for the packaged Windows and macOS CLIs. Remove
+      the current user's logins and device ID. Preserve user files and
+      separate service removal from full removal.
+- [x] Exercise Windows service installation and removal under Wine. Verify
+      the service with a simulated engine and local API, including startup
+      errors, recovery, cancellation and shutdown with an active session.
+- [x] Check Windows channel ownership at startup and verify the service
+      process before sending an account. Test delayed device storage and
+      cancellation before token issuance.
+- [x] Test full removal under Wine from both Windows copies, including a
+      reinstall before reboot. Exercise both macOS package layouts on
+      Linux with a mock credential store and a running proxy.
 - [x] Make `connect` start the system tunnel by default with signed Wintun
       on Windows x64 and kernel-assigned utun on macOS. Keep the local
-      proxy available through `connect --socks5`.
+      proxy available through `connect --socks5` and the temporary test
+      through `check`. Neither proxy command requires administrator rights.
 - [x] Verify the TUN configuration offline, check the privilege and driver
       preflight, and test the tunnel-bound health request and JSON v1 state.
-- [ ] Verify all three artifacts on native runners. Confirm each contains
-      the matching CLI, engine and licenses. Check the Windows DLL signature.
-- [ ] Run the [SOCKS5 checks](docs/native-cli.md#what-to-verify) on macOS.
-- [ ] Run [live system tunnel checks](docs/native-cli.md#system-tunnel) on
-      Windows x64, macOS Apple Silicon and macOS Intel. Confirm routing,
-      DNS, recovery, Ctrl+C, device reuse, status and cleanup after failure.
-- [x] Run the Linux regression suite and Debian package smoke tests.
+- [x] Cross-compile the Rust CLIs for Windows x64 and both Mac architectures.
+      Test the Windows CLI under Wine. Simulate TUN startup, recovery and
+      failure handling for both clients on Linux.
+- [x] Run workspace tests including optional checks in debug and release on
+      Linux. Strict Clippy and Debian package smoke tests also passed.
+- [ ] Verify the [native workflow](.github/workflows/native-cli.yml) artifacts
+      contain the matching CLI, TrustTunnel `1.3.0-dexgram.2` and licenses.
+      Check the Windows DLL signature.
+- [ ] On Windows x64, verify the hosted service and removal tests. Test
+      the control pipe's exclusive ownership and access restrictions on
+      Windows. Verify a second Windows user cannot control the tunnel.
+- [ ] Test live Wintun routing and DNS from a regular PowerShell after
+      `service install`. Close and reopen the terminal, then run `status` and
+      `disconnect`. Repeat with elevated `connect --foreground`.
+- [ ] Test `--uninstall` on both native platforms. Verify credential removal,
+      the device ID, edited files, and pending executable cleanup on Windows.
+- [ ] On Apple Silicon, run the [SOCKS5 checks](docs/native-cli.md#what-to-verify)
+      and test utun as a regular user after `sudo -v`.
+- [ ] Complete the [live tunnel checklist](docs/native-cli.md#live-tunnel-checklist)
+      for each supported target. Check IPv4, IPv6, DNS, recovery, Ctrl+C,
+      device reuse, `status --json` and cleanup after failure.
 - [ ] Confirm the full NixOS package build before tagging a release.
-      The native bundles remain experimental.
+
+## macOS build targets
+
+The workflow still builds Apple Silicon (`aarch64`) and Intel (`x86_64`).
+[Apple identifies Tahoe 26 as the final macOS release for Intel Macs](https://developer.apple.com/videos/play/wwdc2026/102/).
+
+- [ ] Prioritize Apple Silicon for regular builds and live tests. Decide
+      whether to offer Intel builds on demand based on user requests and
+      access to an Intel Mac for testing.
+- [ ] Validate `macos-26` for Apple Silicon and review the Intel job before
+      [GitHub starts retiring the macOS 15 runners](https://github.com/actions/runner-images/issues/15456)
+      on August 2, 2027. Both `macos-15` and `macos-15-intel` are scheduled
+      for removal on November 29, 2027.
+
+## System kill switches
+
+Linux has a [system kill switch and optional lockdown](docs/firewall.md).
+Windows and macOS enable [TrustTunnel's internal protection](crates/dexgram-cli-support/src/trusttunnel.rs).
+Direct traffic can resume if the engine exits. The native CLIs therefore report
+`"killSwitch": false` in [TUN status](docs/cli-json.md#platform-differences).
+
+- [ ] On Windows, implement system traffic blocking in the privileged service.
+- [ ] On macOS, evaluate [Network Extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment)
+      and [VPN routing rules](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic),
+      including `includeAllNetworks`, system exceptions and signing requirements.
+      Implement and verify protection that survives a TrustTunnel crash.
+- [ ] Test both platforms for IPv4, IPv6 and DNS leaks during startup,
+      connection loss, engine or CLI failure, network changes and sleep/wake.
+      Keep the block during recovery and restore direct access on deliberate
+      disconnect. Report protection as active only when the OS enforces it.
 
 ## GUI and CLI synchronization
 

@@ -128,6 +128,40 @@ fn login_explains_storage_and_uses_the_effective_personal_path() {
 }
 
 #[test]
+fn login_parse_errors_never_echo_an_account_argument() {
+    let number = "0123456789012345";
+    for args in [
+        &["login", number][..],
+        &["--account-stdin", "login", number],
+        &["--account-stdin", number, "login"],
+        &["--account-stdin=0123456789012345", "login"],
+        &["login", "--system", number],
+        &["login", "--account-id", number],
+        &["login", "--system", "--country", number],
+    ] {
+        let output = client().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!message.contains(number));
+        assert!(message.contains("--account-stdin"));
+    }
+}
+
+#[test]
+fn login_reports_conflicting_or_missing_options() {
+    for args in [
+        ["login", "--file", "--system"],
+        ["login", "--country", "CA"],
+    ] {
+        let output = client().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(args[1]) && message.contains("--system"));
+    }
+}
+
+#[test]
 fn connection_help_shows_how_to_reuse_a_profile() {
     let output = client().args(["connect", "--help"]).output().unwrap();
     assert!(output.status.success());

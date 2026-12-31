@@ -6,8 +6,14 @@ an active subscription and your 16-digit DexGram account number.
 > [!NOTE]
 > **0.1.5 is in development.** Try the [Windows and macOS CLIs](docs/native-cli.md)
 > with an experimental [system tunnel](docs/native-cli.md#system-tunnel).
+> Run [`login`](docs/native-cli.md#save-or-forget-an-account) once to reuse
+> your account from Windows Credential Manager or macOS Keychain.
 > `connect FR` uses Wintun on Windows and utun on macOS by default.
+> Install the optional [Windows service](docs/native-cli.md#windows-service)
+> once to run `connect` and `disconnect` in the same regular PowerShell.
 > Use `connect FR --socks5` for a local proxy without administrator rights.
+> Both native bundles support [full removal](docs/native-cli.md#uninstall)
+> with `--uninstall`, including saved logins and the local device ID.
 > The [native workflow](.github/workflows/native-cli.yml) builds test bundles
 > with the matching TrustTunnel engine. See the [roadmap](todo.md).
 
@@ -553,10 +559,11 @@ validation, API sessions, server selection and VPN credentials. The
   DNS, the firewall and its original TrustTunnel supervisor.
 - [`dexgram-cli-windows`](crates/dexgram-cli-windows) and
   [`dexgram-cli-macos`](crates/dexgram-cli-macos) each build a standalone
-  CLI with native state paths, signal handling and engine launch settings.
+  CLI with native credential storage, state paths, signal handling and
+  engine launch settings.
 - [`dexgram-cli-support`](crates/dexgram-cli-support) shares HTTPS transport,
-  hidden account entry, destination syntax, JSON v1 and TrustTunnel TOML.
-  The Windows and macOS builds enable the optional foreground SOCKS5 and TUN
+  account input, API origin binding, destination syntax, JSON v1 and TrustTunnel TOML.
+  The Windows and macOS builds enable the optional native SOCKS5 and TUN
   supervisor. The Linux package leaves that feature off.
 
 See the [architecture](docs/architecture.md) for the connection lifecycle

@@ -18,6 +18,8 @@ signal-hook = { version = "0.3", default-features = false }
 dexgram-cli-support = { workspace = true, features = ["foreground"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+keyring-core.workspace = true
 rustix = { version = "0.38.37", features = ["process"] }
 
 [[test]]

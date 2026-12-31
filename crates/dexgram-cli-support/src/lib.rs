@@ -14,34 +14,65 @@ use anyhow::{Context, Result, ensure};
 use dexgram_core::{Account, NoMatchingServers, Server};
 use zeroize::Zeroizing;
 
+/// Keep an account accidentally supplied to `login` out of Clap diagnostics.
+#[must_use]
+pub fn parse_cli<C: clap::Parser>() -> C {
+    use clap::error::ErrorKind;
+
+    C::try_parse().unwrap_or_else(|error| {
+        // Option conflicts and missing requirements name the declared flags.
+        // Other errors can quote raw input, even before the login subcommand.
+        if error.use_stderr()
+            && !matches!(error.kind(), ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument)
+            && std::env::args_os().skip(1).any(|arg| {
+                arg == "login" || arg.as_encoded_bytes().starts_with(b"--account-stdin=")
+            })
+        {
+            clap::Error::raw(
+                error.kind(),
+                "Run 'dexgram-vpn login' or 'dexgram-vpn login --account-stdin'. Never put your account number on the command line. See 'dexgram-vpn login --help' for options.\n",
+            ).exit();
+        }
+        error.exit()
+    })
+}
+
 /// Read one account from a pipe or a hidden terminal prompt.
 ///
 /// # Errors
 /// Rejects invalid or oversized input and an interactive `--account-stdin`.
 pub fn account_id(from_stdin: bool) -> Result<Account> {
-    let raw = if from_stdin {
-        use std::io::Read;
-        const MAX_ACCOUNT_LINE: u64 = 128;
-        ensure!(
-            !io::stdin().is_terminal(),
-            "Omit --account-stdin to use the hidden prompt."
-        );
-        let mut line = Zeroizing::new(String::new());
-        let bytes = io::stdin()
-            .lock()
-            .take(MAX_ACCOUNT_LINE + 1)
-            .read_line(&mut line)?;
-        ensure!(
-            bytes as u64 <= MAX_ACCOUNT_LINE || line.ends_with('\n'),
-            "Account input too long. Provide a single 16-digit account number."
-        );
-        line
+    if from_stdin {
+        piped_account()
     } else {
-        Zeroizing::new(
-            rpassword::prompt_password("DexGram account number (16 digits): ")
-                .context("Hidden input unavailable. Use a terminal or --account-stdin.")?,
-        )
-    };
+        prompt_account(rpassword::ConfigBuilder::new().build())
+    }
+}
+
+fn piped_account() -> Result<Account> {
+    use std::io::Read;
+    const MAX_ACCOUNT_LINE: u64 = 128;
+    ensure!(
+        !io::stdin().is_terminal(),
+        "Omit --account-stdin to use the hidden prompt."
+    );
+    let mut line = Zeroizing::new(String::new());
+    let bytes = io::stdin()
+        .lock()
+        .take(MAX_ACCOUNT_LINE + 1)
+        .read_line(&mut line)?;
+    ensure!(
+        bytes as u64 <= MAX_ACCOUNT_LINE || line.ends_with('\n'),
+        "Account input too long. Provide a single 16-digit account number."
+    );
+    Account::parse(&line)
+}
+
+fn prompt_account(config: rpassword::Config) -> Result<Account> {
+    let raw = Zeroizing::new(
+        rpassword::prompt_password_with_config("DexGram account number (16 digits): ", config)
+            .context("Hidden input unavailable. Use a terminal or --account-stdin.")?,
+    );
     Account::parse(&raw)
 }
 

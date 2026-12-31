@@ -8,12 +8,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use dexgram_cli_support::http::api_id;
 use dexgram_core::Transport;
-use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::api::DEFAULT_ORIGIN;
 use crate::private::{LockedDir, MAX_PROFILE, PrivateDir, PublishedButNotSynced};
 use crate::{Account, Client};
 
@@ -41,19 +40,6 @@ enum Profile {
         api_id: Option<String>,
         key: String,
     },
-}
-
-// Missing api_id always means the built-in API, regardless of environment
-// overrides. A custom origin is identified by its digest, never its URL.
-fn api_id(origin: &str) -> Option<String> {
-    use std::fmt::Write;
-    (origin != DEFAULT_ORIGIN).then(|| {
-        let mut id = String::with_capacity(64);
-        for byte in digest(&SHA256, origin.as_bytes()).as_ref() {
-            write!(id, "{byte:02x}").expect("writing to a String is infallible");
-        }
-        id
-    })
 }
 
 impl Drop for Profile {
@@ -467,6 +453,7 @@ impl Account {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::api::DEFAULT_ORIGIN;
     use crate::device::tests::StateDir;
     use dexgram_core::Request;
     use serde_json::json;

@@ -13,24 +13,53 @@ use dexgram_cli_support::foreground::{self, Action, Platform, TunDevice};
     name = "dexgram-vpn",
     bin_name = "dexgram-vpn",
     version,
-    about = "DexGram VPN for macOS · SOCKS5 and utun",
+    about = "DexGram VPN client for macOS",
+    after_help = "Save your account in Keychain as your regular user
+  ./dexgram-vpn login
+
+Start a system VPN with utun in the same terminal
+  sudo -v
+  ./dexgram-vpn connect FR
+
+Start a local proxy without administrator rights
+  ./dexgram-vpn connect FR --socks5",
     arg_required_else_help = true
 )]
 struct Cli {
     #[command(subcommand)]
-    action: Action,
-    /// Read the account number from a pipe for list, check or connect.
+    action: Option<Action>,
+    /// Stop the VPN and remove this user's logins, device ID and packaged CLI.
+    #[arg(long, exclusive = true)]
+    uninstall: bool,
+    /// Read the account number from a pipe (login, list, check or connect).
     #[arg(long, global = true)]
     account_stdin: bool,
 }
 
 const HOST: Platform = Platform {
     state_dir,
+    #[cfg(target_os = "macos")]
+    credential: Some(credential),
+    #[cfg(not(target_os = "macos"))]
+    credential: None,
     engine_name: "trusttunnel_client",
     command,
     tun,
+    check_service_idle: None,
     on_interrupt,
 };
+
+#[cfg(target_os = "macos")]
+fn credential(service: &str) -> Result<keyring_core::Entry> {
+    use apple_native_keyring_store::keychain::{Cred, MacKeychainDomain};
+
+    anyhow::ensure!(
+        !rustix::process::geteuid().is_root(),
+        "Run the CLI as your own user to access your login keychain."
+    );
+    Cred::build(MacKeychainDomain::User, service, "personal")
+        .context("Cannot open the macOS login keychain.")
+}
 
 #[cfg(target_os = "macos")]
 fn tun(path: &Path) -> Result<(Command, TunDevice)> {
@@ -71,6 +100,22 @@ fn command(path: &Path) -> Command {
     Command::new(path)
 }
 
+#[cfg(target_os = "macos")]
+fn uninstall() -> Result<()> {
+    use dexgram_cli_support::foreground::uninstall;
+
+    anyhow::ensure!(
+        !rustix::process::geteuid().is_root(),
+        "Run --uninstall as your own user to remove your login keychain entries."
+    );
+    let bundle = uninstall::Bundle::current()?;
+    uninstall::personal(&HOST)?;
+    if let Some(bundle) = bundle {
+        bundle.remove(|path| Ok(std::fs::remove_file(path)?))?;
+    }
+    dexgram_cli_support::output("Removed DexGram VPN data for this macOS user.")
+}
+
 fn run(cli: Cli) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -84,9 +129,21 @@ fn run(cli: Cli) -> Result<()> {
         )
         .context("Cannot disable core dumps.")?;
     }
-    cli.action.run(&HOST, cli.account_stdin)
+    if cli.uninstall {
+        anyhow::ensure!(
+            cli.action.is_none() && !cli.account_stdin,
+            "Use --uninstall on its own."
+        );
+        #[cfg(target_os = "macos")]
+        return uninstall();
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!("Uninstall requires the native macOS build.");
+    }
+    cli.action
+        .context("Choose a command. See --help.")?
+        .run(&HOST, cli.account_stdin)
 }
 
 fn main() -> ExitCode {
-    foreground::finish(run(Cli::parse()))
+    foreground::finish(run(foreground::parse_cli()))
 }

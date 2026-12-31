@@ -33,12 +33,18 @@ out of these documents.
 
 ## Platform differences
 
-Windows and macOS use the same schema for [foreground SOCKS5 and TUN](native-cli.md).
-Use `list --account-stdin --json` with a private input pipe. There are no
-saved profiles, `--personal` or `--system` flags in these clients.
-`status --json` reads the current user's local session state without a login.
-Only a live supervisor can report an active session. The GUI should query
-this command when it opens, even if it did not launch the connection.
+Windows and macOS use the same schema for [SOCKS5 and TUN](native-cli.md),
+including connections managed by the [Windows service](native-cli.md#windows-service).
+Run `login` once, then use `list --json` or `servers --json` under the same
+OS account. Alternatively, supply one number through a private pipe with
+`list --account-stdin --json`. This bypasses the [saved login](native-cli.md#save-or-forget-an-account)
+for one request. The native clients have no `--personal` or `--system` flags.
+`status --json` reads a live foreground session first. Otherwise, on Windows,
+it queries the installed service. The command needs no login. An installed
+but unreachable service returns `unavailable` and exit code 1. The GUI
+should query this command when it opens, even if it did not launch the
+connection. The Windows `service status` command only reports service
+lifecycle information.
 
 In the default TUN mode the state stays `connecting` or `recovering` until
 the gateway, local interface and tunnel-bound health request are confirmed.

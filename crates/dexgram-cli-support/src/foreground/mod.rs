@@ -1,8 +1,10 @@
-//! Foreground SOCKS5 and TUN operations for Windows and macOS.
+//! Native SOCKS5 and TUN operations for Windows and macOS.
 //! Neither platform depends on Linux profiles, systemd or firewall code.
+mod account;
 mod engine;
 mod state;
 mod tunnel;
+pub mod uninstall;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,17 +14,25 @@ use std::sync::{Arc, atomic::AtomicBool};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use dexgram_core::Session;
+use keyring_core::Entry;
 
 use crate::http::HttpTransport;
 use crate::selection::{CountrySelection, Destination};
-use crate::{account_id, diagnostic, output, server_list_hint, status, write_catalog};
+use crate::{diagnostic, output, server_list_hint, status, write_catalog};
 
-/// The host chooses the per-user state location and how to launch the engine.
+pub use crate::parse_cli;
+pub use tunnel::{TunnelControl, run_managed_tun};
+
+/// The host chooses the per-user stores and how to launch the engine.
 pub struct Platform {
     pub state_dir: fn() -> Result<PathBuf>,
+    /// Only native builds can persist logins. Parser builds have no store.
+    pub credential: Option<fn(&str) -> Result<Entry>>,
     pub engine_name: &'static str,
     pub command: fn(&Path) -> Command,
     pub tun: fn(&Path) -> Result<(Command, TunDevice)>,
+    /// A managed tunnel and a foreground session must never share control.
+    pub check_service_idle: Option<fn() -> Result<()>>,
     pub on_interrupt: fn(Arc<AtomicBool>) -> Result<()>,
 }
 
@@ -33,6 +43,35 @@ pub enum TunDevice {
 }
 
 impl Platform {
+    /// Ask the personal CLI for its local session without contacting the API.
+    ///
+    /// # Errors
+    /// Propagates storage and status validation errors.
+    pub fn foreground_status(&self) -> Result<status::Status> {
+        state::query(&(self.state_dir)()?, false)
+    }
+
+    /// Ask the live foreground owner to stop, or return disconnected.
+    /// A damaged snapshot must not prevent a stop request.
+    ///
+    /// # Errors
+    /// Propagates lock and storage failures.
+    pub fn disconnect_foreground(&self) -> Result<status::Status> {
+        state::query(&(self.state_dir)()?, true)
+    }
+
+    /// Reserve the session after the account prompt. Only read or create the
+    /// personal ID when the service requests it for a matching destination.
+    ///
+    /// # Errors
+    /// Rejects concurrent foreground sessions and inaccessible state.
+    pub fn reserve_service_device(
+        &self,
+    ) -> Result<impl FnOnce() -> Result<dexgram_core::DeviceFingerprint>> {
+        let session = state::SessionLock::for_service((self.state_dir)()?)?;
+        Ok(move || session.device())
+    }
+
     fn engine(&self, explicit: Option<PathBuf>, mode: tunnel::Mode) -> Result<PathBuf> {
         let path = match explicit {
             Some(path) => {
@@ -101,21 +140,61 @@ fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     }
 }
 
-/// Foreground commands that each host can combine with platform-specific ones.
+const JSON_HELP: &str = "\
+Use --json after status, list or its alias servers.
+
+  dexgram-vpn status --json
+  dexgram-vpn list --json
+  dexgram-vpn list FR --json
+  dexgram-vpn servers --city Paris --account-stdin --json
+
+Use a saved account or pass one line through a private pipe with --account-stdin.
+Read JSON v1 from stdout and diagnostics from stderr.
+An unavailable status returns JSON and exits with code 1.";
+
+/// Foreground commands in the same order as the Linux CLI.
 #[derive(Subcommand)]
 pub enum Action {
-    /// List matching servers by load without registering a device.
+    /// Verify and save your personal account.
+    ///
+    /// Type or paste your 16-digit number and press Enter. Each character
+    /// appears as an asterisk. For automation, use a private pipe with
+    /// --account-stdin. Login never starts a tunnel or registers a device.
+    ///
+    /// The CLI saves the number in Windows Credential Manager or macOS Keychain.
+    /// Run 'dexgram-vpn logout' to forget it.
+    Login,
+    /// Forget the saved account and keep the device ID.
+    ///
+    /// This leaves any active tunnel running. Use 'dexgram-vpn disconnect' to stop it.
+    Logout,
+    /// Show the current connection status.
+    Status(Status),
+    /// List servers by increasing load without registering a VPN device.
     #[command(visible_alias = "servers")]
     List(List),
-    /// Verify traffic through a temporary SOCKS5 proxy without changing system routes.
+    /// Verify traffic through a temporary SOCKS5 proxy and stop it.
     Check(Check),
-    /// Start a system VPN by default. Use --socks5 for a local proxy. Press Ctrl+C to stop.
+    /// Connect to a country, city or server.
+    ///
+    /// Run 'dexgram-vpn login' once to reuse your account. Try 'dexgram-vpn connect FR',
+    /// 'dexgram-vpn connect Paris' or 'dexgram-vpn connect vpn.example.org'.
+    /// Use 'dexgram-vpn list' for city names and domains.
+    ///
+    /// The default system tunnel changes routes and DNS. Use --socks5 for
+    /// a local proxy. For foreground connections, keep this terminal open.
+    /// Press Ctrl+C or run 'dexgram-vpn disconnect' in a second terminal.
+    #[cfg_attr(
+        windows,
+        command(
+            after_help = "With the Windows service installed, connect waits for verified traffic and returns to PowerShell. Use disconnect in the same terminal. Without the service, run PowerShell as administrator and keep it open."
+        )
+    )]
     Connect(Connect),
-    /// Show the current user's local connection state.
-    Status(Status),
-    /// Ask the current user's foreground connection to stop.
+    /// Stop the current connection.
     Disconnect,
-    /// Show how to read JSON responses.
+    /// Show JSON output examples for status, list and servers.
+    #[command(after_help = JSON_HELP)]
     Json,
 }
 
@@ -126,12 +205,20 @@ impl Action {
     /// Propagates input, API, tunnel, state and output errors from the command.
     pub fn run(self, host: &Platform, account_stdin: bool) -> Result<()> {
         match self {
-            Self::List(args) => args.run(account_stdin),
+            Self::Login => account::login(host, account_stdin),
+            Self::Logout => {
+                ensure!(
+                    !account_stdin,
+                    "Remove --account-stdin to forget the saved account."
+                );
+                account::logout(host)
+            }
+            Self::Status(args) => args.run(host),
+            Self::List(args) => args.run(host, account_stdin),
             Self::Check(args) => args.run(host, account_stdin),
             Self::Connect(args) => args.run(host, account_stdin),
-            Self::Status(args) => args.run(host),
-            Self::Disconnect => disconnect(host),
-            Self::Json => json_help(),
+            Self::Disconnect => output(host.disconnect_foreground()?.render()),
+            Self::Json => output(JSON_HELP),
         }
     }
 }
@@ -140,7 +227,7 @@ impl Action {
 pub struct List {
     #[command(flatten)]
     selection: CountrySelection,
-    /// Print JSON v1. Supply the account through --account-stdin.
+    /// Print JSON v1. Use a saved account or --account-stdin.
     #[arg(long)]
     json: bool,
 }
@@ -150,15 +237,16 @@ impl List {
     ///
     /// # Errors
     /// Reports invalid filters, account, API and output failures.
-    fn run(self, from_stdin: bool) -> Result<()> {
+    fn run(self, host: &Platform, from_stdin: bool) -> Result<()> {
         let selection = self.selection.resolve()?;
         let filter = selection.filter()?;
-        ensure!(
-            !self.json || from_stdin,
-            "Use --account-stdin with list --json."
-        );
         let api = api()?;
-        let account = account_id(from_stdin)?;
+        let prompt = if self.json {
+            account::Prompt::Never
+        } else {
+            account::Prompt::IfMissing
+        };
+        let account = account::resolve(host, &api, from_stdin, prompt)?;
         let session = Session::login(&api, &account, &warn)?;
         drop(account);
         let catalog = session.catalog_for(&filter)?;
@@ -170,13 +258,13 @@ impl List {
 #[derive(Args)]
 struct Tunnel {
     /// Local proxy port (1080 for connect --socks5, a free port for check).
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, help_heading = "SOCKS5 options", value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
     /// Use only IPv4 to reach the server.
     #[arg(long)]
     ipv4_only: bool,
     /// Path to a trusted DexGram build of trusttunnel_client for SOCKS5 only.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, help_heading = "SOCKS5 options", value_name = "PATH")]
     client: Option<PathBuf>,
 }
 
@@ -212,17 +300,61 @@ impl Check {
 pub struct Connect {
     #[command(flatten)]
     selection: Destination,
-    #[command(flatten)]
-    tunnel: Tunnel,
-    /// Change system routes and DNS using Wintun or utun (default). Requires elevated privileges.
-    #[arg(long, conflicts_with_all = ["socks5", "port", "client"])]
+    /// Change system routes and DNS (default).
+    #[cfg_attr(
+        windows,
+        arg(
+            help = "Change system routes and DNS (default). Requires the Windows service or administrator rights."
+        )
+    )]
+    #[cfg_attr(
+        target_os = "macos",
+        arg(
+            help = "Change system routes and DNS (default). Run sudo -v first, then connect as your regular user."
+        )
+    )]
+    #[arg(long, help_heading = "Connection mode", conflicts_with_all = ["socks5", "port", "client"])]
     tun: bool,
     /// Run only a SOCKS5 proxy on 127.0.0.1. No administrator privileges required.
-    #[arg(long)]
+    #[arg(long, help_heading = "Connection mode")]
     socks5: bool,
+    /// Bypass the Windows service and keep this terminal open. Wintun requires administrator rights.
+    #[cfg(windows)]
+    #[arg(long, help_heading = "Connection mode")]
+    foreground: bool,
+    #[command(flatten)]
+    tunnel: Tunnel,
 }
 
 impl Connect {
+    /// Only system tunnels can use the installed Windows service.
+    #[cfg(windows)]
+    #[must_use]
+    pub const fn prefers_service(&self) -> bool {
+        !self.socks5 && !self.foreground
+    }
+
+    /// Validate the selection and API origin before reading a personal account.
+    ///
+    /// # Errors
+    /// Refuses proxy settings, custom origins and unreadable personal logins.
+    #[cfg(windows)]
+    pub fn for_service(
+        self,
+        host: &Platform,
+        from_stdin: bool,
+    ) -> Result<(dexgram_core::Selection, bool, dexgram_core::Account)> {
+        ensure!(
+            self.prefers_service() && self.tunnel.client.is_none() && self.tunnel.port.is_none(),
+            "The Windows service only supports system tunnels."
+        );
+        let selection = self.selection.resolve()?;
+        let api = api()?;
+        require_builtin(&api)?;
+        let account = account::resolve(host, &api, from_stdin, account::Prompt::IfMissing)?;
+        Ok((selection, self.tunnel.ipv4_only, account))
+    }
+
     /// Run a foreground connection until disconnect or Ctrl+C.
     ///
     /// # Errors
@@ -254,7 +386,14 @@ impl Status {
     /// # Errors
     /// Reports unreadable state and output failures.
     fn run(self, host: &Platform) -> Result<()> {
-        let reply = (host.state_dir)().and_then(|dir| state::query(&dir, false));
+        self.write(host.foreground_status())
+    }
+
+    /// Preserve the same JSON v1 error and exit-code contract for both owners.
+    ///
+    /// # Errors
+    /// Propagates status and output failures after writing any available JSON.
+    pub fn write(self, reply: Result<status::Status>) -> Result<()> {
         if self.json {
             status::write_json(reply, io::stdout().lock())
         } else {
@@ -265,29 +404,12 @@ impl Status {
     }
 }
 
-/// Request an orderly stop via the current user's control file.
-///
-/// # Errors
-/// Returns any failure to read or update the session.
-fn disconnect(host: &Platform) -> Result<()> {
-    output(state::query(&(host.state_dir)()?, true)?.render())
-}
-
-/// Show examples for a non-interactive consumer.
-///
-/// # Errors
-/// Returns any output failure.
-fn json_help() -> Result<()> {
-    output(
-        "Use --json after status, list or its alias servers.
-
-  dexgram-vpn status --json
-  dexgram-vpn list FR --account-stdin --json
-  dexgram-vpn servers --city Paris --account-stdin --json
-
-Read one account line from a private pipe. Read JSON v1 from stdout and diagnostics from stderr.
-An unavailable status returns JSON and exits with code 1.",
-    )
+fn require_builtin(api: &HttpTransport) -> Result<()> {
+    ensure!(
+        api.is_default_origin(),
+        "System tunnels require the built-in DexGram API. Unset DEXGRAM_BACKEND_URL."
+    );
+    Ok(())
 }
 
 pub fn finish(result: Result<()>) -> ExitCode {
