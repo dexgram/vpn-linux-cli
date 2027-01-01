@@ -1,0 +1,16 @@
+[Unit]
+Description=DexGram VPN desktop access for authorized local users
+
+[Socket]
+ListenStream=/run/dexgram-vpn-desktop.sock
+SocketUser=root
+SocketGroup=dexgram-vpn
+SocketMode=0660
+Accept=yes
+MaxConnections=16
+# One status, profile, firewall, lockdown, catalog and control request.
+MaxConnectionsPerSource=6
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

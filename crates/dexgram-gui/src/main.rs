@@ -1,0 +1,44 @@
+//! The desktop always runs as the login user. Only the installed CLI controls a VPN.
+#[cfg(target_os = "linux")]
+mod app;
+#[cfg(target_os = "linux")]
+mod cli;
+#[cfg(target_os = "linux")]
+mod model;
+#[cfg(target_os = "linux")]
+mod tray;
+#[cfg(target_os = "linux")]
+mod view;
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
+
+    if geteuid().is_root() {
+        return Err("Run the desktop as a regular user, without sudo.".into());
+    }
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )?;
+    let icons = tray::Icons::load()?;
+    iced::daemon(
+        move || app::App::new(icons.clone()),
+        app::App::update,
+        view::window,
+    )
+    .title("DexGram VPN")
+    .theme(|app: &app::App, _| app.theme())
+    .subscription(app::App::subscription)
+    .run()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("The DexGram desktop currently supports Linux.");
+    std::process::ExitCode::FAILURE
+}

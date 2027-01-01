@@ -2,10 +2,136 @@
 use std::io::{self, BufWriter, Write};
 
 use anyhow::Result;
-use dexgram_core::Server;
-use serde::{Serialize, Serializer};
+use dexgram_core::{AccountRejected, NoMatchingServers, Server};
+use serde::{Deserialize, Serialize, Serializer};
 
 pub const VERSION: u8 = 1;
+
+/// Version 1 remains the default, including on the private control socket.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+pub enum Version {
+    #[value(name = "1")]
+    V1,
+    #[value(name = "2")]
+    V2,
+}
+
+impl Version {
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::V1 => VERSION,
+            Self::V2 => 2,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Format {
+    /// Print one versioned JSON response on stdout.
+    #[arg(long)]
+    json: bool,
+    /// Select JSON v1 (default) or v2 (confirmed protocol and catalog errors).
+    #[arg(long, requires = "json", value_enum)]
+    json_version: Option<Version>,
+}
+
+impl Format {
+    #[must_use]
+    pub fn version(&self) -> Option<Version> {
+        self.json
+            .then_some(self.json_version.unwrap_or(Version::V1))
+    }
+}
+
+#[derive(Debug)]
+pub enum NoSavedAccount {
+    Personal,
+    System,
+}
+
+impl std::fmt::Display for NoSavedAccount {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Personal => {
+                "No personal account saved. Run 'dexgram-vpn login' or use --account-stdin."
+            }
+            Self::System => "No system account saved. Run 'sudo dexgram-vpn login --system' first.",
+        })
+    }
+}
+
+impl std::error::Error for NoSavedAccount {}
+
+#[derive(Serialize)]
+struct ListFailure {
+    version: u8,
+    error: ListError,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ListError {
+    AccountMissing,
+    AccountRejected,
+    NoMatchingServers,
+    Unavailable,
+}
+
+/// Print a catalog or a stable public error in the requested CLI format.
+///
+/// # Errors
+/// Preserves lookup failures as well as output errors.
+pub fn report_catalog(result: Result<Vec<Server>>, version: Option<Version>) -> Result<()> {
+    match version {
+        Some(version) => write_list(result, version, io::stdout().lock()),
+        None => crate::write_catalog(&result?, false),
+    }
+}
+
+fn write_list(result: Result<Vec<Server>>, version: Version, out: impl Write) -> Result<()> {
+    match result {
+        Ok(servers) => write(
+            out,
+            &ServerList {
+                version: version.number(),
+                servers: &servers,
+            },
+        ),
+        Err(error) if version == Version::V2 => {
+            let code = if error.is::<NoSavedAccount>() {
+                ListError::AccountMissing
+            } else if error.is::<AccountRejected>() {
+                ListError::AccountRejected
+            } else if error.is::<NoMatchingServers>() {
+                ListError::NoMatchingServers
+            } else {
+                ListError::Unavailable
+            };
+            reply(
+                Err(error),
+                out,
+                &ListFailure {
+                    version: version.number(),
+                    error: code,
+                },
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Write an error snapshot even when the underlying query failed.
+///
+/// # Errors
+/// Preserves both the query failure and any failure writing the reply.
+pub fn reply(outcome: Result<()>, out: impl Write, document: &impl Serialize) -> Result<()> {
+    match (outcome, write(out, document)) {
+        (Ok(()), output) => output,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(output)) => Err(error.context(format!("{output:#}"))),
+    }
+}
 
 /// Write a single JSON document followed by a newline.
 ///

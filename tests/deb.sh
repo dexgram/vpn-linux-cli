@@ -24,7 +24,6 @@ upstream=${version%%[-~]*}
 [[ $("$cli" --version) == "dexgram-vpn $upstream" ]]
 [[ $("$cli-exclude" --version) == "dexgram-vpn-exclude $upstream" ]]
 [[ ! -u $cli-exclude && ! -g $cli-exclude ]]
-dpkg-deb -f "$deb" Suggests | grep -F 'libpam-systemd' >/dev/null
 "$cli-exclude" --help | grep -F -- '--check' >/dev/null
 "$cli-exclude" --help | grep -F 'without sudo' >/dev/null
 "$cli-exclude" --help | grep -F 'net_cls' >/dev/null
@@ -33,6 +32,20 @@ units=$root/usr/lib/systemd/system
 grep -Fx 'ExecStart=/usr/bin/dexgram-vpn service' "$units/dexgram-vpn.service" >/dev/null
 grep -Fx 'ExecStart=/usr/bin/dexgram-vpn firewall early-boot' "$units/dexgram-vpn-early.service" >/dev/null
 grep -Fx 'Requires=dexgram-vpn-early.service' "$units/dexgram-vpn.service" >/dev/null
+if [[ $version == *+gui1 ]]; then
+    [[ -x $cli-gui && ! -u $cli-gui && ! -g $cli-gui ]]
+    grep -Fx 'Exec=dexgram-vpn-gui' "$root/usr/share/applications/com.dexgram.VPN.desktop" >/dev/null
+    [[ -s $root/usr/share/icons/hicolor/scalable/apps/com.dexgram.VPN.svg ]]
+    [[ -s $root/usr/share/doc/dexgram-vpn/desktop.md ]]
+    grep -Fx 'ExecStart=/usr/bin/dexgram-vpn internal-desktop' "$units/dexgram-vpn-desktop@.service" >/dev/null
+    grep -Fx 'SocketGroup=dexgram-vpn' "$units/dexgram-vpn-desktop.socket" >/dev/null
+    grep -Fx 'SocketMode=0660' "$units/dexgram-vpn-desktop.socket" >/dev/null
+    dpkg-deb -f "$deb" Depends | grep -F 'libwayland-client0' >/dev/null
+    dpkg-deb -f "$deb" Recommends | grep -F 'libpam-systemd' >/dev/null
+else
+    [[ ! -e $cli-gui && ! -e $units/dexgram-vpn-desktop.socket ]]
+    dpkg-deb -f "$deb" Suggests | grep -F 'libpam-systemd' >/dev/null
+fi
 
 libexec=$root/usr/libexec/dexgram-vpn
 doc=$root/usr/share/doc/dexgram-vpn

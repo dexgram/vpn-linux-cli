@@ -50,6 +50,7 @@ fn binary_name_and_commands() {
     let commands = [
         "login",
         "logout",
+        "profile",
         "status",
         "list",
         "check",
@@ -265,8 +266,8 @@ fn json_help_shows_how_to_query_status_and_servers() -> std::io::Result<()> {
 }
 
 #[test]
-fn only_list_and_status_accept_the_json_flag() {
-    for command in ["list", "servers", "status"] {
+fn read_commands_accept_json_and_mutations_reject_it() {
+    for command in ["list", "servers", "status", "profile"] {
         let help = client().args([command, "--help"]).output().unwrap();
         assert!(help.status.success());
         assert!(String::from_utf8(help.stdout).unwrap().contains("--json"));
@@ -275,6 +276,118 @@ fn only_list_and_status_accept_the_json_flag() {
         let output = client().args([command, "--json"]).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
+    }
+    for args in [
+        &["firewall", "release", "--json"][..],
+        &["lockdown-mode", "set", "off", "--json"],
+        &["profile", "--personal", "--system"],
+        &["profile", "--account-stdin", "--json"],
+        &["status", "--json-version", "2"],
+        &["list", "--json", "--json-version", "3"],
+    ] {
+        let out = client().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn profile_json_only_inspects_local_metadata_and_never_opens_the_keyring() {
+    use serde_json::{Value, json};
+    let temp = TempDir::new();
+    let dir = temp.0.join("dexgram-vpn");
+    let config = dir.join("config.toml");
+    let inspect = |code| {
+        let output = client()
+            .env_remove("DEXGRAM_BACKEND_URL")
+            .env("XDG_CONFIG_HOME", &temp.0)
+            .env("XDG_STATE_HOME", &temp.0)
+            .env("PATH", &temp.0)
+            .args(["profile", "--json", "--personal"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout.last(), Some(&b'\n'));
+        for bytes in [&output.stdout, &output.stderr] {
+            for secret in ["0123456789012345", "aaaabbbb", "different.invalid"] {
+                assert!(!String::from_utf8_lossy(bytes).contains(secret));
+            }
+        }
+        assert!(!dir.join("device-id").exists());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        inspect(0),
+        json!({
+            "version":1,"scope":"personal","account":"missing","protocolPreference":"auto"
+        })
+    );
+    assert!(!dir.exists());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let write = |text| {
+        fs::write(&config, text).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write("protocol = 'http2'\n");
+    assert_eq!(
+        inspect(0),
+        json!({
+            "version":1,"scope":"personal","account":"missing","protocolPreference":"http2"
+        })
+    );
+    write(
+        "storage = 'keyring'\nkey = 'aaaabbbb-cccc-dddd-eeee-aaaabbbbcccc'\nprotocol = 'http3'\n",
+    );
+    assert_eq!(
+        inspect(0),
+        json!({
+            "version":1,"scope":"personal","account":"configured","storage":"keyring","protocolPreference":"http3"
+        })
+    );
+    let file = "storage = 'file'\naccount_id = '0123456789012345'\n";
+    write(file);
+    assert_eq!(
+        inspect(0),
+        json!({
+            "version":1,"scope":"personal","account":"configured","storage":"file","protocolPreference":"auto"
+        })
+    );
+    let unknown = json!({"version":1,"scope":"personal","account":"unavailable"});
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(inspect(1), unknown);
+    write("storage = 'file'\naccount_id = 'broken'\n");
+    assert_eq!(inspect(1), unknown);
+    write(
+        "storage = 'file'\naccount_id = '0123456789012345'\norigin = 'https://different.invalid'\n",
+    );
+    let original = fs::read(&config).unwrap();
+    assert_eq!(inspect(1), unknown);
+    assert_eq!(fs::read(&config).unwrap(), original);
+    fs::remove_file(&config).unwrap();
+    symlink("missing", &config).unwrap();
+    assert_eq!(inspect(1), unknown);
+}
+
+#[test]
+fn version_two_catalog_errors_are_machine_readable_and_v1_stays_empty() {
+    use serde_json::{Value, json};
+    let temp = TempDir::new();
+    for (version, expected) in [("1", None), ("2", Some("accountMissing"))] {
+        let out = client()
+            .env("XDG_CONFIG_HOME", &temp.0)
+            .args(["list", "--personal", "--json", "--json-version", version])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        if let Some(error) = expected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"version":2,"error":error})
+            );
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("Hidden input"));
     }
 }
 
@@ -416,6 +529,18 @@ fn list_json_preserves_filters_order_unicode_and_the_default_table() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("No matching servers."));
+    let v2 = query_catalog(&["list", "ca", "--json", "--json-version", "2"]);
+    assert!(v2.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&v2.stdout).unwrap(),
+        json!({"version":2,"servers":rows})
+    );
+    let missing = query_catalog(&["list", "--json", "--json-version", "2", "NL"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout).unwrap(),
+        json!({"version":2,"error":"noMatchingServers"})
+    );
 }
 
 #[test]
@@ -450,6 +575,39 @@ fn service_commands_fail_before_prompting_without_privileges_or_a_profile() {
                 || error.contains("--account-stdin")
         );
         assert!(!error.contains("api.example.invalid"));
+    }
+}
+
+#[test]
+fn desktop_commands_never_forward_a_custom_origin_or_privileged_overrides() {
+    let response = client()
+        .args(["list", "--system", "--json", "--json-version", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(response.status.code(), Some(1));
+    let document: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({"version":2, "error":"unavailable"})
+    );
+    assert!(!String::from_utf8_lossy(&response.stderr).contains("api.example.invalid"));
+    for opts in [
+        &["--client", "/tmp/rogue"][..],
+        &["--port", "1080"],
+        &["--tun", "--no-killswitch"],
+        &["--tun", "--dns", "192.0.2.1:53"],
+        &["--ipv4-only"],
+    ] {
+        let output = client()
+            .args(["connect", "--system"])
+            .args(opts)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{opts:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("service manages its own"),
+            "{opts:?}"
+        );
     }
 }
 

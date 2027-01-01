@@ -20,7 +20,7 @@ use keyring_core::Entry;
 use crate::http::HttpTransport;
 use crate::selection::{CountrySelection, Destination};
 use crate::trusttunnel::ProtocolChoice;
-use crate::{diagnostic, output, server_list_hint, status, write_catalog};
+use crate::{diagnostic, json, output, server_list_hint, status};
 
 pub use crate::parse_cli;
 pub use tunnel::{TunnelControl, run_managed_tun};
@@ -142,6 +142,7 @@ Use --json after status, list or its alias servers.
 
 Use a saved account or pass one line through a private pipe with --account-stdin.
 Read JSON v1 from stdout and diagnostics from stderr.
+Add --json-version 2 for the confirmed protocol or structured list errors.
 An unavailable status returns JSON and exits with code 1.";
 
 /// Foreground commands in the same order as the Linux CLI.
@@ -219,9 +220,8 @@ impl Action {
 pub struct List {
     #[command(flatten)]
     selection: CountrySelection,
-    /// Print JSON v1. Use a saved account or --account-stdin.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    format: json::Format,
 }
 
 impl List {
@@ -230,10 +230,15 @@ impl List {
     /// # Errors
     /// Reports invalid filters, account, API and output failures.
     fn run(self, host: &Platform, from_stdin: bool) -> Result<()> {
+        let version = self.format.version();
+        json::report_catalog(self.servers(host, from_stdin), version)
+    }
+
+    fn servers(self, host: &Platform, from_stdin: bool) -> Result<Vec<dexgram_core::Server>> {
         let selection = self.selection.resolve()?;
         let filter = selection.filter()?;
         let api = api()?;
-        let prompt = if self.json {
+        let prompt = if self.format.version().is_some() {
             account::Prompt::Never
         } else {
             account::Prompt::IfMissing
@@ -243,7 +248,7 @@ impl List {
         drop(account);
         let catalog = session.catalog_for(&filter)?;
         drop(session);
-        write_catalog(&catalog.into_servers(), self.json)
+        Ok(catalog.into_servers())
     }
 }
 
@@ -376,9 +381,8 @@ impl Connect {
 
 #[derive(Args)]
 pub struct Status {
-    /// Print a versioned snapshot. An unavailable status returns exit code 1.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    format: json::Format,
 }
 
 impl Status {
@@ -390,13 +394,13 @@ impl Status {
         self.write(host.foreground_status())
     }
 
-    /// Preserve the same JSON v1 error and exit-code contract for both owners.
+    /// Preserve the same error and exit-code contract for both owners.
     ///
     /// # Errors
     /// Propagates status and output failures after writing any available JSON.
     pub fn write(self, reply: Result<status::Status>) -> Result<()> {
-        if self.json {
-            status::write_json(reply, io::stdout().lock())
+        if let Some(version) = self.format.version() {
+            status::write_json_version(reply, version, io::stdout().lock())
         } else {
             let status = reply?;
             status.outcome()?;

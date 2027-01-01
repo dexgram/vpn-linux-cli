@@ -34,7 +34,8 @@ pub fn interactive(no_killswitch: bool, block_lan: bool) -> Result<KillSwitch> {
 
 pub fn manage(command: Firewall) -> Result<()> {
     match command {
-        Firewall::Status => {
+        Firewall::Status { json: true } => return crate::report::firewall_status(),
+        Firewall::Status { json: false } => {
             let state = firewall::status()?.unwrap_or_else(|| "absent".into());
             output(format_args!("DexGram firewall policy  {state}"))?;
         }
@@ -74,7 +75,14 @@ pub fn lockdown(command: Lockdown) -> Result<()> {
         Lockdown::Set { value: Switch::On } => {
             firewall::set_lockdown(system_policy()?.unwrap_or_default(), Some(true))?
         }
-        Lockdown::Get => firewall::lockdown(system_policy()?.unwrap_or_default())?,
+        Lockdown::Get { json } => {
+            let result =
+                system_policy().and_then(|policy| firewall::lockdown(policy.unwrap_or_default()));
+            if json {
+                return crate::report::lockdown(result);
+            }
+            result?
+        }
         Lockdown::Reset => firewall::set_lockdown(system_policy()?.unwrap_or_default(), None)?,
     };
     output(format_args!(

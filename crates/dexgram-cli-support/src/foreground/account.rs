@@ -67,7 +67,7 @@ pub(super) fn resolve(
     }
     ensure!(
         matches!(prompt_policy, Prompt::IfMissing),
-        "No personal account saved. Run 'dexgram-vpn login' or use --account-stdin."
+        crate::json::NoSavedAccount::Personal
     );
     prompt()
 }

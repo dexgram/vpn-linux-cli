@@ -26,6 +26,24 @@ and does not enable either unit. `libsecret-tools` and a desktop Secret
 Service are needed for a personal keyring login. A system login works
 without them.
 
+### Optional Linux desktop
+
+The local build `./scripts/build-deb --with-gui` adds the Iced window,
+launcher and desktop units to the same package. It requires systemd 254
+or later. For the 0.1.5 development build, run these commands from
+`target/dist/` on amd64.
+
+```sh
+sha256sum -c dexgram-vpn_0.1.5-1+gui1_amd64.deb.sha256 &&
+sudo apt install ./dexgram-vpn_0.1.5-1+gui1_amd64.deb
+dexgram-vpn-gui
+```
+
+Run the window as your desktop user. The desktop socket starts disabled.
+Follow the [desktop guide](desktop.md#system-vpn-access) to authorize
+system access. The package also installs the guide at
+`/usr/share/doc/dexgram-vpn/desktop.md`.
+
 ### Excluding an application
 
 Packages from 0.1.3 onward also install
@@ -115,7 +133,10 @@ Install the new file with `sudo apt install ./PACKAGE.deb`. The package
 leaves an existing session running. Use `sudo systemctl restart dexgram-vpn`
 from a local console to switch an active service to the new binary.
 
-Before removing, stop foreground sessions and run the following.
+Before removing a desktop build, quit the interface and disable the
+socket with `sudo systemctl disable --now dexgram-vpn-desktop.socket`.
+Remove unneeded group memberships separately. Stop foreground sessions
+and run the following before removing either build.
 
 ```sh
 sudo systemctl disable --now dexgram-vpn.service

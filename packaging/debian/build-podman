@@ -11,10 +11,11 @@ trap 'rm -rf -- "$src"' EXIT
 shopt -s globstar nullglob
 cp --parents -- Cargo.toml Cargo.lock rust-toolchain.toml README.md LICENSE \
     crates/*/Cargo.toml crates/*/src/**/*.rs crates/*/tests/**/*.rs \
+    crates/dexgram-gui/assets/* \
     tests/deb.sh scripts/{build-deb,fetch-engine} examples/config.toml.example \
-    docs/debian.md packaging/debian/{changelog,control,prerm,reload-systemd} \
-    systemd/dexgram-vpn{,-early}.service "$src/"
-if [[ $# == 0 ]]; then
+    docs/{debian,desktop}.md packaging/debian/{changelog,control,prerm,reload-systemd} \
+    systemd/dexgram-vpn*.service systemd/dexgram-vpn-desktop.socket "$src/"
+if [[ " $* " != *" --external-engine "* ]]; then
     # The native builder rechecks the digest before using a cached archive.
     for file in target/libexec/dexgram-vpn/trusttunnel_client-v*-linux-"$(uname -m)".tar.gz; do
         cp --parents -- "$file" "$src/"

@@ -7,11 +7,10 @@ own the system tunnel after the invoking CLI exits.
 All three use the portable Rust core and a [versioned JSON contract](cli-json.md)
 for `list --json` and `status --json`.
 
-The proposed Iced GUI will bundle or locate its platform CLI. On startup it
-will read `status --json` for the relevant user and refresh after each action.
-Only the CLI can confirm the current state. An unreadable reply or an
-unavailable state leaves the GUI in an unknown state. The CLI remains usable
-on its own.
+The [optional Iced desktop](desktop.md) bundles or locates the Linux CLI.
+It reads both personal and system status at startup. Only a successful
+JSON snapshot can confirm the current connection. An unreadable reply
+leaves the affected scope in an unknown state. Each CLI works on its own.
 
 ## What runs today
 
@@ -33,7 +32,8 @@ Automatic selection starts with HTTP/3 and permits one HTTP/2 retry on the
 same gateway after a failed initial probe or a probe timeout. A forced
 transport disables this retry. Both attempts use the same VPN credentials
 and verify the server certificate. The private status includes the active
-transport for human-readable output. Public JSON v1 omits it.
+transport for human-readable output. Public JSON v1 omits it. Version 2
+includes the protocol once confirmed and removes it during recovery.
 
 Personal connections resolve the command-line option first, then the
 `protocol` key of the user's `config.toml`, then automatic selection.
@@ -244,56 +244,86 @@ See the [uninstall guide](native-cli.md#uninstall) for the exact scope.
   the Debian package, NixOS source archive and checksums. Branch pushes
   leave releases untouched.
 
-## How a Linux GUI can delegate to the CLI
+## Linux desktop
 
-The GUI handles user input and displays progress. It can reuse the CLI
-without extracting a `dexgram-linux` crate or linking to a Rust library.
+The [Iced crate](../crates/dexgram-gui/src) owns the window, notification
+area and presentation state. It reuses portable account and domain validation
+from the core. The operating system, profiles, API and engine stay behind
+the CLI. See [desktop setup](desktop.md) and the [JSON contract](cli-json.md).
 
 ```text
-Linux GUI (proposed, optional package)
-    │ launches the installed command
-    ▼
-dexgram-vpn
-    ├── dexgram-core        shared rules, compiled in
-    ├── HTTPS transport     requests to the DexGram backend
-    ├── trusttunnel_client  external VPN engine
-    └── Linux integration   profiles, local control, systemd and firewall
+dexgram-vpn-gui (desktop user)
+    ├── StatusNotifierItem on the user's D-Bus session
+    └── dexgram-vpn (ordinary CLI processes)
+          ├── personal control socket / user systemd instance
+          └── /run/dexgram-vpn-desktop.sock (optional, root:dexgram-vpn 0660)
+                └── one systemd worker per accepted connection
+                      ├── private root control socket and service profile
+                      ├── systemctl → dexgram-vpn.service
+                      └── read-only firewall and lockdown queries
 ```
 
-| User action | Existing command | What the GUI must account for |
-|---|---|---|
-| Sign in | `dexgram-vpn login --account-stdin` | Pipe the number privately. Keep it out of arguments, logs and GUI storage. The personal profile defaults to the keyring. |
-| Browse servers | `dexgram-vpn list --personal --json` | Use the saved account. Listing servers does not register a device. |
-| Connect or switch | `dexgram-vpn connect --personal --city "Silicon Valley"` | A new SOCKS5 connection runs in the foreground. With a saved account, a later command can request a switch. Confirm the resulting state. |
-| Inspect or stop | `dexgram-vpn status --json`, `dexgram-vpn disconnect` | Both address the effective Linux user. Read the state and exit code. A stop request can still be in progress. |
-| Test traffic | `dexgram-vpn check FR` | Starts a temporary proxy and can register a device. Avoid using it for periodic status updates. |
-| Forget the account | `dexgram-vpn logout` | Removes the personal login. The active tunnel, system profile and device ID remain. |
+### Window and command lifecycle
 
-**Personal proxy.** SOCKS5 serves only applications configured to use it.
-Launch the CLI with separate arguments, without a shell. Read its output
-asynchronously and handle shutdown and child exit. A switch request may
-return before the new server connects. Keep reading the foreground
-process's output until exit. A failed connection announcement stops
-the engine and preserves the traffic block on a protected TUN.
+| Module | Responsibility |
+|---|---|
+| [app](../crates/dexgram-gui/src/app.rs) | Iced messages, selected scope, page, pending operation and refresh scheduling |
+| [view](../crates/dexgram-gui/src/view.rs) | French controls, light and dark palettes, data and warning presentation |
+| [model](../crates/dexgram-gui/src/model.rs) | Check CLI versions, document shape, typed states and catalog rows |
+| [cli](../crates/dexgram-gui/src/cli.rs) | Resolve executables, pass separate arguments and private stdin, bound child output and wait for exit |
+| [tray](../crates/dexgram-gui/src/tray.rs) | Session-bus menu, window lifetime and fallback when a panel disappears |
 
-**System VPN.** The [systemd service](systemd.md) can keep TUN running
-after the GUI closes. Its root control socket is separate from the
-desktop user's socket. A personal `status` query cannot establish whether
-the system VPN is connected. Keep the GUI unprivileged and authorize
-system operations individually. Never release the firewall automatically
-on GUI exit. A stopped tunnel can still have
-[blocking rules](firewall.md#recover-after-a-failure).
+Iced runs one status poll at a time. Two asynchronous CLI processes read
+the personal and system scopes. The desktop checks the exit code and the
+requested JSON version. An action initiates a refresh. Its completion alone
+cannot establish that the engine connected, stopped or changed gateways.
+The desktop discards replies from a previous login or superseded action.
+It requests the server catalog on demand and never uses `check` as a
+status probe.
+
+The personal SOCKS5 client runs under `systemd-run --user`. Its standard
+streams point to null devices, so closing the window cannot break a CLI
+announcement or terminate the proxy. The GUI observes startup and the
+eventual command exit. A personal switch uses the current foreground
+client's control socket. Only applications configured to use SOCKS5 are
+covered.
+
+### System delegation
+
+The explicit `--system` commands keep the desktop unprivileged.
+[Desktop requests](../crates/dexgram-cli/src/desktop.rs) use a separate
+socket. The existing per-user control protocol retains its same-UID check.
+The desktop client verifies a root peer. The systemd socket checks group
+membership and hands each accepted connection to a fresh root worker.
+The worker checks the endpoint, its owner and mode, obtains the caller UID
+from the kernel and requires an active local login for changes.
+
+A bounded request describes one allowed operation. The worker validates
+selections again and uses the CLI's existing routines for systemd jobs,
+rollback and safe JSON projection. It returns CLI output followed by one
+byte indicating success, command failure or a missing local login. The
+client reports the command result. A completed error reply does not put
+the systemd worker into a failed state. A truncated reply is an error.
+The worker cannot accept an arbitrary command, account, profile path, engine, API
+origin, DNS or firewall override through the socket.
+
+System login is a separate, explicit administrator operation through
+`pkexec` and an installed CLI. The GUI never elevates a build-tree binary.
+The number travels over a pipe. Neither profile metadata nor the catalog
+returns a credential. Exiting the GUI leaves the service and firewall
+alone. A stopped tunnel can still have [blocking rules](firewall.md#recover-after-a-failure).
 
 ## Roadmap
 
-Track the detailed checklist in [todo.md](../todo.md). The portable core,
-Rust 1.88 migration and Linux JSON v1 are complete. The current milestone
-is to test the [standalone native bundles](native-cli.md) on Windows and
-both Mac architectures.
+Track the detailed checklist in [todo.md](../todo.md). All three CLIs
+share the portable core, JSON v1 and opt-in v2 for lists and status.
+Test the [standalone native bundles](native-cli.md) on Windows and
+both Mac architectures alongside the Linux desktop validation.
 
-Verify the Windows service and native removal on live machines. Then build
-the optional Linux Iced GUI, evaluate shared components and plan the Windows
-firewall integration and macOS privileged helper. Align the public
+Verify the Windows service and native removal on live machines. Exercise
+the Iced desktop on Linux hosts with real display servers and systemd.
+Evaluate shared presentation code for Windows and macOS, the Windows
+firewall integration and a macOS privileged helper. Align the public
 commands across platforms while keeping separate entry points and native
 lifecycle management.
 

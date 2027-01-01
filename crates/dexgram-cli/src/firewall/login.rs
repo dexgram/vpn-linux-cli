@@ -21,7 +21,7 @@ fn loginctl() -> Result<&'static Path> {
         ])
         .map(Path::new)
         .find(|path| path.is_absolute() && path.is_file())
-        .context("Application exclusions require systemd-logind and loginctl.")
+        .context("Local authorization requires systemd-logind and loginctl.")
 }
 
 fn query(args: &[&str]) -> Result<String> {
@@ -63,7 +63,11 @@ fn active_local(uid: u32, sessions: &str) -> bool {
     })
 }
 
-pub(super) fn authorize(uid: u32) -> Result<()> {
+/// Require an active local session for an unprivileged socket peer.
+///
+/// # Errors
+/// Denies access if logind cannot establish the session.
+pub fn authorize(uid: u32) -> Result<()> {
     authorize_with(uid, query)
 }
 
@@ -91,12 +95,12 @@ fn authorize_with(uid: u32, query: impl Fn(&[&str]) -> Result<String>) -> Result
     ];
     ensure!(
         !sessions.trim_ascii().is_empty(),
-        "No session found. Log in locally before excluding an application."
+        "No session found. Log in locally first."
     );
     args.extend(sessions.split_ascii_whitespace());
     ensure!(
         active_local(uid, &query(&args)?),
-        "Application exclusions require an active local user session."
+        "An active local user session is required."
     );
     Ok(())
 }

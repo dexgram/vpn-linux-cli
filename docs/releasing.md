@@ -12,6 +12,12 @@ working tree, including uncommitted changes. It writes the `.deb` and its
 a tag or a release. The amd64 build has been tested on Debian 13. The
 arm64 path still needs testing.
 
+To test the [Linux desktop](desktop.md) locally, run
+`./scripts/build-deb --with-gui` from the full workspace. The resulting
+`+gui1` package includes the GUI, CLI and disabled desktop socket. This
+option also works with `--podman`. The default release package remains
+CLI-only.
+
 The workspace requires Rust and Cargo 1.88 or newer. The release workflow
 and Podman install Debian's `rustup` package. Both read
 [`rust-toolchain.toml`](../rust-toolchain.toml) from the source tree to

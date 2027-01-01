@@ -17,6 +17,9 @@ if [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; t
         echo "DexGram firewall rules are still active. Check 'dexgram-vpn firewall status' before removing the package." >&2
         exit 1
     fi
+    if [ -f /usr/lib/systemd/system/dexgram-vpn-desktop.socket ]; then
+        systemctl disable --now dexgram-vpn-desktop.socket
+    fi
     systemctl disable --no-reload dexgram-vpn.service dexgram-vpn-early.service || true
 fi
 

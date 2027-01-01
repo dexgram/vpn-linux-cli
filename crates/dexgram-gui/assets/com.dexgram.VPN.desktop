@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DexGram VPN
+Comment=Manage the system VPN or a personal SOCKS5 proxy
+Comment[fr]=Gérer le VPN système ou un proxy SOCKS5 personnel
+Exec=dexgram-vpn-gui
+TryExec=dexgram-vpn-gui
+Icon=com.dexgram.VPN
+StartupWMClass=com.dexgram.VPN
+Terminal=false
+Categories=Network;

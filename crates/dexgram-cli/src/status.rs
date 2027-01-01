@@ -1,6 +1,8 @@
 //! Translate Linux engine events into the shared status format.
 use dexgram_cli_support::status::Dns;
-pub use dexgram_cli_support::status::{MAX_REPLY_BYTES, Status, write_json};
+#[cfg(test)]
+pub use dexgram_cli_support::status::write_json;
+pub use dexgram_cli_support::status::{MAX_REPLY_BYTES, Status};
 use dexgram_vpn::{Event, KillSwitch, Mode};
 
 // The socket worker and switch eligibility check read the same snapshot.
@@ -112,6 +114,43 @@ mod tests {
         let actual = serde_json::to_value(status).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), actual);
         actual
+    }
+
+    #[test]
+    fn only_json_v2_exposes_the_current_confirmed_protocol() -> Result<()> {
+        use dexgram_cli_support::{json::Version, status::write_json_version};
+        use dexgram_vpn::Protocol;
+
+        fn public(tracker: &ConnectionStatus, version: Version) -> Result<Value> {
+            let mut out = Vec::new();
+            write_json_version(Ok(tracker.snapshot()), version, &mut out)?;
+            Ok(serde_json::from_slice(&out)?)
+        }
+
+        let mut tracker = ConnectionStatus::default();
+        tracker.observe(&Event::Connecting(&gateway("Québec")));
+        tracker.observe(&Event::Trying(Protocol::Http3));
+        tracker.observe(&Event::Connected(Mode::Socks(1080)));
+        assert!(public(&tracker, Version::V2)?.get("protocol").is_none());
+        tracker.observe(&Event::Recovering);
+        tracker.observe(&Event::Transport(Protocol::Http3));
+        assert!(public(&tracker, Version::V2)?.get("protocol").is_none());
+        tracker.observe(&Event::Connected(Mode::Socks(1080)));
+        let current = public(&tracker, Version::V2)?;
+        assert_eq!(current["version"], 2);
+        assert_eq!(current["protocol"], "http3");
+        let v1 = public(&tracker, Version::V1)?;
+        assert_eq!(v1["version"], 1);
+        assert!(v1.get("protocol").is_none());
+        tracker.observe(&Event::Recovering);
+        assert!(public(&tracker, Version::V2)?.get("protocol").is_none());
+        tracker.observe(&Event::Connected(Mode::Socks(1080)));
+        assert!(public(&tracker, Version::V2)?.get("protocol").is_none());
+        tracker.observe(&Event::Recovering);
+        tracker.observe(&Event::Transport(Protocol::Http2));
+        tracker.observe(&Event::Connected(Mode::Socks(1080)));
+        assert_eq!(public(&tracker, Version::V2)?["protocol"], "http2");
+        Ok(())
     }
 
     #[test]

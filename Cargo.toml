@@ -3,6 +3,7 @@ members = [
     "crates/dexgram-core",
     "crates/dexgram-cli-support",
     "crates/dexgram-cli",
+    "crates/dexgram-gui",
     "crates/dexgram-cli-windows",
     "crates/dexgram-cli-macos",
 ]

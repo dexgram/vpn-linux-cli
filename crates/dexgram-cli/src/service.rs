@@ -91,7 +91,7 @@ fn missing(path: &Path, kind: &str) -> String {
     message
 }
 
-fn directory(path: &Path, create: bool) -> Result<(PrivateDir, &str)> {
+fn profile_path(path: &Path) -> Result<(&Path, &str)> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -100,6 +100,11 @@ fn directory(path: &Path, create: bool) -> Result<(PrivateDir, &str)> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    Ok((parent, name))
+}
+
+fn directory(path: &Path, create: bool) -> Result<(PrivateDir, &str)> {
+    let (parent, name) = profile_path(path)?;
     let dir = PrivateDir::open_path(parent, create)?.with_context(|| missing(path, "directory"))?;
     Ok((dir, name))
 }
@@ -146,6 +151,25 @@ impl ServiceConfig {
             .read(name, MAX_PROFILE)?
             .with_context(|| missing(path, "file"))?;
         Self::parse(&text)
+    }
+
+    /// Inspect a saved profile without creating files or waiting on an editor.
+    /// Service startup itself uses [`Self::load`] while the activator holds the
+    /// directory lock, so it can read the settings being tested for activation.
+    ///
+    /// # Errors
+    /// Rejects busy, unsafe and malformed profiles. Only absence returns `None`.
+    pub fn inspect(path: &Path) -> Result<Option<Self>> {
+        let (parent, name) = profile_path(path)?;
+        let Some(dir) = PrivateDir::open_path(parent, false)? else {
+            return Ok(None);
+        };
+        let dir = dir
+            .try_lock()?
+            .context("The service profile is busy. Try again.")?;
+        dir.try_read(name, MAX_PROFILE)?
+            .map(|text| Self::parse(&text))
+            .transpose()
     }
 
     /// Keep a private, locked copy of the old profile until the service is ready.

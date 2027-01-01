@@ -1,7 +1,9 @@
 mod cli;
 mod control;
+mod desktop;
 mod firewall_cli;
 mod identity;
+mod report;
 mod status;
 mod systemd;
 
@@ -19,7 +21,8 @@ use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 
 use cli::{Action, Cli, diagnostic, output};
-use dexgram_cli_support::{parse_cli, write_catalog};
+use desktop::Request;
+use dexgram_cli_support::{json, parse_cli};
 use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
     Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ProtocolChoice,
@@ -130,7 +133,7 @@ fn resolve_account(
         });
     }
     if matches!(missing, MissingAccount::RequireLogin) {
-        anyhow::bail!("No personal account saved. Run 'dexgram-vpn login' or use --account-stdin.");
+        anyhow::bail!(json::NoSavedAccount::Personal);
     }
     if matches!(missing, MissingAccount::CheckService)
         && !geteuid().is_root()
@@ -241,6 +244,13 @@ fn run(args: Cli) -> Result<()> {
     match args.action {
         Action::InternalDeviceId { existing_only } => identity::send_to_parent(existing_only),
         Action::InternalAccount { origin } => Account::send_saved_to_parent(origin.as_deref()),
+        Action::InternalDesktop => desktop::serve(),
+        Action::Firewall {
+            command: cli::Firewall::Status { json: true },
+        } => Request::Firewall {}.run(),
+        Action::LockdownMode {
+            command: cli::Lockdown::Get { json: true },
+        } => Request::Lockdown {}.run(),
         Action::Firewall { command } => firewall_cli::manage(command),
         Action::LockdownMode { command } => firewall_cli::lockdown(command),
         Action::Login {
@@ -257,11 +267,30 @@ fn run(args: Cli) -> Result<()> {
                 output("No saved account.")
             }
         }
-        Action::Status { json: true } => {
-            status::write_json(control::structured_status(), io::stdout().lock())
+        Action::InspectProfile { profile, json } => {
+            ensure!(
+                !from_stdin,
+                "Profile inspection does not accept --account-stdin."
+            );
+            if profile.system {
+                return Request::Profile { json }.run();
+            }
+            identity::manage_as_caller()?;
+            report::profile(false, json)
         }
-        Action::Status { json: false } => show_status(control::status()?),
-        Action::Disconnect => show_status(control::disconnect()?),
+        Action::Status {
+            system: true,
+            format,
+        } => Request::Status {
+            version: format.version(),
+        }
+        .run(),
+        Action::Status {
+            system: false,
+            format,
+        } => show_connection(format.version()),
+        Action::Disconnect { system: true } => Request::Disconnect {}.run(),
+        Action::Disconnect { system: false } => show_status(control::disconnect()?),
         Action::Service {
             config,
             check_config,
@@ -269,11 +298,35 @@ fn run(args: Cli) -> Result<()> {
         Action::List {
             selection,
             profile,
-            json,
-        } => list(&selection.resolve()?, &profile, from_stdin, json),
+            format,
+        } => {
+            let version = format.version();
+            let selection = match selection.resolve() {
+                Ok(selection) => selection,
+                Err(error) => return json::report_catalog(Err(error), version),
+            };
+            if profile.system {
+                return Request::List { selection, version }.run();
+            }
+            json::report_catalog(
+                list(&selection, &profile, from_stdin, version.is_some()),
+                version,
+            )
+        }
         Action::Check { selection, tunnel } => check(&selection.resolve()?, &tunnel, from_stdin),
         Action::Connect(opts) => start_connection(opts, from_stdin),
         Action::Json => output(cli::JSON_HELP),
+    }
+}
+
+fn show_connection(version: Option<json::Version>) -> Result<()> {
+    match version {
+        Some(version) => dexgram_cli_support::status::write_json_version(
+            control::structured_status(),
+            version,
+            io::stdout().lock(),
+        ),
+        None => show_status(control::status()?),
     }
 }
 
@@ -364,16 +417,26 @@ fn service(config: std::path::PathBuf, check_config: bool, from_stdin: bool) -> 
     .map(drop)
 }
 
-fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool, json: bool) -> Result<()> {
-    let servers = if profile.use_system(from_stdin)? {
-        Client::check_service_env()?;
-        let config = ServiceConfig::load(Path::new(ServiceConfig::PATH))?;
-        if let control::ServiceCatalog::Ready(catalog) = control::system_catalog()? {
-            diagnostic("Using the running service's server list. Loads are from connection time.");
-            catalog.matching(selection)?.into_servers()
-        } else {
-            Client::for_service()?.list(config.account, selection)?
-        }
+fn system_list(selection: &Selection) -> Result<Vec<dexgram_core::Server>> {
+    Client::check_service_env()?;
+    let config = ServiceConfig::inspect(Path::new(ServiceConfig::PATH))?
+        .ok_or(json::NoSavedAccount::System)?;
+    if let control::ServiceCatalog::Ready(catalog) = control::system_catalog()? {
+        diagnostic("Using the running service's server list. Loads are from connection time.");
+        Ok(catalog.matching(selection)?.into_servers())
+    } else {
+        Client::for_service()?.list(config.account, selection)
+    }
+}
+
+fn list(
+    selection: &Selection,
+    profile: &cli::Profile,
+    from_stdin: bool,
+    json: bool,
+) -> Result<Vec<dexgram_core::Server>> {
+    if profile.use_system(from_stdin)? {
+        system_list(selection)
     } else {
         let client = interactive_client()?;
         let missing = if json {
@@ -386,9 +449,8 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool, json: b
         } else {
             resolve_account(&client.origin(), false, missing)?.account
         };
-        client.list(account, selection)?
-    };
-    write_catalog(&servers, json)
+        client.list(account, selection)
+    }
 }
 
 fn check(selection: &Selection, opts: &cli::Tunnel, from_stdin: bool) -> Result<()> {
@@ -417,13 +479,18 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
         && !no_killswitch
         && !block_lan
         && dns.is_empty();
-    if profile.use_system(from_stdin)? {
+    if profile.system || profile.use_system(from_stdin)? {
         ensure!(
             location_only,
             "The service manages its own engine, port, IP, firewall and DNS settings. Edit {} or use --personal.",
             ServiceConfig::PATH
         );
-        return systemd::connect(&selection, tun, opts.protocol);
+        return Request::Connect {
+            selection,
+            tun,
+            protocol: opts.protocol,
+        }
+        .run();
     }
     let (mode, tun_settings) = if tun {
         let policy = firewall_cli::interactive(no_killswitch, block_lan)?;

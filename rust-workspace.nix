@@ -13,4 +13,14 @@ assert lib.assertMsg
   inherit (package) version;
   inherit (pkgs.rustPlatform) buildRustPackage;
   tools = [ cargo rustc pkgs.rustfmt pkgs.clippy ];
+  # Iced loads these at runtime in both the development shell and the package.
+  desktopLibraries = [
+    pkgs.wayland
+    pkgs.libxkbcommon
+    (pkgs.libx11 or pkgs.xorg.libX11)
+    (pkgs.libxcursor or pkgs.xorg.libXcursor)
+    (pkgs.libxi or pkgs.xorg.libXi)
+    (pkgs.libxrandr or pkgs.xorg.libXrandr)
+    (pkgs.libxcb or pkgs.xorg.libxcb)
+  ];
 }

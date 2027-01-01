@@ -7,6 +7,12 @@ as root, reads `/etc/dexgram-vpn/config.toml` and keeps its device ID in
 [Debian package guide](debian.md) or the
 [source installation for other systemd hosts](#alternative-installation-on-a-conventional-systemd-host).
 
+To manage this service from Iced or an unprivileged CLI, follow the
+[desktop access instructions](desktop.md#system-vpn-access). The optional
+`dexgram-vpn-desktop.socket` grants a dedicated group status and catalog
+access. Starting, changing or stopping the VPN also requires an active
+local login. The service can operate with the desktop socket disabled.
+
 **Use a local console for the first TUN connection.** It changes system routes
 and DNS and can disconnect SSH. A foreground TUN connection and the system
 service share the root control socket. Stop the foreground connection first.

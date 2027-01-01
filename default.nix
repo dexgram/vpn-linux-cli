@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> { }, withKeyring ? false }:
+{ pkgs ? import <nixpkgs> { }, withGui ? false, withKeyring ? withGui }:
 
 let
   inherit (pkgs) lib;
@@ -24,8 +24,8 @@ workspace.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
-  # Install only the two Linux executables, even when Cargo builds the workspace.
-  cargoBuildFlags = [ "-p" "dexgram-cli" ];
+  cargoBuildFlags = [ "-p" "dexgram-cli" ] ++ lib.optionals withGui [ "-p" "dexgram-gui" ];
+  cargoTestFlags = [ "--workspace" ] ++ lib.optionals (!withGui) [ "--exclude" "dexgram-gui" ];
   # Resolve privileged tools without consulting the calling user's PATH.
   DEXGRAM_TRUSTTUNNEL = "${client}/bin/trusttunnel_client";
   DEXGRAM_SECRET_TOOL = lib.optionalString withKeyring "${pkgs.libsecret}/bin/secret-tool";
@@ -38,7 +38,7 @@ workspace.buildRustPackage {
     test -x "$out/bin/dexgram-vpn-exclude"
     install -Dm644 LICENSE "$out/share/licenses/dexgram-vpn/LICENSE"
     install -Dm644 examples/config.toml.example "$out/share/dexgram-vpn/config.toml.example"
-    for unit in systemd/dexgram-vpn*.service; do
+    for unit in systemd/dexgram-vpn{,-early}.service ${lib.optionalString withGui "systemd/dexgram-vpn-desktop@.service"}; do
       dest="$out/lib/systemd/system/$(basename "$unit")"
       install -Dm644 "$unit" "$dest"
       substituteInPlace "$dest" \
@@ -46,6 +46,12 @@ workspace.buildRustPackage {
     done
     wrapProgram "$out/bin/dexgram-vpn" \
       --prefix PATH : ${lib.makeBinPath runtime}
+  '' + lib.optionalString withGui ''
+    install -Dm644 systemd/dexgram-vpn-desktop.socket "$out/lib/systemd/system/dexgram-vpn-desktop.socket"
+    install -Dm644 crates/dexgram-gui/assets/com.dexgram.VPN.desktop "$out/share/applications/com.dexgram.VPN.desktop"
+    install -Dm644 crates/dexgram-gui/assets/logo.svg "$out/share/icons/hicolor/scalable/apps/com.dexgram.VPN.svg"
+    wrapProgram "$out/bin/dexgram-vpn-gui" \
+      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath workspace.desktopLibraries}
   '';
   meta = {
     inherit (cli) description;

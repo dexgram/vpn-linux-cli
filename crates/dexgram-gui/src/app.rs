@@ -1,0 +1,818 @@
+//! Iced owns the presentation state. A command completion only schedules a
+//! refresh. It cannot turn a connection green or clear a firewall warning.
+use std::time::Duration;
+
+use dexgram_core::Account;
+use iced::{Subscription, Task, Theme, futures::future::join, system, theme, time, window};
+use zeroize::Zeroizing;
+
+use crate::cli::{self, Action};
+use crate::model::{
+    Failure, Location, Lockdown, Mode, Profile, Protocol, Rules, Scope, Server, Status,
+};
+use crate::tray::{self, Event, Panel};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const BACKGROUND_INTERVAL: Duration = Duration::from_secs(10);
+const SETTINGS_INTERVAL: Duration = Duration::from_secs(30);
+// Same upper bound as the CLI's account input. Never submit a truncated value.
+const MAX_ACCOUNT_BYTES: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Connection,
+    Servers,
+    Account,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Connect,
+    Disconnect,
+    AddAccount,
+    Refresh,
+    Wait,
+}
+
+impl Control {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connect => "Se connecter",
+            Self::Disconnect => "Déconnecter",
+            Self::AddAccount => "Ajouter un compte",
+            Self::Refresh => "Réessayer",
+            Self::Wait => "Veuillez patienter…",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Ui {
+    Minimize,
+    Open(Page),
+    Scope(Scope),
+    Appearance(Appearance),
+    Protocol(Protocol),
+    Control(Control),
+    Search(String),
+    Results(usize),
+    Reload,
+    Select(Option<usize>),
+    Number(Zeroizing<String>),
+    Save,
+    ConfirmForget(bool),
+    Forget,
+}
+
+pub enum Message {
+    Ui(Ui),
+    Tray(Event),
+    Theme(theme::Mode),
+    Tick,
+    SettingsTick,
+    Snapshot {
+        revision: u64,
+        system: Status,
+        personal: Status,
+    },
+    Profile(u64, Result<Profile, Failure>),
+    Servers(u64, Result<Vec<Server>, Failure>),
+    Protection(Result<Rules, Failure>, Result<Lockdown, Failure>),
+    Finished(u64, Result<(), Failure>),
+}
+
+pub enum Catalog {
+    Idle,
+    Loading,
+    Ready(Vec<Server>),
+    Failed(Failure),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    StartProxy,
+    Connect,
+    Disconnect,
+    Save,
+    Forget,
+    ConfirmStatus,
+}
+
+// Coalesce repeated requests while keeping a refresh requested during a
+// state transition. A delayed pre-disconnect probe must not overwrite it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Idle,
+    Running,
+    Repeat,
+}
+
+impl Probe {
+    fn start(&mut self) -> bool {
+        let start = *self == Self::Idle;
+        *self = if start { Self::Running } else { Self::Repeat };
+        start
+    }
+
+    fn needs_refresh(&mut self) -> bool {
+        std::mem::replace(self, Self::Idle) == Self::Repeat
+    }
+}
+
+pub struct App {
+    pub panel: Panel,
+    pub page: Page,
+    pub scope: Scope,
+    pub appearance: Appearance,
+    system_theme: theme::Mode,
+    system: Status,
+    personal: Status,
+    pub ready: bool,
+    polling: bool,
+    protection_probe: Probe,
+    profile_probe: Probe,
+    pub rules: Rules,
+    pub lockdown: Result<Lockdown, Failure>,
+    pub profile: Option<Profile>,
+    pub catalog: Catalog,
+    pub search: String,
+    pub results_offset: usize,
+    pub selection: Option<Location>,
+    pub protocol: Option<Protocol>,
+    pub number: Zeroizing<String>,
+    pub confirm_forget: bool,
+    pub pending: Option<Pending>,
+    pub failure: Option<Failure>,
+    // Profile and catalog replies must belong to this login. A status taken
+    // before an action completed cannot supersede the subsequent refresh.
+    login_revision: u64,
+    action_revision: u64,
+}
+
+impl App {
+    pub fn new(icons: tray::Icons) -> (Self, Task<Message>) {
+        let (panel, task) = Panel::new(icons);
+        let mut app = Self {
+            panel,
+            page: Page::Connection,
+            scope: Scope::System,
+            appearance: Appearance::System,
+            system_theme: theme::Mode::None,
+            system: Status::Unavailable,
+            personal: Status::Unavailable,
+            ready: false,
+            polling: false,
+            protection_probe: Probe::Idle,
+            profile_probe: Probe::Idle,
+            rules: Rules::Unavailable,
+            lockdown: Err(Failure::Unavailable),
+            profile: None,
+            catalog: Catalog::Idle,
+            search: String::new(),
+            results_offset: 0,
+            selection: None,
+            protocol: None,
+            number: Zeroizing::default(),
+            confirm_forget: false,
+            pending: None,
+            failure: None,
+            login_revision: 0,
+            action_revision: 0,
+        };
+        let tasks = Task::batch([
+            task.map(Message::Tray),
+            app.poll(),
+            system::theme().map(Message::Theme),
+        ]);
+        (app, tasks)
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let period = if self.panel.hidden() && self.pending.is_none() {
+            BACKGROUND_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
+        Subscription::batch([
+            time::every(period).map(|_| Message::Tick),
+            time::every(SETTINGS_INTERVAL).map(|_| Message::SettingsTick),
+            system::theme_changes().map(Message::Theme),
+            window::close_requests().map(|id| Message::Tray(Event::Close(id))),
+        ])
+    }
+
+    pub fn theme(&self) -> Theme {
+        match self.appearance {
+            Appearance::Dark => Theme::Dark,
+            Appearance::System if self.system_theme == theme::Mode::Dark => Theme::Dark,
+            _ => Theme::Light,
+        }
+    }
+
+    pub fn status(&self, scope: Scope) -> &Status {
+        match scope {
+            Scope::System => &self.system,
+            Scope::Personal => &self.personal,
+        }
+    }
+
+    pub fn control(&self) -> Control {
+        if !self.ready || self.pending.is_some() {
+            return Control::Wait;
+        }
+        match self.status(self.scope) {
+            Status::Stopping => Control::Wait,
+            Status::Unavailable => Control::Refresh,
+            Status::Disconnected => match self.profile {
+                None => Control::Wait,
+                Some(Profile::Missing { .. }) => Control::AddAccount,
+                Some(
+                    Profile::Configured {
+                        mode: Some(Mode::Socks5),
+                        ..
+                    }
+                    | Profile::Unavailable,
+                ) => Control::Refresh,
+                Some(Profile::Configured { .. }) => Control::Connect,
+            },
+            _ => Control::Disconnect,
+        }
+    }
+
+    pub fn can_edit_login(&self) -> bool {
+        self.ready
+            && self.pending.is_none()
+            && matches!(self.status(self.scope), Status::Disconnected)
+            && matches!(
+                self.profile,
+                Some(Profile::Configured { .. } | Profile::Missing { .. })
+            )
+    }
+
+    pub fn can_select(&self) -> bool {
+        matches!(self.control(), Control::Connect)
+            || (self.pending.is_none()
+                && matches!(self.status(self.scope), Status::Connected { .. })
+                && matches!(
+                    self.profile,
+                    Some(Profile::Configured {
+                        mode: None | Some(Mode::Tun),
+                        ..
+                    })
+                ))
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.panel
+            .refresh(self.scope, self.control(), self.status(self.scope));
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tray(event) => return self.tray(event),
+            Message::Tick => return self.poll(),
+            Message::SettingsTick => {
+                if self.ready && self.pending.is_none() && !self.panel.hidden() {
+                    return self.refresh();
+                }
+            }
+            Message::Theme(mode) => self.system_theme = mode,
+            Message::Ui(ui) => return self.interact(ui),
+            Message::Snapshot {
+                revision,
+                system,
+                personal,
+            } => {
+                self.polling = false;
+                if revision != self.action_revision {
+                    return self.poll();
+                }
+                return self.snapshot(system, personal);
+            }
+            Message::Profile(id, result) if id == self.login_revision => {
+                if self.profile_probe.needs_refresh() {
+                    return self.inspect_profile();
+                }
+                self.profile = Some(match result {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        if error == Failure::NotInstalled {
+                            self.failure = Some(error);
+                        }
+                        Profile::Unavailable
+                    }
+                });
+            }
+            Message::Servers(id, result) if id == self.login_revision => {
+                self.catalog = match result {
+                    Ok(servers) => Catalog::Ready(servers),
+                    Err(error) => Catalog::Failed(error),
+                };
+            }
+            Message::Protection(rules, lockdown) => {
+                if self.protection_probe.needs_refresh() {
+                    return self.protection();
+                }
+                self.rules = rules.unwrap_or(Rules::Unavailable);
+                self.lockdown = lockdown;
+            }
+            Message::Finished(id, result) if id == self.action_revision => {
+                return self.finish(result);
+            }
+            // Late completion from a previous login, proxy or scope.
+            Message::Profile(..) | Message::Servers(..) | Message::Finished(..) => {}
+        }
+        Task::none()
+    }
+
+    fn tray(&mut self, event: Event) -> Task<Message> {
+        match event {
+            Event::Control(scope, control) => {
+                if scope != self.scope || control != self.control() {
+                    return self.panel.show().map(Message::Tray);
+                }
+                let action = self.activate(control);
+                match control {
+                    Control::AddAccount | Control::Refresh => {
+                        Task::batch([self.panel.show().map(Message::Tray), action])
+                    }
+                    _ => action,
+                }
+            }
+            Event::Show => Task::batch([
+                self.panel.show().map(Message::Tray),
+                self.poll(),
+                self.refresh(),
+            ]),
+            _ => {
+                if matches!(event, Event::Close(_)) {
+                    self.number = Zeroizing::default();
+                }
+                self.panel.handle(event).map(Message::Tray)
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Task<Message> {
+        if self.polling {
+            return Task::none();
+        }
+        self.polling = true;
+        let revision = self.action_revision;
+        Task::perform(
+            join(cli::status(Scope::System), cli::status(Scope::Personal)),
+            move |(system, personal)| Message::Snapshot {
+                revision,
+                system,
+                personal,
+            },
+        )
+    }
+
+    fn snapshot(&mut self, system: Status, personal: Status) -> Task<Message> {
+        let changed = std::mem::discriminant(&system) != std::mem::discriminant(&self.system);
+        self.system = system;
+        self.personal = personal;
+        if !self.ready {
+            self.ready = true;
+            if !self.system.active()
+                && (self.personal.active()
+                    || matches!(self.system, Status::Unavailable)
+                        && !matches!(self.personal, Status::Unavailable))
+            {
+                self.scope = Scope::Personal;
+            }
+            return self.refresh();
+        }
+        // systemd-run --wait may outlive this window. Once the personal
+        // control socket is up, the user can disconnect without waiting for exit.
+        if self.pending == Some(Pending::ConfirmStatus)
+            || self.pending == Some(Pending::StartProxy) && self.personal.active()
+        {
+            self.pending = None;
+        }
+        if changed {
+            return self.protection();
+        }
+        Task::none()
+    }
+
+    fn protection(&mut self) -> Task<Message> {
+        if !self.protection_probe.start() {
+            return Task::none();
+        }
+        Task::perform(join(cli::rules(), cli::lockdown()), |(rules, lockdown)| {
+            Message::Protection(rules, lockdown)
+        })
+    }
+
+    fn inspect_profile(&mut self) -> Task<Message> {
+        if !self.profile_probe.start() {
+            return Task::none();
+        }
+        let id = self.login_revision;
+        Task::perform(cli::profile(self.scope), move |result| {
+            Message::Profile(id, result)
+        })
+    }
+
+    fn refresh(&mut self) -> Task<Message> {
+        let profile = self.inspect_profile();
+        let protection = if self.scope == Scope::System {
+            self.protection()
+        } else {
+            Task::none()
+        };
+        Task::batch([profile, protection])
+    }
+
+    fn load_servers(&mut self) -> Task<Message> {
+        if matches!(self.catalog, Catalog::Loading) {
+            return Task::none();
+        }
+        self.catalog = Catalog::Loading;
+        self.results_offset = 0;
+        let id = self.login_revision;
+        Task::perform(cli::servers(self.scope), move |result| {
+            Message::Servers(id, result)
+        })
+    }
+
+    fn clear_login(&mut self) {
+        self.login_revision += 1;
+        self.profile_probe = Probe::Idle;
+        self.profile = None;
+        self.catalog = Catalog::Idle;
+        self.selection = None;
+        self.protocol = None;
+        self.search.clear();
+        self.results_offset = 0;
+        self.number = Zeroizing::default();
+        self.confirm_forget = false;
+    }
+
+    fn open(&mut self, page: Page) -> Task<Message> {
+        self.page = page;
+        self.number = Zeroizing::default();
+        self.confirm_forget = false;
+        self.failure = None;
+        match page {
+            Page::Servers if matches!(self.catalog, Catalog::Idle) => self.load_servers(),
+            Page::Account => self.refresh(),
+            Page::Settings => self.protection(),
+            _ => Task::none(),
+        }
+    }
+
+    fn interact(&mut self, ui: Ui) -> Task<Message> {
+        match ui {
+            Ui::Minimize => {
+                self.number = Zeroizing::default();
+                return self.panel.minimize().map(Message::Tray);
+            }
+            Ui::Appearance(appearance) => self.appearance = appearance,
+            _ if !self.ready => {}
+            Ui::Open(page) => return self.open(page),
+            Ui::Search(query) => {
+                self.search = query;
+                self.results_offset = 0;
+            }
+            Ui::Results(offset) => self.results_offset = offset,
+            Ui::Reload => return self.load_servers(),
+            Ui::Number(number) => {
+                if number.len() > MAX_ACCOUNT_BYTES {
+                    self.number = Zeroizing::default();
+                    self.failure = Some(Failure::InvalidNumber);
+                } else {
+                    self.number = number;
+                    self.failure = None;
+                }
+            }
+            Ui::ConfirmForget(confirm) => self.confirm_forget = confirm,
+            _ if self.pending.is_some() => {}
+            Ui::Scope(scope) => {
+                self.scope = scope;
+                self.action_revision += 1;
+                self.clear_login();
+                self.failure = None;
+                return self.refresh();
+            }
+            Ui::Protocol(protocol) => self.protocol = Some(protocol),
+            Ui::Control(control) if control == self.control() => return self.activate(control),
+            Ui::Select(index) if self.can_select() => return self.select(index),
+            Ui::Save if self.can_edit_login() => return self.save(),
+            Ui::Forget
+                if self.confirm_forget
+                    && self.can_edit_login()
+                    && self.scope == Scope::Personal =>
+            {
+                self.confirm_forget = false;
+                return self.start(Pending::Forget, Action::ForgetPersonal);
+            }
+            Ui::Control(_) | Ui::Select(_) | Ui::Save | Ui::Forget => {}
+        }
+        Task::none()
+    }
+
+    fn activate(&mut self, control: Control) -> Task<Message> {
+        match control {
+            Control::AddAccount => self.open(Page::Account),
+            Control::Refresh => {
+                self.failure = None;
+                Task::batch([self.poll(), self.refresh()])
+            }
+            Control::Connect => self.connect(),
+            Control::Disconnect => self.start(Pending::Disconnect, Action::Disconnect),
+            Control::Wait => Task::none(),
+        }
+    }
+
+    fn select(&mut self, index: Option<usize>) -> Task<Message> {
+        self.selection = match index {
+            Some(index) => {
+                let Catalog::Ready(servers) = &self.catalog else {
+                    return Task::none();
+                };
+                let Some(server) = servers.get(index) else {
+                    return Task::none();
+                };
+                Some(server.location.clone())
+            }
+            None => None,
+        };
+        self.page = Page::Connection;
+        self.failure = None;
+        if self.status(self.scope).active() && self.selection.is_some() {
+            self.connect()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn connect(&mut self) -> Task<Message> {
+        let server = self
+            .selection
+            .as_ref()
+            .map(|location| location.domain.clone());
+        // A running personal client accepts destination changes only.
+        let protocol = if self.status(self.scope).active() {
+            None
+        } else {
+            self.protocol
+        };
+        // Even a switch can launch a new foreground proxy if the old one
+        // exits between reading its status and submitting the request.
+        let pending = match self.scope {
+            Scope::Personal => Pending::StartProxy,
+            Scope::System => Pending::Connect,
+        };
+        self.start(pending, Action::Connect { server, protocol })
+    }
+
+    fn save(&mut self) -> Task<Message> {
+        let parsed = Account::parse(&self.number);
+        self.number = Zeroizing::default();
+        match parsed {
+            Ok(account) => self.start(Pending::Save, Action::Login(account)),
+            Err(_) => {
+                self.failure = Some(Failure::InvalidNumber);
+                Task::none()
+            }
+        }
+    }
+
+    fn start(&mut self, pending: Pending, action: Action) -> Task<Message> {
+        self.pending = Some(pending);
+        self.failure = None;
+        self.action_revision += 1;
+        let id = self.action_revision;
+        Task::perform(cli::act(self.scope, action), move |result| {
+            Message::Finished(id, result)
+        })
+    }
+
+    fn finish(&mut self, result: Result<(), Failure>) -> Task<Message> {
+        if matches!(self.pending.take(), Some(Pending::Save | Pending::Forget)) {
+            self.clear_login();
+        } else {
+            // Hold the button until a post-command snapshot has arrived.
+            self.pending = Some(Pending::ConfirmStatus);
+        }
+        if let Err(error) = result {
+            self.failure = Some(error);
+        }
+        self.action_revision += 1;
+        Task::batch([self.poll(), self.refresh()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Connection, Dns, Storage};
+
+    fn test_app() -> App {
+        let (mut app, _) = App::new(tray::Icons::load().unwrap());
+        let _poll = app.update(Message::Snapshot {
+            revision: 0,
+            system: Status::Disconnected,
+            personal: Status::Disconnected,
+        });
+        let _profile = app.update(Message::Profile(
+            0,
+            Ok(Profile::Configured {
+                mode: Some(Mode::Tun),
+                storage: Storage::File,
+                protocol_preference: Protocol::Auto,
+            }),
+        ));
+        app
+    }
+
+    fn location() -> Location {
+        Location {
+            city: Some("Québec".into()),
+            country: "CA".into(),
+            domain: "ca.test".into(),
+        }
+    }
+
+    #[test]
+    fn changing_scope_discards_selection_input_and_outstanding_replies() {
+        let mut app = test_app();
+        app.selection = Some(location());
+        app.number = Zeroizing::new("not an account".into());
+        let _lookup = app.update(Message::Ui(Ui::Scope(Scope::Personal)));
+        let _old_profile = app.update(Message::Profile(
+            0,
+            Ok(Profile::Missing {
+                protocol_preference: None,
+            }),
+        ));
+        let _old_servers = app.update(Message::Servers(0, Err(Failure::AccountRejected)));
+        assert!(app.profile.is_none());
+        assert!(matches!(app.catalog, Catalog::Idle));
+        assert!(app.selection.is_none());
+        assert!(app.number.is_empty());
+        assert!(app.control() == Control::Wait);
+    }
+
+    #[test]
+    fn a_successful_command_does_not_confirm_a_connection_or_a_firewall_state() {
+        let mut app = test_app();
+        let _connect = app.update(Message::Ui(Ui::Control(Control::Connect)));
+        assert!(app.control() == Control::Wait);
+        let _finish = app.update(Message::Finished(1, Ok(())));
+        assert!(app.control() == Control::Wait);
+        assert!(matches!(app.system, Status::Disconnected));
+        assert!(matches!(app.rules, Rules::Unavailable));
+        let _stale = app.update(Message::Snapshot {
+            revision: 0,
+            system: Status::Stopping,
+            personal: Status::Disconnected,
+        });
+        assert!(matches!(app.system, Status::Disconnected));
+        let _new_poll = app.update(Message::Snapshot {
+            revision: 2,
+            system: Status::Unavailable,
+            personal: Status::Disconnected,
+        });
+        assert!(app.scope == Scope::System);
+        assert!(app.control() == Control::Refresh);
+    }
+
+    #[test]
+    fn the_confirmed_server_always_takes_priority_over_a_requested_switch() {
+        let mut app = test_app();
+        app.system = Status::Connected {
+            server: location(),
+            connection: Connection::Tun {
+                kill_switch: true,
+                dns: Dns::Default,
+                dns_warning: false,
+                lan_dns_only: false,
+            },
+            protocol: Some(Protocol::Http3),
+        };
+        let other = Location {
+            domain: "other.test".into(),
+            ..location()
+        };
+        app.catalog = Catalog::Ready(vec![Server {
+            location: other,
+            premium_only: false,
+            load_rate: 10,
+        }]);
+        let _switch = app.update(Message::Ui(Ui::Select(Some(0))));
+        assert_eq!(app.selection.as_ref().unwrap().domain, "other.test");
+        assert_eq!(app.status(app.scope).location().unwrap().domain, "ca.test");
+        assert!(app.pending == Some(Pending::Connect));
+        assert!(!app.can_edit_login());
+    }
+
+    #[test]
+    fn an_active_personal_proxy_can_stop_before_its_watcher_exits() {
+        let mut app = test_app();
+        app.scope = Scope::Personal;
+        let _launch = app.update(Message::Ui(Ui::Control(Control::Connect)));
+        assert!(app.pending == Some(Pending::StartProxy));
+        let _report = app.update(Message::Snapshot {
+            revision: 1,
+            system: Status::Unavailable,
+            personal: Status::Connecting { server: None },
+        });
+        assert!(app.control() == Control::Disconnect);
+        let _stop = app.update(Message::Ui(Ui::Control(Control::Disconnect)));
+        let _late = app.update(Message::Finished(1, Err(Failure::Unavailable)));
+        assert!(app.pending == Some(Pending::Disconnect));
+        assert!(app.failure.is_none());
+    }
+
+    #[test]
+    fn invalid_or_oversized_input_cannot_submit_a_partial_account() {
+        let mut app = test_app();
+        for input in [
+            "01234567890123456".to_owned(),
+            format!("0123456789012345{}", " ".repeat(128)),
+        ] {
+            let _edit = app.update(Message::Ui(Ui::Number(Zeroizing::new(input))));
+            let _save = app.update(Message::Ui(Ui::Save));
+            assert_eq!(app.failure, Some(Failure::InvalidNumber));
+            assert!(app.pending.is_none());
+            assert!(app.number.is_empty());
+        }
+    }
+
+    #[test]
+    fn startup_prefers_the_active_session_and_never_acts_on_a_stale_menu() {
+        let (mut app, _) = App::new(tray::Icons::load().unwrap());
+        let _poll = app.update(Message::Snapshot {
+            revision: 0,
+            system: Status::Disconnected,
+            personal: Status::Connecting { server: None },
+        });
+        assert!(app.scope == Scope::Personal);
+        assert!(app.control() == Control::Disconnect);
+        for (scope, action) in [
+            (Scope::System, Control::Disconnect),
+            (Scope::Personal, Control::Connect),
+        ] {
+            let _show = app.update(Message::Tray(Event::Control(scope, action)));
+            assert!(app.pending.is_none());
+            assert_eq!(app.action_revision, 0);
+        }
+    }
+
+    #[test]
+    fn a_restarted_proxy_remains_controllable_if_it_exited_during_a_switch() {
+        let mut app = test_app();
+        app.scope = Scope::Personal;
+        app.personal = Status::Connected {
+            server: location(),
+            connection: Connection::Socks5 {
+                port: 1080.try_into().unwrap(),
+            },
+            protocol: None,
+        };
+        let next = Location {
+            domain: "other.test".into(),
+            ..location()
+        };
+        app.catalog = Catalog::Ready(vec![Server {
+            location: next.clone(),
+            premium_only: false,
+            load_rate: 0,
+        }]);
+        let _switch = app.update(Message::Ui(Ui::Select(Some(0))));
+        assert!(app.control() == Control::Wait);
+        // The original proxy exited before the CLI could send the switch.
+        // systemd-run is now watching the new proxy until it stops.
+        let _status = app.update(Message::Snapshot {
+            revision: 1,
+            system: Status::Disconnected,
+            personal: Status::Connecting { server: Some(next) },
+        });
+        assert!(app.control() == Control::Disconnect);
+    }
+
+    #[test]
+    fn overlapping_profile_requests_keep_only_one_follow_up() {
+        let mut probe = Probe::Idle;
+        assert!(probe.start());
+        assert!(!probe.start());
+        assert!(!probe.start());
+        assert!(probe.needs_refresh());
+        assert!(probe.start());
+        assert!(!probe.needs_refresh());
+    }
+}

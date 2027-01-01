@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{StopRequested, private::LockedDir, with_cleanup};
 pub(crate) use interface::preflight as check_interface;
 use linux::{Firewall, Nft, Runner, Snapshot};
+pub use login::authorize as authorize_local_user;
 pub(crate) use policy::INTERFACE;
 use policy::{Phase, Policy};
 use state::State;
@@ -132,12 +133,30 @@ pub fn check() -> Result<()> {
 /// Returns `Ok(None)` for an absent table. Inspection failures and ownership
 /// conflicts are errors.
 pub fn status() -> Result<Option<String>> {
-    Ok(firewall()?.inspect()?.map(|snapshot| {
-        if snapshot.exclusions() {
-            format!("{} · application exclusions active", snapshot.label)
+    Ok(installed_policy()?.map(|snapshot| {
+        if snapshot.exclusions {
+            format!("{} · application exclusions active", snapshot.policy)
         } else {
-            snapshot.label
+            snapshot.policy
         }
+    }))
+}
+
+/// Only public metadata, never nftables rules or peer addresses.
+#[derive(Serialize)]
+pub struct InstalledPolicy {
+    policy: String,
+    exclusions: bool,
+}
+
+/// Inspect the kernel table independently of the connection and preferences.
+///
+/// # Errors
+/// Rejects inspection errors and tables without a recognized ownership marker.
+pub fn installed_policy() -> Result<Option<InstalledPolicy>> {
+    Ok(firewall()?.inspect()?.map(|snapshot| InstalledPolicy {
+        exclusions: snapshot.exclusions(),
+        policy: snapshot.label,
     }))
 }
 

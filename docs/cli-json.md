@@ -3,7 +3,8 @@
 Run `dexgram-vpn json` for a short text guide with examples. All three CLIs
 support `--json` on `list`, its alias `servers` and `status`. Place the flag
 after the command. Without it, the CLI prints the usual table or status
-message.
+message. Linux also exposes profile metadata, installed firewall rules
+and the effective lockdown preference.
 
 ## Reading a response
 
@@ -18,14 +19,19 @@ valid JSON.
 | `list --json` or `servers --json` | 1 | Empty on account, filter, catalog or API failure, including no matches |
 | `status --json` | 0 | A connection snapshot, including `disconnected` |
 | `status --json` | 1 | An `unavailable` snapshot if the status query failed |
-| Either command | 2 | Empty on argument parsing errors, including an unsupported flag |
+| `list --json --json-version 2` | 1 | A public error code for a failed lookup |
+| Linux `profile --json` | 0 / 1 | Configured or missing / unavailable |
+| Linux `firewall status --json`, `lockdown-mode get --json` | 0 / 1 | Current snapshot / unavailable |
+| Any command | 2 | Empty on argument parsing errors, including an unsupported flag |
 
 An output failure can leave a partial document. Discard incomplete or
 malformed responses. Treat an unreadable status as unknown. A consumer
 closing a pipe early may still see a successful process exit.
 
 The integer `version` identifies the JSON contract independently of the
-package version. Check for `1` before interpreting the document. Ignore
+package version. Check for the requested version before interpreting the
+document. Version 1 is the default. Only `status`, `list` and `servers`
+accept `--json-version 1` or `--json-version 2` alongside `--json`. Ignore
 object key order and additional fields. Treat unknown versions, states
 and connection modes as unsupported. Keep credentials, account numbers,
 device IDs, gateway IP addresses, raw engine logs and DNS upstream URLs
@@ -88,6 +94,28 @@ the following fields.
 | `loadRate` | integer | Load percentage from 0 to 100 |
 | `premiumOnly` | boolean | Whether access requires a premium plan |
 
+### Catalog errors in version 2
+
+```sh
+dexgram-vpn list --personal --json --json-version 2
+```
+
+Success uses the same fields as v1 with `"version":2`. On failure the
+command exits with code 1 and writes a document such as
+
+```json
+{"version":2,"error":"accountMissing"}
+```
+
+| `error` | Meaning |
+|---|---|
+| `accountMissing` | The chosen profile has no saved account. |
+| `accountRejected` | The API rejected the account. |
+| `noMatchingServers` | The catalog contains no server satisfying the filters. |
+| `unavailable` | The lookup failed for another reason, including access, parsing or transport errors. |
+
+Version 1 still leaves stdout empty on a failed lookup.
+
 ## Connection status
 
 ```sh
@@ -99,6 +127,9 @@ On Linux, the query addresses the local control socket for the effective Linux u
 The first command normally inspects a personal connection. The second
 inspects the root connection, including the system service. The query
 needs no login and does not contact the backend or test the exit country.
+With [desktop access](desktop.md#system-vpn-access), an ordinary user can
+request the second scope with `status --system --json`. The two queries
+remain independent. A failed system query never returns a personal status.
 
 | `state` | Additional fields | Meaning |
 |---|---|---|
@@ -146,6 +177,21 @@ resolver file suppresses the LAN advisory. JSON status does not inspect
 firewall rules. On Linux, blocking rules can remain after a disconnect.
 Use `sudo dexgram-vpn firewall status` for a separate [firewall check](firewall.md).
 
+### Confirmed protocol in version 2
+
+```sh
+dexgram-vpn status --json --json-version 2
+```
+
+```json
+{"version":2,"state":"connected","server":{"country":"FR","city":"Paris","domain":"fr.test"},"connection":{"mode":"tun","killSwitch":true,"dns":"default","dnsWarning":false,"lanDnsOnly":false},"protocol":"http3"}
+```
+
+The optional top-level `protocol` is `http2` or `http3` on a confirmed
+connection. It is absent while recovering or when the supervisor has no
+confirmed transport. Never fill it from a profile preference. Version 1
+omits this field.
+
 ### Unavailable status
 
 ```json
@@ -160,3 +206,56 @@ Use `sudo dexgram-vpn firewall status` for a separate [firewall check](firewall.
 
 An unavailable status gives no evidence that the tunnel has stopped.
 Keep that state visible and let the user decide whether to restart the VPN.
+
+## Linux profile metadata
+
+```sh
+dexgram-vpn profile --personal --json
+dexgram-vpn profile --system --json
+```
+
+```json
+{"version":1,"scope":"personal","account":"configured","storage":"keyring","protocolPreference":"auto"}
+```
+
+```json
+{"version":1,"scope":"system","account":"configured","storage":"file","mode":"tun","protocolPreference":"http3"}
+```
+
+The default is the personal profile of the invoking user. A local
+`configured` result describes a saved file or keyring reference. The CLI
+does not unlock the keyring, authenticate, check a subscription or migrate a
+profile. The system profile uses a private file and reports `mode` as `tun`
+or `socks5`. `protocolPreference` is `auto`, `http2` or `http3`.
+
+An absent login gives `"account":"missing"` and exit code 0. A personal
+profile can still supply its preference. Failed access or validation gives
+`"account":"unavailable"` and exit code 1. Both preserve `scope` and omit
+`storage` and `mode`.
+
+## Linux firewall and lockdown
+
+```sh
+dexgram-vpn firewall status --json
+dexgram-vpn lockdown-mode get --json
+```
+
+```json
+{"version":1,"state":"installed","policy":"blocked","exclusions":false}
+```
+
+```json
+{"version":1,"enabled":true}
+```
+
+The first query describes the DexGram nftables table. A recognized
+`policy` is `blocked`, `bootstrap`, `api`, `connecting` or `connected`.
+`exclusions` describes application exclusions. An absent table yields
+`{"version":1,"state":"absent"}`. The second query reads the effective
+lockdown setting including a persistent override. Either lookup can return
+`{"version":1,"state":"unavailable"}` and exit code 1. Never interpret a
+failed lookup as an inactive firewall or disabled lockdown.
+
+These queries and the explicit system profile require root or the
+[optional desktop socket](desktop.md#system-vpn-access). The socket grants
+no permission to release firewall rules or change lockdown.

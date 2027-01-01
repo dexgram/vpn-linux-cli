@@ -21,7 +21,8 @@ const INVALID: &str = "Invalid config.toml. Check the private dexgram-vpn config
 const TOOL_ERROR: &str =
     "Linux keyring unavailable. Check secret-tool and the Secret Service in your session.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Storage {
     Keyring,
     File,
@@ -302,6 +303,33 @@ pub struct PersonalProfile {
 }
 
 impl PersonalProfile {
+    /// Inspect the configured login without retrieving a key or migrating a file.
+    /// A keyring reference says nothing about whether the key can be unlocked.
+    ///
+    /// # Errors
+    /// Fails on unsafe, invalid, busy or origin-mismatched profiles.
+    pub fn settings(origin: &str) -> Result<(Option<Storage>, ProtocolChoice)> {
+        let Some(dir) = PrivateDir::open(&base_dir()?, false)? else {
+            return Ok((None, ProtocolChoice::Auto));
+        };
+        let dir = dir
+            .try_lock()?
+            .context("The personal profile is busy. Try again.")?;
+        let Some(mut saved) = SavedProfile::read(&dir)? else {
+            return Ok((None, ProtocolChoice::Auto));
+        };
+        saved.check_origin(origin)?;
+        let storage = match &saved.profile {
+            Profile::Preferences { .. } => None,
+            Profile::Keyring { .. } => Some(Storage::Keyring),
+            Profile::File { account_id, .. } => {
+                Account::parse(account_id)?;
+                Some(Storage::File)
+            }
+        };
+        Ok((storage, saved.profile.protocol()))
+    }
+
     /// Omit the origin for an explicit stdin login. Never query the keyring in that case.
     ///
     /// # Errors

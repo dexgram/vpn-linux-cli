@@ -5,7 +5,8 @@
 and [full removal](docs/native-cli.md#uninstall). Windows SOCKS5 has passed
 a live test. Wintun and utun still need live routing and DNS checks.
 Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
-[dexgram-core](crates/dexgram-core/) and work without a GUI.
+[dexgram-core](crates/dexgram-core/) and work without a GUI. The first
+[Linux desktop](docs/desktop.md) is available for local testing.
 
 | Step | Goal | Status |
 |---|---|---|
@@ -13,10 +14,10 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 | 2 | Expose Linux server lists and connection status through [JSON v1](docs/cli-json.md). | Done |
 | 3 | Build and test separate Windows and macOS CLIs. | Native validation in progress |
 | 4 | Run Wintun in the Windows service and manage it from a regular PowerShell. | Implemented, live validation pending |
-| 5 | Build the first Linux GUI with Iced and identify shared components. | Planned |
+| 5 | Build the first Linux GUI with Iced and identify shared components. | Implemented, live validation pending |
 | 6 | Develop the Windows system kill switch and Iced integration. | Planned |
 | 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
-| 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options and JSON v1. |
+| 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options, JSON v1 by default and opt-in v2 for status and lists. |
 
 ## 0.1.5 validation (2027-01-01)
 
@@ -25,7 +26,7 @@ against the project's [Rust best practices](docs/rust-best-practices.md).
 
 | Target | Latest local results |
 | --- | --- |
-| Linux | 321 workspace tests passed in debug and 321 in release with Rust 1.88.0. Both runs included the six optional engine and socket tests. |
+| Linux | 347 workspace tests passed in debug and 347 in release with Rust 1.88.0. Both runs included the seven optional engine and socket tests. The isolated Netfilter test also passed in a disposable VM. |
 | Windows x64 | 82 Rust tests passed under Wine. Local API and engine fixtures covered protocol overrides, fallback and terminal input. |
 | macOS Intel and Apple Silicon | Rust checks passed and the shared Rust crates compiled for both architectures. The Linux host lacked the Apple SDK needed to link the CLI. |
 
@@ -197,13 +198,25 @@ Direct traffic can resume if the engine exits. The native CLIs therefore report
 platform CLI with the GUI and run it without opening a terminal. Keep a
 standalone CLI installation available on every platform.
 
-- [ ] On startup, run `dexgram-vpn status --json` for the relevant user or
-      service. On Linux, personal and system connections have separate scopes.
-- [ ] Check the exit code and JSON version before interpreting the
+- [x] On Linux, read personal and system status separately on startup.
+      Keep the system profile and its credentials private to the service.
+- [x] Check the exit code and JSON version before interpreting the
       [connection state](docs/cli-json.md#connection-status). Treat
       `unavailable` and unreadable responses as unknown. Show a disconnected
       state only when the CLI reports `disconnected`.
-- [ ] Refresh status after each action and periodically while the GUI is
+- [x] Refresh status after each action and periodically while the GUI is
       open so changes made from the terminal appear automatically.
-- [ ] Test opening and restarting the GUI during an active connection.
-      Show the existing tunnel and prevent duplicate connections.
+- [x] Test opening and restarting the GUI with a simulated active connection.
+      Exercise panel activation, hiding, reconnection, panel loss and exit.
+- [x] Run the Debian desktop build under X11 and Wayland. In a disposable
+      VM, check systemd socket activation, permissions, local logins, JSON
+      reports and a GUI start request against a test unit. Evaluate the
+      NixOS module with and without desktop access.
+- [x] Start the personal proxy from Iced with a local API and SOCKS5
+      fixture. Verify that the user manager keeps it running after GUI
+      exit and that a new GUI instance can see and disconnect it.
+- [ ] On a Linux test machine, verify the keyring, Polkit login, the
+      systemd desktop socket, TUN and personal SOCKS5 with a live account.
+      Restart the GUI during a live session and confirm there is one tunnel.
+- [ ] Check tray placement and window focus on GNOME and KDE Plasma.
+      Verify fallback on a desktop without a notification area.

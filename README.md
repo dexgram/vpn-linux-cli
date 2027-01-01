@@ -25,6 +25,19 @@ official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
 to run a SOCKS5 proxy for selected applications or a TUN interface for
 the whole machine.
 
+The optional [Linux desktop](docs/desktop.md) uses Iced and runs as the
+logged-in user. It can manage a personal SOCKS5 proxy or an authorized
+system VPN. Build both programs together from the workspace.
+
+```sh
+cargo build --locked --release -p dexgram-cli -p dexgram-gui
+./target/release/dexgram-vpn-gui
+```
+
+For TUN, follow the [desktop access instructions](docs/desktop.md#system-vpn-access).
+The GUI never needs to run under sudo. A compatible notification area
+keeps the window accessible after closing it.
+
 | Distribution | Installation | Testing status |
 | --- | --- | --- |
 | Debian 13 | [`.deb` for amd64](#install-on-debian-and-ubuntu) | **Experimental.** Package checks passed. Live VPN untested. |
@@ -445,16 +458,20 @@ profile and service state. Check the error and `sudo dexgram-vpn status`.
 
 ## Read JSON from the CLI
 
-Run `dexgram-vpn json` to see examples without signing in. For scripts
-and desktop applications, use `--json` on `list` (also called `servers`)
-or `status`. JSON v1 omits the protocol. Use [text status](#choose-the-vpn-protocol)
-to see the confirmed transport.
+Run `dexgram-vpn json` for examples. The default `status` and `list`
+documents remain at version 1. Request version 2 for a confirmed transport
+or a stable error code when a server lookup fails.
 
 ```sh
 dexgram-vpn list --personal --json
 dexgram-vpn list FR --json
 dexgram-vpn status --json
-sudo dexgram-vpn status --json
+dexgram-vpn status --json --json-version 2
+dexgram-vpn profile --personal --json
+sudo dexgram-vpn status --system --json --json-version 2
+sudo dexgram-vpn profile --system --json
+sudo dexgram-vpn firewall status --json
+sudo dexgram-vpn lockdown-mode get --json
 ```
 
 Each successful query writes one versioned JSON document to stdout.
@@ -462,8 +479,10 @@ Diagnostics go to stderr. For `list --json`, sign in first or pass the
 account through `--account-stdin`. A missing account never triggers a
 terminal prompt in this mode.
 
-`status --json` checks the effective Linux user's connection. Use the
-last command for the system service. A disconnected client returns
+`status --json` checks the effective Linux user's connection. The explicit
+`--system` commands and both firewall queries also work without sudo for
+[authorized desktop users](docs/desktop.md#system-vpn-access).
+A disconnected client returns
 `{"version":1,"state":"disconnected"}` with exit code 0. If the running
 VPN cannot supply a reliable status, the CLI reports `unavailable` and
 exits with code 1. See the [JSON contract](docs/cli-json.md) for all
@@ -653,17 +672,19 @@ validation, API sessions, server selection and VPN credentials. The
 - [`dexgram-cli`](crates/dexgram-cli) builds the Linux commands
   `dexgram-vpn` and `dexgram-vpn-exclude`. It owns Linux profiles, systemd,
   DNS, the firewall and its original TrustTunnel supervisor.
+- [`dexgram-gui`](crates/dexgram-gui) builds the optional Linux desktop
+  `dexgram-vpn-gui`. A plain `cargo build` keeps the CLI independent of Iced.
 - [`dexgram-cli-windows`](crates/dexgram-cli-windows) and
   [`dexgram-cli-macos`](crates/dexgram-cli-macos) each build a standalone
   CLI with native credential storage, state paths, signal handling and
   engine launch settings.
 - [`dexgram-cli-support`](crates/dexgram-cli-support) shares HTTPS transport,
-  account input, API origin binding, destination syntax, JSON v1 and TrustTunnel TOML.
+  account input, API origin binding, destination syntax, JSON v1/v2 and TrustTunnel TOML.
   The Windows and macOS builds enable the optional native SOCKS5 and TUN
   supervisor. The Linux package leaves that feature off.
 
 See the [architecture](docs/architecture.md) for the connection lifecycle
-and the planned Iced GUI integration. Each CLI works without a GUI.
+and Iced integration. Each CLI works without a GUI.
 
 ## Build and test
 

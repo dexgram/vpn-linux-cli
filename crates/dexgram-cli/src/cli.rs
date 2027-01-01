@@ -2,19 +2,26 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use dexgram_cli_support::json::Format;
 use dexgram_cli_support::selection::{CountrySelection, Destination, country_code};
 pub use dexgram_cli_support::{diagnostic, finish_output, output, server_list_hint};
 use dexgram_vpn::{Account, ServiceConfig};
 
 pub const JSON_HELP: &str = "\
-Use --json after status, list or its alias servers.
+Use --json after a read command.
 
   dexgram-vpn status --json
+  dexgram-vpn status --system --json --json-version 2
+  dexgram-vpn profile --personal --json
+  dexgram-vpn profile --system --json
   dexgram-vpn list --json
   dexgram-vpn list FR --json
   dexgram-vpn servers --json --city \"Paris\"
+  dexgram-vpn firewall status --json
+  dexgram-vpn lockdown-mode get --json
 
 Read JSON from stdout and diagnostics from stderr.
+Status and list default to v1. Add --json-version 2 for a confirmed protocol or list errors.
 An unavailable status returns JSON and exits with code 1.";
 
 #[derive(Parser)]
@@ -44,6 +51,9 @@ pub enum Action {
     },
     #[command(hide = true)]
     InternalAccount { origin: Option<String> },
+    /// Handle one authenticated request on the systemd desktop socket.
+    #[command(hide = true)]
+    InternalDesktop,
     /// Verify your account and save a personal or system profile.
     ///
     /// By default, the Linux keyring stores the number. The personal profile
@@ -66,11 +76,22 @@ pub enum Action {
     },
     /// Forget the personal account and keep the system profile and device ID.
     Logout,
+    /// Inspect local login settings without contacting the API or unlocking the keyring.
+    #[command(name = "profile")]
+    InspectProfile {
+        #[command(flatten)]
+        profile: Profile,
+        /// Print JSON v1. Defaults to the personal profile.
+        #[arg(long, conflicts_with = "account_stdin")]
+        json: bool,
+    },
     /// Show the connection status for the current Linux user.
     Status {
-        /// Print a versioned JSON snapshot. An unavailable status returns exit code 1.
-        #[arg(long)]
-        json: bool,
+        /// Inspect the root session, including the system service.
+        #[arg(long, conflicts_with = "account_stdin")]
+        system: bool,
+        #[command(flatten)]
+        format: Format,
     },
     /// List servers by increasing load without registering a VPN device.
     #[command(visible_alias = "servers")]
@@ -80,9 +101,8 @@ pub enum Action {
         #[command(flatten)]
         profile: Profile,
 
-        /// Print one versioned JSON document. Use a saved account or --account-stdin.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        format: Format,
     },
     /// Verify traffic, diagnose failed probes and stop the proxy.
     Check {
@@ -102,13 +122,17 @@ pub enum Action {
     /// or 'dexgram-vpn connect vpn.example.org'. Use --city for a two-letter city name.
     Connect(Connect),
     /// Stop the current Linux user's connection.
-    Disconnect,
-    /// Control persistent system-wide blocking outside a TUN session (root).
+    Disconnect {
+        /// Stop the systemd service, leaving any root foreground session alone.
+        #[arg(long, conflicts_with = "account_stdin")]
+        system: bool,
+    },
+    /// Inspect lockdown or change it as root.
     LockdownMode {
         #[command(subcommand)]
         command: Lockdown,
     },
-    /// Inspect, test or release the system kill switch (root).
+    /// Inspect the system kill switch or test and release it as root.
     Firewall {
         #[command(subcommand)]
         command: Firewall,
@@ -123,7 +147,7 @@ pub enum Action {
         #[arg(long)]
         check_config: bool,
     },
-    /// Show JSON output examples for status, list and servers.
+    /// Show examples of the available JSON queries.
     #[command(after_help = JSON_HELP)]
     Json,
 }
@@ -158,7 +182,7 @@ pub struct Connect {
 
 #[derive(Args, Default)]
 pub struct Profile {
-    /// Use /etc/dexgram-vpn/config.toml (default as root when configured).
+    /// Use /etc/dexgram-vpn/config.toml (implicit for list and connect as root when configured).
     #[arg(long, conflicts_with_all = ["personal", "account_stdin"])]
     pub system: bool,
 
@@ -170,7 +194,11 @@ pub struct Profile {
 #[derive(Subcommand)]
 pub enum Firewall {
     /// Show the last policy installed in the kernel.
-    Status,
+    Status {
+        /// Print the installed policy as JSON v1. Also available through the desktop socket.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check nftables support without changing the rules.
     Check,
     /// Remove stale rules after a failed TUN if lockdown is off.
@@ -183,7 +211,11 @@ pub enum Firewall {
 #[derive(Subcommand)]
 pub enum Lockdown {
     /// Show the effective machine-wide preference.
-    Get,
+    Get {
+        /// Print the effective preference as JSON v1. Also available through the desktop socket.
+        #[arg(long)]
+        json: bool,
+    },
     /// Override the system profile and apply immediately when idle.
     Set { value: Switch },
     /// Remove the override and use the system profile again.

@@ -141,7 +141,7 @@ enum State {
     Connected {
         server: Location,
         connection: Connection,
-        // Private control channel only. Keep the public JSON v1 shape stable.
+        // The private control channel and JSON v2 carry a confirmed transport.
         #[serde(skip_serializing_if = "Option::is_none")]
         protocol: Option<Protocol>,
     },
@@ -484,6 +484,18 @@ impl Status {
 /// # Errors
 /// Returns any query or output failure after attempting to write the snapshot.
 pub fn write_json(result: Result<Status>, out: impl Write) -> Result<()> {
+    write_json_version(result, json::Version::V1, out)
+}
+
+/// Project the local snapshot into the requested public format.
+///
+/// # Errors
+/// Reports an unavailable snapshot or a write failure, preserving both causes.
+pub fn write_json_version(
+    result: Result<Status>,
+    version: json::Version,
+    out: impl Write,
+) -> Result<()> {
     let (mut status, outcome) = match result {
         Ok(status) => {
             let outcome = status.outcome();
@@ -496,12 +508,11 @@ pub fn write_json(result: Result<Status>, out: impl Write) -> Result<()> {
             Err(error.context("Cannot determine the local VPN status.")),
         ),
     };
-    if let State::Connected { protocol, .. } = &mut status.state {
+    status.version = version.number();
+    if version == json::Version::V1
+        && let State::Connected { protocol, .. } = &mut status.state
+    {
         *protocol = None;
     }
-    match (outcome, json::write(out, &status)) {
-        (Ok(()), output) => output,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(output)) => Err(error.context(format!("{output:#}"))),
-    }
+    json::reply(outcome, out, &status)
 }

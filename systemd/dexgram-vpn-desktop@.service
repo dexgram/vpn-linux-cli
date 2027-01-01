@@ -1,0 +1,23 @@
+[Unit]
+Description=DexGram VPN desktop request
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/bin/dexgram-vpn internal-desktop
+User=root
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=-/etc/dexgram-vpn
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+# Covers startup and a potential rollback. The VPN itself lives in its own unit.
+RuntimeMaxSec=13min

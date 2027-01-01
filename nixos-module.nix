@@ -2,6 +2,7 @@
 
 let
   cfg = config.services.dexgram-vpn;
+  withGui = cfg.desktopUsers != [ ];
   resolver = lib.optional config.services.resolved.enable "systemd-resolved.service";
 in
 {
@@ -10,9 +11,19 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = import ./default.nix { inherit pkgs; };
-      defaultText = lib.literalExpression "import ./default.nix { inherit pkgs; }";
-      description = "DexGram VPN package including the connection and early firewall units.";
+      default = import ./default.nix { inherit pkgs withGui; };
+      defaultText = lib.literalExpression "import ./default.nix { inherit pkgs withGui; }";
+      description = "DexGram VPN package. Include the desktop units when desktopUsers is set.";
+    };
+
+    desktopUsers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Install the optional GUI and grant these users access to system VPN
+        metadata and server lists. An active local login also permits starting,
+        switching and stopping the VPN for the whole machine.
+      '';
     };
 
     autoStart = lib.mkOption {
@@ -34,6 +45,11 @@ in
     # private /etc/dexgram-vpn/config.toml file at runtime.
     environment.systemPackages = [ cfg.package ];
     systemd.packages = [ cfg.package ];
+    users.groups.dexgram-vpn = lib.mkIf withGui { members = cfg.desktopUsers; };
+    systemd.sockets.dexgram-vpn-desktop = lib.mkIf withGui {
+      overrideStrategy = "asDropin";
+      wantedBy = [ "sockets.target" ];
+    };
     systemd.services.dexgram-vpn = {
       overrideStrategy = "asDropin";
       wantedBy = lib.optional cfg.autoStart "multi-user.target";

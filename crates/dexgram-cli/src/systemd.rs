@@ -22,6 +22,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 // The shipped unit allows 90 seconds to stop and four minutes to start.
 // Allow one additional bus query interval to receive the final job status.
 const JOB_TIMEOUT: Duration = Duration::from_secs(90 + 240 + 30);
+// A failed profile change can require a second job to restore the previous VPN.
+pub const DESKTOP_TIMEOUT: Duration = Duration::from_secs(2 * JOB_TIMEOUT.as_secs() + 60);
 
 fn systemctl() -> Result<&'static Path> {
     option_env!("DEXGRAM_SYSTEMCTL")
@@ -108,6 +110,17 @@ fn check_switch(catalog: ServiceCatalog, destination: &Selection) -> Result<()> 
             Ok(())
         }
     }
+}
+
+pub fn stop() -> Result<()> {
+    run(systemctl()?, &["stop"])?;
+    let remaining = crate::control::status()
+        .context("The service stop job finished, but the root session could not be checked.")?;
+    ensure!(
+        remaining.is_none(),
+        "A root VPN session is still running. Check 'sudo dexgram-vpn status' and stop any foreground client separately."
+    );
+    crate::cli::output("System VPN service stopped.")
 }
 
 pub fn connect(destination: &Selection, tun: bool, protocol: Option<ProtocolChoice>) -> Result<()> {
