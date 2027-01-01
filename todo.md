@@ -1,9 +1,11 @@
 # DexGram VPN roadmap
 
-**0.1.5 is in development.** The current focus is to validate the
-[Windows service](docs/native-cli.md#windows-service), both native CLIs
-and [full removal](docs/native-cli.md#uninstall). Windows SOCKS5 has passed
-a live test. Wintun and utun still need live routing and DNS checks.
+**0.1.5 is in development.** The next Linux check is to verify
+[system VPN access on NixOS and Hyprland](#nixos-and-hyprland) after a
+fresh login. Native testing covers the [Windows service](docs/native-cli.md#windows-service),
+both native CLIs and [full removal](docs/native-cli.md#uninstall).
+Windows SOCKS5 has passed a live test. Wintun and utun still need live
+routing and DNS checks.
 Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 [dexgram-core](crates/dexgram-core/) and work without a GUI. The first
 [Linux desktop](docs/desktop.md) is available for local testing.
@@ -14,7 +16,7 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 | 2 | Expose Linux server lists and connection status through [JSON v1](docs/cli-json.md). | Done |
 | 3 | Build and test separate Windows and macOS CLIs. | Native validation in progress |
 | 4 | Run Wintun in the Windows service and manage it from a regular PowerShell. | Implemented, live validation pending |
-| 5 | Build the first Linux GUI with Iced and identify shared components. | Implemented, live validation pending |
+| 5 | Build the first Linux GUI with Iced and identify shared components. | GUI launched on NixOS with Hyprland. Live system control pending. |
 | 6 | Develop the Windows system kill switch and Iced integration. | Planned |
 | 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
 | 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options, JSON v1 by default and opt-in v2 for status and lists. |
@@ -35,7 +37,7 @@ passed for Windows x64 and both macOS targets. On loopback, the stock
 Linux TrustTunnel 1.3.0 client sent QUIC first and retried over TCP after
 a failed probe, including when its internal TCP attempt was denied.
 
-**Next step** — build fresh [native bundles](.github/workflows/native-cli.yml)
+**Next native step** — build fresh [native bundles](.github/workflows/native-cli.yml)
 with [TrustTunnel 1.3.0-dexgram.3](packaging/trusttunnel/NOTICE.txt).
 A branch push alone leaves the workflow idle. Run it manually or use a
 [new alpha or beta tag](docs/releasing.md#publish-from-a-tag) for test
@@ -151,8 +153,7 @@ See the [remaining release checks](#remaining-release-checks).
       The copy in `target/dist/` predates the latest fixes.
 - [ ] Rebuild the [NixOS package](README.md#try-the-cli-from-a-local-checkout)
       with `nix-build`. Run both [firewall VM tests](docs/firewall.md#verify-the-target-host)
-      and the isolated packet test. The latter compiled locally but still
-      needs a host with nftables.
+      and repeat the isolated packet test on NixOS.
 
 ### Deferred Linux investigation
 
@@ -220,3 +221,22 @@ standalone CLI installation available on every platform.
       Restart the GUI during a live session and confirm there is one tunnel.
 - [ ] Check tray placement and window focus on GNOME and KDE Plasma.
       Verify fallback on a desktop without a notification area.
+
+### NixOS and Hyprland
+
+- [x] Build and open `dexgram-vpn-gui` on NixOS under Hyprland.
+- [x] Diagnose the initial `Permission denied` error. The desktop socket
+      was active with owner `root`, group `dexgram-vpn` and mode `0660`.
+      The account belonged to the group, but the running desktop session
+      still lacked it. Both system queries returned `unavailable`.
+- [ ] After a full sign-out and sign-in, run the
+      [desktop access checks](README.md#check-desktop-access) without sudo.
+      Confirm that the session includes `dexgram-vpn` and that both
+      `status --system` and `profile --system` return successfully.
+- [ ] Select **Réglages → Profil → VPN système**. Compare the GUI with
+      the CLI for the current connection. If a tunnel is already running,
+      reopen the GUI from the panel and verify it still shows the same
+      server and confirmed protocol without starting a second tunnel.
+
+The window filled the workspace on Hyprland. Keep the current resizable
+420 × 620 window for now. The application ID is `com.dexgram.VPN`.

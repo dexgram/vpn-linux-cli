@@ -27,7 +27,8 @@ the whole machine.
 
 The optional [Linux desktop](docs/desktop.md) uses Iced and runs as the
 logged-in user. It can manage a personal SOCKS5 proxy or an authorized
-system VPN. Build both programs together from the workspace.
+system VPN. On NixOS, [enable the desktop in the module](#enable-the-desktop-on-nixos).
+To build both programs from a local checkout, run the following commands.
 
 ```sh
 cargo build --locked --release -p dexgram-cli -p dexgram-gui
@@ -42,7 +43,7 @@ keeps the window accessible after closing it.
 | --- | --- | --- |
 | Debian 13 | [`.deb` for amd64](#install-on-debian-and-ubuntu) | **Experimental.** Package checks passed. Live VPN untested. |
 | Ubuntu 24.04 LTS | [`.deb` for amd64](#install-on-debian-and-ubuntu) | **Experimental.** Installation and live VPN untested. |
-| NixOS | [Module for x86_64 and aarch64](#install-the-system-vpn-on-nixos) | Live connection tested. Boot and firewall recovery still need testing. |
+| NixOS | [Module for x86_64 and aarch64](#install-the-system-vpn-on-nixos) | Live CLI connection tested. The GUI opens on Hyprland. Desktop control, boot and firewall recovery still need testing. |
 
 Already installed? [Check the connection](#first-connection),
 [save your account](#save-your-account),
@@ -212,7 +213,8 @@ stable import when testing is complete.
 
 Place these settings **outside** the imports list. Declare each option
 only once. Leave `autoStart` off until you have created the system profile
-and tested the connection.
+and tested the connection. If you want the [desktop app](#enable-the-desktop-on-nixos),
+include `desktopUsers` in this block before rebuilding.
 
 ```nix
 # DexGram VPN
@@ -238,6 +240,57 @@ with the VPN already running, restart the service once with
 `sudo systemctl restart dexgram-vpn` to register the tunnel DNS settings.
 See [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos)
 if DNS problems prevent a rebuild.
+
+### Enable the desktop on NixOS
+
+Use a module revision that includes the desktop option, such as the 0.1.5
+development version. Add this line **inside** the existing
+`services.dexgram-vpn` block and replace `alice` with your Linux login.
+
+```nix
+desktopUsers = [ "alice" ];
+```
+
+**Only list trusted users.** Their applications can read system VPN
+metadata and server lists. An active local login also allows them to
+start, switch and stop the VPN for everyone on the machine.
+
+The module builds the GUI, adds the listed users to the `dexgram-vpn`
+group and enables the [desktop socket](docs/desktop.md#system-vpn-access).
+If you override `services.dexgram-vpn.package`, build that package with
+`withGui = true;` as well.
+
+After `sudo nixos-rebuild switch`, **sign out of the graphical session
+and sign back in** to pick up the new group. Open **DexGram VPN** from the
+application menu or run `dexgram-vpn-gui` as your regular user. Select
+**Réglages → Profil → VPN système** to see the machine-wide connection.
+
+DexGram requests a resizable 420 × 620 window. If it fills the workspace
+on Hyprland, you can use floating mode for the app ID `com.dexgram.VPN`.
+
+#### Check desktop access
+
+If the GUI reports that system access is unavailable, run these checks
+**without sudo** in a terminal in the same graphical session.
+
+```sh
+id -nG
+id -nG "$(id -un)"
+systemctl is-active dexgram-vpn-desktop.socket
+stat -c '%U %G %a %n' /run/dexgram-vpn-desktop.sock
+dexgram-vpn status --system --json --json-version 2
+dexgram-vpn profile --system --json
+```
+
+- The first command shows the session's groups. The second shows the
+  account's groups. If only the second includes `dexgram-vpn`, sign out
+  completely and sign back in. Restarting the GUI alone keeps the old
+  groups. If both omit it, check the login in `desktopUsers`.
+- The socket should be `active` and owned by `root dexgram-vpn` with mode
+  `660`. Keep those permissions even if the CLI reports `Permission denied`.
+- A `disconnected` status or a [`missing` account](docs/cli-json.md#linux-profile-metadata)
+  is a valid reply. [`unavailable`](docs/cli-json.md#unavailable-status)
+  means the query failed. The tunnel may still be running.
 
 ## First connection
 
@@ -758,6 +811,7 @@ their SHA-256 checksums. RPM packaging is planned.
 
 ## Troubleshooting
 
+If the GUI cannot read the system VPN, [check desktop access](#check-desktop-access).
 See [common errors](docs/troubleshooting.md) for login, connectivity and
 DNS problems. The [systemd guide](docs/systemd.md) covers service profiles,
 logs, custom DNS and startup errors such as `78/CONFIG`. Keep account
