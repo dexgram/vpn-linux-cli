@@ -15,7 +15,8 @@ an active subscription and your 16-digit DexGram account number.
 > Both native bundles support [full removal](docs/native-cli.md#uninstall)
 > with `--uninstall`, including saved logins and the local device ID.
 > The [native workflow](.github/workflows/native-cli.yml) builds test bundles
-> with the matching TrustTunnel engine. See the [roadmap](todo.md).
+> with the matching TrustTunnel engine on new [stable, alpha or beta tags](docs/releasing.md#publish-from-a-tag).
+> See the [roadmap](todo.md).
 
 The instructions below cover **Linux**. Its independent CLI uses the
 official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
@@ -623,7 +624,7 @@ Run `./scripts/build-deb` to package the current checkout. It builds
 natively on Debian and uses rootless Podman on NixOS. If the host Rust
 toolchain is too old, [build with Podman](docs/releasing.md#test-a-local-debian-build)
 using `./scripts/build-deb --podman`. The `.deb` and
-checksum appear in `target/dist/`. Pushing a new [version tag](docs/releasing.md#publish-from-a-tag)
+checksum appear in `target/dist/`. Pushing a new [stable tag](docs/releasing.md#publish-from-a-tag)
 automatically publishes the Debian package, NixOS source archive and
 their SHA-256 checksums. RPM packaging is planned.
 

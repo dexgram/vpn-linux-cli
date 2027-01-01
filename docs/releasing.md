@@ -1,8 +1,8 @@
 # Build and release DexGram VPN
 
-**Pushing a new version tag publishes a GitHub Release automatically.**
-Use a branch push for work in progress. For local testing, the build
-commands below leave GitHub untouched.
+**Pushing a new stable version tag publishes a GitHub Release automatically.**
+Use an alpha or beta tag for [test bundles](native-cli.md#try-a-test-bundle).
+Branch pushes and pull requests do not start builds.
 
 ## Test a local Debian build
 
@@ -79,11 +79,22 @@ before connecting. The release builder always uses the bundled package.
 
 ## Publish from a tag
 
-The [Release workflow](../.github/workflows/release.yml) runs for new
-tags matching `vX.Y.Z` or `X.Y.Z`. Use the `v` prefix for new releases to
-avoid ambiguity with branches such as `0.1.4`. Push only one tag per
-version. Branches, tag updates, deletions and prerelease tags such as
-`v0.1.4-rc.1` do not publish.
+The [Native CLI tests workflow](../.github/workflows/native-cli.yml)
+runs Linux checks and builds Windows and macOS test bundles when you push
+a new version tag. The `v` prefix is optional. Moving or deleting a tag
+skips the build jobs.
+
+- **Stable** tags such as `1.0.5` or `v1.0.5` also start the
+  [Release workflow](../.github/workflows/release.yml). Push only one
+  stable tag per version.
+- **Preview** tags append `--alpha` or `--beta` to the version, optionally
+  followed by a number such as `.2`. For example, `1.0.5--alpha` and
+  `v1.0.5--beta.2` produce test bundles without publishing a release.
+
+Once the native workflow is on the default branch, you can also
+[run it manually](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+
+### Publish a stable release
 
 1. Set the version once in `[workspace.package]` in the root `Cargo.toml`.
    Both `dexgram-cli` and `dexgram-core` inherit it. Run `cargo check --workspace`

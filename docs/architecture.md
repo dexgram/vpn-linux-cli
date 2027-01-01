@@ -223,7 +223,7 @@ See the [uninstall guide](native-cli.md#uninstall) for the exact scope.
   The core reuses the validated filter during provisioning.
   [Standalone tests](../crates/dexgram-core/tests/session.rs) cover JSON
   fields, bearer tokens, server selection and session cleanup.
-- **Packaging** — a new [version tag](releasing.md#publish-from-a-tag)
+- **Packaging** — a new [stable tag](releasing.md#publish-from-a-tag)
   triggers the [release workflow](../.github/workflows/release.yml) for
   the Debian package, NixOS source archive and checksums. Branch pushes
   leave releases untouched.
