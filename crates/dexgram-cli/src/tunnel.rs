@@ -4,9 +4,9 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -18,14 +18,33 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, Signal, geteuid, kill_process};
 
 use crate::config::{Mode, memory_file};
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Connection, Diagnostic};
 use crate::firewall::Protection;
 use crate::{DnsSettings, Event, KillSwitch, check_stop, with_cleanup};
+use crate::{Protocol, ProtocolChoice};
 
 const CLIENT: &str = "trusttunnel_client";
 const POLL: Duration = Duration::from_millis(100);
 const MAX_LOG_LINE: u64 = 16 * 1024;
 const STARTUP: Duration = Duration::from_secs(40);
+
+#[derive(Debug)]
+struct ProbeFailed;
+
+impl std::fmt::Display for ProbeFailed {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("TrustTunnel gateway probe failed.")
+    }
+}
+
+#[derive(Debug)]
+struct GatewayTimeout;
+
+impl std::fmt::Display for GatewayTimeout {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("TrustTunnel — connection unconfirmed after 40 seconds.")
+    }
+}
 
 #[derive(Debug)]
 struct ProxyCheckFailed;
@@ -92,6 +111,7 @@ pub struct Prepared {
     client: PathBuf,
     mode: Mode,
     pub(crate) ipv4_only: bool,
+    pub protocol: ProtocolChoice,
     port_guard: Option<TcpListener>,
     killswitch: KillSwitch,
     dns: DnsSettings,
@@ -141,6 +161,7 @@ impl Prepared {
             client,
             mode,
             ipv4_only,
+            protocol: ProtocolChoice::default(),
             port_guard,
             killswitch: KillSwitch::default(),
             dns: DnsSettings::default(),
@@ -198,7 +219,7 @@ impl Prepared {
             stop,
             protection.as_deref_mut(),
             &mut notify,
-            |client, file| Running::start(Command::new(client), file),
+            |client, file, protocol| Running::start(Command::new(client), file, protocol),
             gateway_tcp,
         )?;
         let result = child.supervise(&self, stop, protection.as_deref_mut(), probe, &mut notify);
@@ -234,7 +255,7 @@ impl Prepared {
         result
     }
 
-    // Keep credentials only during setup. Both connection attempts
+    // Keep credentials only during setup. All connection attempts
     // share a single /v1/vpn/token call and the same local port.
     fn open(
         &mut self,
@@ -242,34 +263,63 @@ impl Prepared {
         stop: &AtomicBool,
         mut protection: Option<&mut Protection>,
         mut notify: impl FnMut(Event<'_>),
-        mut start: impl FnMut(&Path, File) -> Result<Running>,
+        mut start: impl FnMut(&Path, File, Protocol) -> Result<Running>,
         mut tcp: impl FnMut(SocketAddr) -> &'static str,
     ) -> Result<Running> {
+        let mut protocol = self.protocol.first();
         loop {
             check_stop(stop)?;
-            let file = memory_file(&access, self.mode, self.ipv4_only, &self.dns.upstreams)?;
+            if let Some(guard) = protection.as_deref_mut() {
+                guard.verify()?;
+                guard.connecting(access.server().sockets(self.ipv4_only).collect(), protocol)?;
+            }
+            let file = memory_file(
+                &access,
+                self.mode,
+                self.ipv4_only,
+                &self.dns.upstreams,
+                protocol,
+            )?;
             notify(Event::Connecting(access.server()));
             // Release the port reserved during authentication.
             drop(self.port_guard.take());
-            let mut child = start(&self.client, file)?;
-            let Err(error) = child.wait_connected(stop, protection.as_deref_mut()) else {
+            let mut child = start(&self.client, file, protocol)?;
+            let Err(error) = child.wait_for_endpoint(
+                stop,
+                protection.as_deref_mut(),
+                Instant::now(),
+                self.protocol.fallback(protocol).is_some(),
+            ) else {
                 return Ok(child);
             };
             if let Err(failure) = child.shutdown() {
                 return with_cleanup(Err(error), Err(failure));
             }
-            if error.is::<ReaderFailed>() {
+            // Only initial probe failures can justify another attempt. A crash,
+            // lost log reader or failed cleanup must veto even a logged code 6.
+            if !error.is::<ProbeFailed>() && !error.is::<GatewayTimeout>() {
                 return Err(error);
             }
             check_stop(stop)?;
-            let (retryable, reason) = {
+            let (retryable, timeout, reason) = {
                 let state = child.diagnostic()?;
-                (state.can_retry(), state.reason())
+                (
+                    state.can_retry(),
+                    error.is::<GatewayTimeout>() && state.pending_probe(),
+                    state.reason(),
+                )
             };
+            if (retryable || timeout)
+                && let Some(next) = self.protocol.fallback(protocol)
+            {
+                protocol = next;
+                notify(Event::Trying(next));
+                continue;
+            }
             let Some(reason) = reason else {
                 return Err(error);
             };
-            if retryable && matches!(self.mode, Mode::Check(_)) {
+            if retryable && protocol == Protocol::Http2 && matches!(self.mode, Mode::Check(_)) {
                 for address in access.server().sockets(self.ipv4_only) {
                     check_stop(stop)?;
                     notify(Event::Gateway {
@@ -281,12 +331,17 @@ impl Prepared {
             check_stop(stop)?;
             if retryable && self.mode != Mode::Tun && access.switch_to_alternate() {
                 notify(Event::Retrying(&reason));
+                if protocol != self.protocol.first() {
+                    protocol = self.protocol.first();
+                    notify(Event::Trying(protocol));
+                }
                 continue;
             }
             if retryable && matches!(self.mode, Mode::Socks(_)) {
                 bail!(
-                    "TrustTunnel — {reason}. For details, run dexgram-vpn check --server {}.",
-                    access.server().domain
+                    "TrustTunnel — {reason}. For details, run dexgram-vpn check --server {} --protocol {}.",
+                    access.server().domain,
+                    self.protocol.name()
                 );
             }
             bail!("TrustTunnel — {reason}.");
@@ -349,9 +404,23 @@ impl<R: Read + AsFd> Read for LogPipe<R> {
         // HUP on the log pipe means only finite buffered data remains.
         // Drain it to retain the last complete diagnostic before EOF.
         if fds[0].revents().contains(PollFlags::HUP) && !fds[1].revents().contains(PollFlags::HUP) {
-            return Err(io::Error::other(
-                "Log pipe still open after TrustTunnel exited.",
-            ));
+            // A concurrent fork may hold a copy of the writer until exec.
+            // Wait at most one supervision interval for HUP. Ignore IN here
+            // so buffered output cannot cause a busy loop or extend the wait.
+            let mut end = [PollFd::new(&self.stream, PollFlags::empty())];
+            let start = Instant::now();
+            rustix::io::retry_on_intr(|| {
+                let remaining = POLL.saturating_sub(start.elapsed());
+                poll(
+                    &mut end,
+                    i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX),
+                )
+            })?;
+            if !end[0].revents().contains(PollFlags::HUP) {
+                return Err(io::Error::other(
+                    "Log pipe still open after TrustTunnel exited.",
+                ));
+            }
         }
         self.stream.read(buf)
     }
@@ -396,10 +465,11 @@ struct Running {
     diagnostic: Arc<Mutex<Diagnostic>>,
     readers: Vec<thread::JoinHandle<Result<()>>>,
     exit_signal: Option<io::PipeWriter>,
+    closed: bool,
 }
 
 impl Running {
-    fn start(mut command: Command, file: File) -> Result<Self> {
+    fn start(mut command: Command, file: File, protocol: Protocol) -> Result<Self> {
         let child = command
             .args(["--config", "/proc/self/fd/0"])
             .env_remove("SSLKEYLOGFILE")
@@ -410,16 +480,17 @@ impl Running {
             .stderr(Stdio::piped())
             .spawn()
             .context("Cannot start trusttunnel_client.")?;
-        Self::attach(child)
+        Self::attach(child, protocol)
     }
 
-    fn attach(child: Child) -> Result<Self> {
+    fn attach(child: Child, protocol: Protocol) -> Result<Self> {
         // Own the child before starting either reader so a partial start is reaped.
         let mut running = Self {
             child,
-            diagnostic: Arc::default(),
+            diagnostic: Arc::new(Mutex::new(Diagnostic::new(protocol))),
             readers: Vec::with_capacity(2),
             exit_signal: None,
+            closed: false,
         };
         let stdout = running
             .child
@@ -480,21 +551,24 @@ impl Running {
         let Some(status) = self.child.try_wait()? else {
             return self.join_readers(false);
         };
-        let exit = || format!("TrustTunnel exited unexpectedly ({status}).");
-        self.join_readers(true).with_context(exit)?;
-        let reason = self.diagnostic()?.reason();
-        if let Some(reason) = reason {
+        self.finish(status, false)?;
+        let state = self.diagnostic()?;
+        if state.can_retry() {
+            return Err(anyhow::anyhow!(ProbeFailed));
+        }
+        if let Some(reason) = state.reason() {
             bail!("TrustTunnel — {reason}.");
         }
-        bail!(exit())
+        bail!("TrustTunnel exited unexpectedly ({status}).")
     }
 
+    #[cfg(test)]
     fn wait_connected(
         &mut self,
         stop: &AtomicBool,
         protection: Option<&mut Protection>,
     ) -> Result<()> {
-        self.wait_for_endpoint(stop, protection, Instant::now())
+        self.wait_for_endpoint(stop, protection, Instant::now(), false)
     }
 
     fn wait_for_endpoint(
@@ -502,19 +576,28 @@ impl Running {
         stop: &AtomicBool,
         mut protection: Option<&mut Protection>,
         start: Instant,
+        retry_transport: bool,
     ) -> Result<()> {
         // The official client starts vpn_connect asynchronously.
         // vpn_listen can open the port before VPN_SS_CONNECTED.
         while !stop.load(Ordering::Relaxed) {
             self.ensure_running()?;
             if let Some(guard) = protection.as_deref_mut() {
-                guard.verify()?;
+                guard
+                    .verify()
+                    .context("Cannot verify system tunnel protection.")?;
             }
             if start.elapsed() >= STARTUP {
-                bail!("TrustTunnel — connection unconfirmed after 40 seconds.");
+                return Err(anyhow::anyhow!(GatewayTimeout));
             }
-            if self.diagnostic()?.connected {
-                break;
+            {
+                let state = self.diagnostic()?;
+                if state.connected {
+                    break;
+                }
+                if retry_transport && state.can_retry() {
+                    return Err(anyhow::anyhow!(ProbeFailed));
+                }
             }
             thread::sleep(POLL);
         }
@@ -524,17 +607,34 @@ impl Running {
 
     fn confirm_connection(
         &mut self,
-        mode: Mode,
+        prepared: &Prepared,
         stop: &AtomicBool,
         mut protection: Option<&mut Protection>,
         probe: &mut impl FnMut(u16) -> Result<()>,
         notify: &mut impl FnMut(Event<'_>),
-    ) -> Result<u64> {
+    ) -> Result<Connection> {
+        let mode = prepared.mode;
         let start = Instant::now();
         loop {
             check_stop(stop)?;
             let connection = self.diagnostic()?.connection();
-            if let Some(generation) = connection {
+            if let Some(link) = connection {
+                // In QUIC mode the stock engine can select TCP internally.
+                // A generic readiness message alone cannot prove HTTP/3.
+                if let Some(transport) = link.transport {
+                    ensure!(
+                        prepared.protocol == ProtocolChoice::Auto
+                            || prepared.protocol.first() == transport,
+                        "TrustTunnel selected {} instead of {}. Stopping the tunnel.",
+                        transport.name(),
+                        prepared.protocol.name()
+                    );
+                } else {
+                    ensure!(
+                        prepared.protocol != ProtocolChoice::Http3,
+                        "TrustTunnel did not confirm http3. Stopping the tunnel."
+                    );
+                }
                 if let Mode::Socks(port) | Mode::Check(port) = mode {
                     notify(Event::Verifying(port));
                     check_stop(stop)?;
@@ -547,7 +647,10 @@ impl Running {
                 check_stop(stop)?;
                 self.ensure_running()?;
                 if self.diagnostic()?.connection() == connection {
-                    return Ok(generation);
+                    if let Some(transport) = link.transport {
+                        notify(Event::Transport(transport));
+                    }
+                    return Ok(link);
                 }
             }
             ensure!(
@@ -560,7 +663,7 @@ impl Running {
                 guard.link(false, stop)?;
             }
             notify(Event::Recovering);
-            self.wait_for_endpoint(stop, protection.as_deref_mut(), start)?;
+            self.wait_for_endpoint(stop, protection.as_deref_mut(), start, false)?;
         }
     }
 
@@ -574,7 +677,7 @@ impl Running {
     ) -> Result<()> {
         let mode = prepared.mode;
         let mut confirmed = Some(self.confirm_connection(
-            mode,
+            prepared,
             stop,
             protection.as_deref_mut(),
             &mut probe,
@@ -608,7 +711,7 @@ impl Running {
                 }
                 if current.is_some() {
                     confirmed = Some(self.confirm_connection(
-                        mode,
+                        prepared,
                         stop,
                         protection.as_deref_mut(),
                         &mut probe,
@@ -626,30 +729,70 @@ impl Running {
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<()> {
-        if self.child.try_wait()?.is_none() {
-            // SIGTERM lets the client restore routes and DNS in TUN mode.
-            if let Err(error) = kill_process(Pid::from_child(&self.child), Signal::Term) {
-                if error != rustix::io::Errno::SRCH {
-                    crate::warn(format_args!("cannot send SIGTERM to TrustTunnel. {error}"));
-                }
-            }
-            let limit = Instant::now() + Duration::from_secs(8);
-            while self.child.try_wait()?.is_none() {
-                if Instant::now() >= limit {
-                    self.child.kill()?;
-                    self.child.wait()?;
-                    return with_cleanup(
-                        Err(anyhow::anyhow!(
-                            "TrustTunnel was forcibly stopped. Check routing and DNS if you used TUN mode."
-                        )),
-                        self.join_readers(true),
-                    );
-                }
-                thread::sleep(POLL);
-            }
-        }
+    // Called exactly once after reaping the child, including an early exit.
+    fn finish(&mut self, status: ExitStatus, sent_term: bool) -> Result<()> {
+        self.closed = true;
         self.join_readers(true)
+            .with_context(|| format!("TrustTunnel exited unexpectedly ({status})."))?;
+        if status.success()
+            || (sent_term && status.signal().and_then(Signal::from_raw) == Some(Signal::Term))
+        {
+            return Ok(());
+        }
+        let state = self.diagnostic()?;
+        // A failed initial connect can return 1 before we request shutdown.
+        // Never interpret a failed SIGTERM handler as an ordinary probe failure.
+        if !sent_term && status.code() == Some(1) && state.can_retry() {
+            return Ok(());
+        }
+        let error = anyhow::anyhow!("TrustTunnel exited unexpectedly ({status}).");
+        match state.reason() {
+            Some(reason) => Err(error.context(format!("TrustTunnel — {reason}."))),
+            None => Err(error),
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        if let Some(status) = self.child.try_wait()? {
+            return self.finish(status, false);
+        }
+        // SIGTERM lets the client restore routes and DNS in TUN mode.
+        let signal = match kill_process(Pid::from_child(&self.child), Signal::Term) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            Err(error) => Err(error).context("Cannot send SIGTERM to TrustTunnel."),
+        };
+        // A failed wait or forced stop must not hide an earlier signal error.
+        let stopped = self.wait_for_exit(matches!(signal, Ok(true)));
+        with_cleanup(signal.map(drop), stopped)
+    }
+
+    fn wait_for_exit(&mut self, sent_term: bool) -> Result<()> {
+        let limit = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = self
+                .child
+                .try_wait()
+                .context("Cannot check TrustTunnel exit.")?
+            {
+                return self.finish(status, sent_term);
+            }
+            if Instant::now() >= limit {
+                self.child.kill().context("Cannot stop TrustTunnel.")?;
+                self.child.wait().context("Cannot reap TrustTunnel.")?;
+                self.closed = true;
+                return with_cleanup(
+                    Err(anyhow::anyhow!(
+                        "TrustTunnel was forcibly stopped. Check routing and DNS if you used TUN mode."
+                    )),
+                    self.join_readers(true),
+                );
+            }
+            thread::sleep(POLL);
+        }
     }
 }
 
@@ -667,14 +810,21 @@ mod tests {
     use crate::api::tests::{offline_backend, test_access};
 
     fn launch(script: &str) -> Running {
-        let file = memory_file(&test_access(), Mode::Socks(19876), false, &[]).unwrap();
+        let file = memory_file(
+            &test_access(),
+            Mode::Socks(19876),
+            false,
+            &[],
+            Protocol::Http2,
+        )
+        .unwrap();
         launch_with(script, file)
     }
 
     fn launch_with(script: &str, file: File) -> Running {
         let mut command = Command::new("sh");
         command.args(["-c", script, "stub"]);
-        Running::start(command, file).unwrap()
+        Running::start(command, file, Protocol::Http2).unwrap()
     }
 
     fn for_test(mode: Mode) -> Prepared {
@@ -682,6 +832,7 @@ mod tests {
             client: "stub".into(),
             mode,
             ipv4_only: false,
+            protocol: ProtocolChoice::Http2,
             port_guard: None,
             killswitch: KillSwitch::default(),
             dns: DnsSettings::default(),
@@ -728,18 +879,7 @@ mod tests {
         assert_eq!(error.to_string(), "Invalid city name.");
     }
 
-    const READY: &str = r#"
-        test "$1" = "--config" && test "$2" = "/proc/self/fd/0" || exit 3
-        while IFS= read -r line; do
-            case "$line" in
-                *user-example*) user=yes ;;
-                *127.0.0.1:19876*) socks=yes ;;
-            esac
-        done < "$2"
-        test "$user:$socks" = yes:yes || exit 4
-        echo 'Successfully connected to endpoint' >&2
-        exec sleep 30
-    "#;
+    const READY: &str = include_str!("../tests/fixtures/ready.sh");
 
     const FAILED_PING: &str = r#"
         echo 'Failed to ping location' >&2
@@ -771,7 +911,7 @@ mod tests {
                     }
                     _ => panic!("Unexpected early check"),
                 },
-                |_, mut file| {
+                |_, mut file, _| {
                     use std::io::Seek;
                     let mut text = String::new();
                     file.read_to_string(&mut text)?;
@@ -833,7 +973,7 @@ mod tests {
                     Event::Retrying(_) => order.push("retry".into()),
                     _ => panic!("Unexpected event while connecting"),
                 },
-                |_, file| {
+                |_, file, _| {
                     launches += 1;
                     Ok(launch_with(
                         if launches == 1 { FAILED_PING } else { READY },
@@ -873,6 +1013,224 @@ mod tests {
     }
 
     #[test]
+    fn auto_tries_tcp_on_the_same_gateway_before_changing_servers() -> Result<()> {
+        for mode in [Mode::Tun, Mode::Socks(19876), Mode::Check(19876)] {
+            let mut prepared = for_test(mode);
+            prepared.protocol = ProtocolChoice::Auto;
+            let mut attempts = Vec::new();
+            let mut changes = Vec::new();
+            let error = prepared
+                .open(
+                    test_access(),
+                    &AtomicBool::new(false),
+                    None,
+                    |event| {
+                        if let Event::Trying(protocol) = event {
+                            changes.push(protocol);
+                        }
+                    },
+                    |_, mut file, protocol| {
+                        let mut text = String::new();
+                        file.read_to_string(&mut text)?;
+                        let doc = text.parse::<toml::Table>()?;
+                        let endpoint = &doc["endpoint"];
+                        assert_eq!(
+                            endpoint["upstream_protocol"].as_str(),
+                            Some(protocol.name())
+                        );
+                        assert_eq!(endpoint["skip_verification"].as_bool(), Some(false));
+                        attempts
+                            .push((endpoint["hostname"].as_str().unwrap().to_owned(), protocol));
+                        std::io::Seek::rewind(&mut file)?;
+                        Ok(launch_with(FAILED_PING, file))
+                    },
+                    |_| "closed",
+                )
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("probe"));
+            let mut expected = vec![
+                ("paris.test".to_owned(), Protocol::Http3),
+                ("paris.test".to_owned(), Protocol::Http2),
+            ];
+            if mode != Mode::Tun {
+                expected.extend([
+                    ("lyon.test".to_owned(), Protocol::Http3),
+                    ("lyon.test".to_owned(), Protocol::Http2),
+                ]);
+            }
+            assert_eq!(attempts, expected);
+            assert_eq!(
+                changes,
+                expected.iter().skip(1).map(|a| a.1).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_stops_on_rejection_or_cancellation_before_tcp() {
+        for code in [5, 7, 8, 11] {
+            let mut prepared = for_test(Mode::Tun);
+            prepared.protocol = ProtocolChoice::Auto;
+            let result = prepared.open(
+                test_access(),
+                &AtomicBool::new(false),
+                None,
+                |_| {},
+                |_, file, protocol| {
+                    assert_eq!(protocol, Protocol::Http3);
+                    Ok(launch_with(
+                        &format!("echo 'Error: {code}'; {FAILED_PING}"),
+                        file,
+                    ))
+                },
+                |_| panic!("unexpected TCP diagnostic"),
+            );
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(&format!("code {code}"))
+            );
+        }
+        let stop = AtomicBool::new(false);
+        let mut prepared = for_test(Mode::Tun);
+        prepared.protocol = ProtocolChoice::Auto;
+        let result = prepared.open(
+            test_access(),
+            &stop,
+            None,
+            |event| {
+                if matches!(event, Event::Trying(Protocol::Http2)) {
+                    stop.store(true, Ordering::Release);
+                }
+            },
+            |_, file, protocol| {
+                assert_eq!(protocol, Protocol::Http3);
+                Ok(launch_with(FAILED_PING, file))
+            },
+            |_| panic!("unexpected TCP diagnostic"),
+        );
+        assert!(result.err().unwrap().is::<crate::StopRequested>());
+    }
+
+    #[test]
+    fn a_forced_quic_session_rejects_the_official_engines_tcp_selection() {
+        let mut prepared = for_test(Mode::Check(19876));
+        prepared.protocol = ProtocolChoice::Http3;
+        let mut child = launch(&format!(
+            "echo 'Selected endpoint: tcp://test.invalid' >&2\n{READY}"
+        ));
+        let stop = AtomicBool::new(false);
+        child.wait_connected(&stop, None).unwrap();
+        let error = child
+            .supervise(
+                &prepared,
+                &stop,
+                None,
+                |_| panic!("unexpected proxy check"),
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("http2 instead of http3"));
+        child.shutdown().unwrap();
+    }
+
+    #[test]
+    fn forced_quic_requires_evidence_on_every_connection() -> Result<()> {
+        let mut prepared = for_test(Mode::Tun);
+        prepared.protocol = ProtocolChoice::Http3;
+        let mut child = launch(READY);
+        let stop = AtomicBool::new(false);
+        child.wait_connected(&stop, None)?;
+        let error = child
+            .supervise(&prepared, &stop, None, |_| panic!(), |_| panic!())
+            .unwrap_err();
+        assert!(error.to_string().contains("did not confirm http3"));
+
+        let state = Arc::clone(&child.diagnostic);
+        state
+            .lock()
+            .unwrap()
+            .observe("Selected endpoint: udp://gateway.test");
+        let mut connected = 0;
+        let error = child
+            .supervise(
+                &prepared,
+                &stop,
+                None,
+                |_| panic!(),
+                |event| {
+                    if matches!(event, Event::Connected(_)) {
+                        connected += 1;
+                        let mut state = state.lock().unwrap();
+                        state.observe("Error: 10");
+                        state.observe("Successfully connected to endpoint");
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("did not confirm http3"));
+        assert_eq!(connected, 1);
+        child.shutdown()
+    }
+
+    #[test]
+    fn a_changed_transport_invalidates_an_in_flight_proxy_probe() -> Result<()> {
+        let mut child = launch(READY);
+        let stop = AtomicBool::new(false);
+        child.wait_connected(&stop, None)?;
+        let state = Arc::clone(&child.diagnostic);
+        let error = child
+            .supervise(
+                &for_test(Mode::Check(19876)),
+                &stop,
+                None,
+                |_| {
+                    state
+                        .lock()
+                        .unwrap()
+                        .observe("Selected endpoint: udp://gateway.test");
+                    Ok(())
+                },
+                |event| assert!(matches!(event, Event::Verifying(_))),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("during verification"));
+        child.shutdown()
+    }
+
+    #[test]
+    fn quic_retries_keep_http3_and_skip_tcp_diagnostics() {
+        let mut prepared = for_test(Mode::Check(19876));
+        prepared.protocol = ProtocolChoice::Http3;
+        let mut attempts = 0;
+        let error = prepared
+            .open(
+                test_access(),
+                &AtomicBool::new(false),
+                None,
+                |_| {},
+                |_, mut file, _| {
+                    let mut text = String::new();
+                    file.read_to_string(&mut text)?;
+                    let doc = text.parse::<toml::Table>()?;
+                    assert_eq!(doc["endpoint"]["upstream_protocol"].as_str(), Some("http3"));
+                    std::io::Seek::rewind(&mut file)?;
+                    attempts += 1;
+                    Ok(launch_with(FAILED_PING, file))
+                },
+                |_| panic!("unexpected TCP probe"),
+            )
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("probe"));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
     fn ipv4_only_limits_both_attempts_and_tcp_checks() {
         let mut prepared = for_test(Mode::Check(19876));
         prepared.ipv4_only = true;
@@ -883,7 +1241,7 @@ mod tests {
                 &AtomicBool::new(false),
                 None,
                 |_| {},
-                |_, file| Ok(launch_with(FAILED_PING, file)),
+                |_, file, _| Ok(launch_with(FAILED_PING, file)),
                 |addr| {
                     checks.push(addr.to_string());
                     "timed out"
@@ -914,7 +1272,7 @@ mod tests {
                     &AtomicBool::new(false),
                     None,
                     |event| assert!(matches!(event, Event::Connecting(_))),
-                    |_, file| {
+                    |_, file, _| {
                         attempts += 1;
                         Ok(launch_with(
                             &format!("echo '{line} private'; {FAILED_PING}"),
@@ -940,7 +1298,7 @@ mod tests {
                         stop.store(true, Ordering::Relaxed);
                     }
                 },
-                |_, file| Ok(launch_with(FAILED_PING, file)),
+                |_, file, _| Ok(launch_with(FAILED_PING, file)),
                 |addr| {
                     assert!(addr.is_ipv4());
                     "open"
@@ -964,22 +1322,24 @@ mod tests {
                 bundled.is_file().then_some(bundled)
             });
         let client = find_client(path.as_deref()).unwrap();
-        for (mode, dns) in [
-            (Mode::Check(19876), vec![]),
-            (Mode::Tun, vec![]),
-            (Mode::Tun, vec!["tls://dns.example".into()]),
-        ] {
-            let file = memory_file(&test_access(), mode, false, &dns).unwrap();
-            let result = Command::new(&client)
-                .args(["--export-deeplink", "--config", "/proc/self/fd/0"])
-                .stdin(file)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "The engine rejected the test configuration"
-            );
-            assert!(String::from_utf8_lossy(&result.stdout).contains("tt://"));
+        for protocol in [Protocol::Http2, Protocol::Http3] {
+            for (mode, dns) in [
+                (Mode::Check(19876), vec![]),
+                (Mode::Tun, vec![]),
+                (Mode::Tun, vec!["tls://dns.example".into()]),
+            ] {
+                let file = memory_file(&test_access(), mode, false, &dns, protocol).unwrap();
+                let result = Command::new(&client)
+                    .args(["--export-deeplink", "--config", "/proc/self/fd/0"])
+                    .stdin(file)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "The engine rejected the test configuration"
+                );
+                assert!(String::from_utf8_lossy(&result.stdout).contains("tt://"));
+            }
         }
     }
 
@@ -1013,11 +1373,10 @@ mod tests {
 
     #[test]
     fn a_supervision_failure_is_published_without_requesting_a_disconnect() -> Result<()> {
-        let state = crate::device::tests::StateDir::new();
         let mut prepared = for_test(Mode::Socks(19876));
-        prepared.client = state.base().join(CLIENT);
-        std::fs::write(&prepared.client, format!("#!/bin/sh\n{READY}"))?;
-        std::fs::set_permissions(&prepared.client, std::fs::Permissions::from_mode(0o700))?;
+        // A parallel fork can retain a writable descriptor until exec and
+        // make a freshly written executable fail with ETXTBSY.
+        prepared.client = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ready.sh");
         let stop = AtomicBool::new(false);
         let mut events = Vec::new();
         let result = prepared.run(
@@ -1128,7 +1487,7 @@ mod tests {
             .spawn()
             .unwrap();
         child.stderr = Some(ChildStderr::from(OwnedFd::from(reader)));
-        let mut engine = Running::attach(child).unwrap();
+        let mut engine = Running::attach(child, Protocol::Http2).unwrap();
         engine.child.wait().unwrap();
 
         let (send, receive) = std::sync::mpsc::channel();
@@ -1154,7 +1513,7 @@ mod tests {
             &AtomicBool::new(false),
             None,
             |_| {},
-            |_, file| {
+            |_, file, _| {
                 attempts += 1;
                 let mut child = launch_with(FAILED_PING, file);
                 child.child.wait()?;
@@ -1181,6 +1540,64 @@ mod tests {
         assert!(format!("{error:#}").contains("read TrustTunnel output"));
         assert!(format!("{error:#}").contains("exited unexpectedly"));
         assert!(child.readers.is_empty());
+    }
+
+    #[test]
+    fn only_a_clean_initial_probe_failure_can_trigger_another_attempt() {
+        for exit in ["exit 23", "kill -KILL $$", "kill -TERM $$"] {
+            let mut prepared = for_test(Mode::Tun);
+            prepared.protocol = ProtocolChoice::Auto;
+            let mut attempts = 0;
+            let result = prepared.open(
+                test_access(),
+                &AtomicBool::new(false),
+                None,
+                |_| {},
+                |_, file, _| {
+                    attempts += 1;
+                    let mut child = launch_with(&format!("echo 'Error: 6'; {exit}"), file);
+                    child.child.wait()?;
+                    Ok(child)
+                },
+                |_| panic!("unexpected TCP diagnostic"),
+            );
+            let error = result.err().unwrap();
+            let message = format!("{error:#}");
+            assert!(message.contains("exited unexpectedly"), "{message}");
+            assert!(message.contains("probe"), "{message}");
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_sigterm_handler_is_reported_once_and_blocks_retries() -> Result<()> {
+        let mut prepared = for_test(Mode::Tun);
+        prepared.protocol = ProtocolChoice::Auto;
+        let mut attempts = 0;
+        let result = prepared.open(
+            test_access(),
+            &AtomicBool::new(false),
+            None,
+            |_| {},
+            |_, file, _| {
+                attempts += 1;
+                Ok(launch_with(
+                    "trap 'exit 1' TERM; echo 'Error: 6'; while :; do sleep 0.1; done",
+                    file,
+                ))
+            },
+            |_| panic!("unexpected TCP diagnostic"),
+        );
+        let message = format!("{:#}", result.err().unwrap());
+        assert!(message.contains("exit status: 1"), "{message}");
+        assert_eq!(attempts, 1);
+
+        let mut child = launch(
+            "trap 'exit 42' TERM; echo 'Successfully connected to endpoint'; while :; do sleep 0.1; done",
+        );
+        child.wait_connected(&AtomicBool::new(false), None)?;
+        assert!(child.shutdown().unwrap_err().to_string().contains("42"));
+        child.shutdown()
     }
 
     #[test]
@@ -1227,7 +1644,7 @@ mod tests {
                 &stop,
                 None,
                 |event| assert!(matches!(event, Event::Connecting(_))),
-                |_, mut file| {
+                |_, mut file, _| {
                     use std::io::Seek;
                     let mut text = String::new();
                     file.read_to_string(&mut text)?;

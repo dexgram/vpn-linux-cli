@@ -3,7 +3,7 @@ use std::io::{Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result};
-use dexgram_cli_support::trusttunnel::{self, Listener, LogLevel};
+use dexgram_cli_support::trusttunnel::{self, Listener, LogLevel, Protocol};
 use dexgram_core::Access;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use zeroize::Zeroizing;
@@ -21,21 +21,25 @@ fn settings(
     mode: Mode,
     ipv4_only: bool,
     dns: &[String],
+    protocol: Protocol,
 ) -> Result<Zeroizing<String>> {
     let listener = match mode {
         Mode::Socks(port) | Mode::Check(port) => Listener::socks(port),
         Mode::Tun => Listener::tun(crate::firewall::INTERFACE),
     };
-    // Only the short check needs the engine's per-family debug events.
-    let loglevel = match mode {
-        Mode::Check(_) => LogLevel::Debug,
-        Mode::Socks(_) | Mode::Tun => LogLevel::Info,
-    };
-    trusttunnel::settings(access, listener, ipv4_only, dns, loglevel)
+    // The official engine reports its selected UDP/TCP endpoint at debug
+    // level only. Keep the stream private and retain only typed events.
+    trusttunnel::settings_with_protocol(access, listener, ipv4_only, dns, LogLevel::Debug, protocol)
 }
 
-pub fn memory_file(access: &Access, mode: Mode, ipv4_only: bool, dns: &[String]) -> Result<File> {
-    sealed_input(settings(access, mode, ipv4_only, dns)?.as_bytes())
+pub fn memory_file(
+    access: &Access,
+    mode: Mode,
+    ipv4_only: bool,
+    dns: &[String],
+    protocol: Protocol,
+) -> Result<File> {
+    sealed_input(settings(access, mode, ipv4_only, dns, protocol)?.as_bytes())
 }
 
 // Prepare all input before spawning a helper. A full input pipe must never
@@ -66,13 +70,14 @@ mod tests {
     #[test]
     fn socks_configuration_is_private_and_escaped() {
         let access = test_access();
-        let mut file = memory_file(&access, Mode::Socks(19876), false, &[]).unwrap();
+        let mut file =
+            memory_file(&access, Mode::Socks(19876), false, &[], Protocol::Http2).unwrap();
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert!(file.write_all(b"mutation").is_err());
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
         let doc = text.parse::<toml::Table>().unwrap();
-        assert_eq!(doc["loglevel"].as_str(), Some("info"));
+        assert_eq!(doc["loglevel"].as_str(), Some("debug"));
         assert_eq!(doc["killswitch_enabled"].as_bool(), Some(true));
         let endpoint = &doc["endpoint"];
         assert_eq!(endpoint["hostname"].as_str(), Some("paris.test"));
@@ -91,8 +96,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_short_check_collects_detailed_engine_events() {
-        let text = settings(&test_access(), Mode::Check(19876), true, &[]).unwrap();
+    fn check_collects_per_family_engine_events() {
+        let text = settings(
+            &test_access(),
+            Mode::Check(19876),
+            true,
+            &[],
+            Protocol::Http2,
+        )
+        .unwrap();
         let doc = text.parse::<toml::Table>().unwrap();
         assert_eq!(doc["loglevel"].as_str(), Some("debug"));
         assert_eq!(doc["endpoint"]["skip_verification"].as_bool(), Some(false));
@@ -106,9 +118,11 @@ mod tests {
             Mode::Tun,
             true,
             &["tls://dns.example".into()],
+            Protocol::Http3,
         )
         .unwrap();
         let doc = text.parse::<toml::Table>().unwrap();
+        assert_eq!(doc["endpoint"]["upstream_protocol"].as_str(), Some("http3"));
         assert!(doc["listener"].get("socks").is_none());
         let tun = &doc["listener"]["tun"];
         assert_eq!(tun["device_name"].as_str(), Some("dexgram0"));

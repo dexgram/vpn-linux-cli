@@ -7,6 +7,7 @@ use dexgram_vpn::{Event, KillSwitch, Mode};
 // Keep TUN settings and the engine's DNS advisory across recovery.
 pub struct ConnectionStatus {
     current: Status,
+    pending_protocol: Option<dexgram_vpn::Protocol>,
     protected_tun: bool,
     dns: Dns,
     dns_issue: bool,
@@ -21,6 +22,7 @@ impl Default for ConnectionStatus {
 impl ConnectionStatus {
     pub fn new(protection: Option<KillSwitch>, custom_dns: bool) -> Self {
         Self {
+            pending_protocol: None,
             current: Status::default(),
             protected_tun: protection.is_some_and(|policy| policy.enabled),
             dns: if custom_dns {
@@ -42,27 +44,41 @@ impl ConnectionStatus {
 
     pub fn observe(&mut self, event: &Event<'_>) {
         match event {
+            Event::Transport(protocol) => self.pending_protocol = Some(*protocol),
             Event::Connecting(s) => {
+                self.pending_protocol = None;
                 self.current = Status::connecting(s);
                 self.dns_issue = false;
             }
             Event::Verifying(port) => self.current.verifying(*port),
-            Event::Recovering => self.current.recovering(),
+            Event::Recovering => {
+                self.pending_protocol = None;
+                self.current.recovering();
+            }
             Event::Connected(Mode::Socks(port)) => self.current.connected_socks(*port),
             Event::Connected(Mode::Tun) => {
                 self.current
-                    .connected_tun(self.protected_tun, self.dns, self.dns_issue)
+                    .connected_tun(self.protected_tun, self.dns, self.dns_issue);
             }
             Event::DnsWarning => {
                 self.current.dns_warning();
                 self.dns_issue = true;
             }
-            Event::Failed => self.current = Status::unavailable(),
+            Event::Failed => {
+                self.pending_protocol = None;
+                self.current = Status::unavailable();
+            }
             Event::Connected(Mode::Check(_))
             | Event::Catalog(_)
             | Event::Checked
+            | Event::Trying(_)
             | Event::Retrying(_)
             | Event::Gateway { .. } => {}
+        }
+        if matches!(event, Event::Connected(_))
+            && let Some(protocol) = self.pending_protocol.take()
+        {
+            self.current.set_protocol(protocol);
         }
     }
 }

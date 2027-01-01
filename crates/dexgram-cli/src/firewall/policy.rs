@@ -33,6 +33,7 @@ impl Phase<'_> {
 pub(super) struct Policy<'a> {
     pub phase: Phase<'a>,
     pub allow_lan: bool,
+    pub protocol: crate::Protocol,
     pub peers: &'a [SocketAddr],
 }
 
@@ -63,7 +64,16 @@ impl Policy<'_> {
         // Replies, including path MTU errors, are allowed inbound only.
         batch.rule("input", "meta l4proto { 1, 58 } ct state related accept");
         if self.phase != Phase::Blocked {
-            batch.endpoints(self.peers);
+            // Authentication and bootstrap always use HTTPS over TCP.
+            let transport = match self.phase {
+                Phase::Connecting | Phase::Connected(_) | Phase::Excluding(..)
+                    if self.protocol == crate::Protocol::Http3 =>
+                {
+                    "udp"
+                }
+                _ => "tcp",
+            };
+            batch.endpoints(self.peers, transport);
         }
         if self.allow_lan {
             batch.lan();
@@ -140,13 +150,13 @@ impl Batch {
     }
 
     // Never allow all existing outbound connections or all root HTTPS.
-    fn endpoints(&mut self, peers: &[SocketAddr]) {
+    fn endpoints(&mut self, peers: &[SocketAddr], transport: &str) {
         for peer in peers {
             let family = if peer.is_ipv4() { "ip" } else { "ip6" };
             self.rule(
                 "output",
                 format_args!(
-                    "meta skuid 0 {family} daddr {} tcp dport {} accept",
+                    "meta skuid 0 {family} daddr {} {transport} dport {} accept",
                     peer.ip(),
                     peer.port()
                 ),
@@ -154,7 +164,7 @@ impl Batch {
             self.rule(
                 "input",
                 format_args!(
-                    "{family} saddr {} tcp sport {} ct state established accept",
+                    "{family} saddr {} {transport} sport {} ct state established accept",
                     peer.ip(),
                     peer.port()
                 ),
@@ -261,6 +271,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quic_only_opens_udp_for_the_gateway_during_tunnel_phases() {
+        let peers = [
+            "192.0.2.1:8443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ];
+        let link = Link {
+            index: 4,
+            addresses: vec![],
+        };
+        let classes = Classes::from([(1000, 7)]);
+        for phase in [
+            Phase::Blocked,
+            Phase::Bootstrap,
+            Phase::Api,
+            Phase::Connecting,
+            Phase::Connected(&link),
+            Phase::Excluding(&link, &classes),
+        ] {
+            let rules = Policy {
+                phase,
+                peers: &peers,
+                protocol: crate::Protocol::Http3,
+                allow_lan: false,
+            }
+            .batch(false);
+            for (family, address, port) in [("ip", "192.0.2.1", 8443), ("ip6", "2001:db8::1", 443)]
+            {
+                for transport in ["tcp", "udp"] {
+                    let allowed = match phase {
+                        Phase::Blocked => false,
+                        Phase::Bootstrap | Phase::Api => transport == "tcp",
+                        _ => transport == "udp",
+                    };
+                    assert_eq!(rules.contains(&format!("output meta skuid 0 {family} daddr {address} {transport} dport {port} accept")), allowed);
+                    assert_eq!(rules.contains(&format!("input {family} saddr {address} {transport} sport {port} ct state established accept")), allowed);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn endpoint_rules_preserve_address_family_port_and_direction() {
         let peers = [
             "192.0.2.1:8443".parse().unwrap(),
@@ -269,6 +320,7 @@ mod tests {
         let batch = Policy {
             phase: Phase::Api,
             peers: &peers,
+            protocol: crate::Protocol::Http2,
             allow_lan: false,
         }
         .batch(false);
@@ -297,6 +349,7 @@ mod tests {
             Policy {
                 phase,
                 peers: &[],
+                protocol: crate::Protocol::Http2,
                 allow_lan: false,
             }
             .batch(true)
@@ -371,6 +424,7 @@ mod tests {
             phase: Phase::Excluding(&link, &classes),
             allow_lan: false,
             peers: &[],
+            protocol: crate::Protocol::Http2,
         }
         .batch(false);
 
@@ -417,6 +471,7 @@ mod tests {
             let text = Policy {
                 phase,
                 peers: &peers,
+                protocol: crate::Protocol::Http2,
                 allow_lan: false,
             }
             .batch(true);
@@ -458,6 +513,7 @@ mod tests {
             }),
             allow_lan: true,
             peers: &[],
+            protocol: crate::Protocol::Http2,
         }
         .batch(false);
         assert!(text.starts_with("create table"));

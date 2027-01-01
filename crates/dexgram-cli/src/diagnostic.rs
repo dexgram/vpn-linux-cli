@@ -2,9 +2,19 @@
 //! credentials. Retain only state and predefined local messages,
 //! including when the TOML parser reports an error.
 
+use crate::Protocol;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Connection {
+    generation: u64,
+    pub transport: Option<Protocol>,
+}
+
 #[derive(Default)]
 pub(crate) struct Diagnostic {
+    protocol: Protocol,
     pub connected: bool,
+    selected: Option<Protocol>,
     generation: u64,
     pub dns_issue: bool,
     reached: bool,
@@ -17,9 +27,24 @@ pub(crate) struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub fn new(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            ..Self::default()
+        }
+    }
+
     // A disconnect and reconnect can both occur within one poll or health request.
-    pub fn connection(&self) -> Option<u64> {
-        self.connected.then_some(self.generation)
+    pub fn connection(&self) -> Option<Connection> {
+        self.connected.then_some(Connection {
+            generation: self.generation,
+            transport: self.selected,
+        })
+    }
+
+    const fn disconnected(&mut self) {
+        self.connected = false;
+        self.selected = None;
     }
 
     pub fn observe(&mut self, line: &str) {
@@ -30,8 +55,19 @@ impl Diagnostic {
         {
             self.dns_issue = true;
         }
+        if let Some((_, endpoint)) = lower.split_once("selected endpoint: ") {
+            self.reached = true;
+            let target = endpoint.split_ascii_whitespace().next();
+            self.selected = match target.and_then(|value| value.split_once("://")) {
+                Some(("tcp", address)) if !address.is_empty() => Some(Protocol::Http2),
+                Some(("udp", address)) if !address.is_empty() => Some(Protocol::Http3),
+                _ => None,
+            };
+        }
         if lower.contains("successfully connected to endpoint") {
             *self = Self {
+                protocol: self.protocol,
+                selected: self.selected,
                 connected: true,
                 generation: self.generation.wrapping_add(u64::from(!self.connected)),
                 dns_issue: self.dns_issue,
@@ -45,12 +81,12 @@ impl Diagnostic {
             self.ping_failed = false;
         }
         if lower.contains("waiting recovery:") {
-            self.connected = false;
+            self.disconnected();
             self.fallback = Some("connection lost, reconnecting");
         }
 
         self.observe_disconnect(&lower);
-        if self.failure.is_some() {
+        if self.failure.is_some() || self.blocked_tcp_probe(&lower) {
             return;
         }
         if let Some((_, hint)) = MESSAGES.iter().find(|(marker, _)| lower.contains(marker)) {
@@ -58,13 +94,25 @@ impl Diagnostic {
             return;
         }
 
-        // After a successful probe, TLS verification or HTTP/2 session
+        // After a successful probe, TLS verification or HTTP session
         // setup may still fail.
         if self.reached && !self.connected {
-            self.failure = protocol_failure(&lower);
+            self.failure = protocol_failure(&lower, self.protocol);
         }
 
         self.observe_probe(&lower);
+    }
+
+    // The stock engine can try TCP internally after a failed QUIC round.
+    // A protected TUN still permits only UDP. Wait for the location result
+    // before replacing the firewall exception and starting a TCP attempt.
+    fn blocked_tcp_probe(&self, lower: &str) -> bool {
+        self.protocol == Protocol::Http3
+            && self.pending_probe()
+            && lower.contains("[hello-location]")
+            && (lower.contains("tcp_socket_connect:") || lower.contains("tcp://"))
+            && lower.contains("failed to start connection")
+            && (lower.contains("operation not permitted") || lower.contains("permission denied"))
     }
 
     fn observe_disconnect(&mut self, lower: &str) {
@@ -85,12 +133,12 @@ impl Diagnostic {
             _ => None,
         };
         if let Some(reason) = hard_error {
-            self.connected = false;
+            self.disconnected();
             self.failure = Some(reason);
             return;
         }
         if code == Some("10") {
-            self.connected = false;
+            self.disconnected();
             self.fallback = Some("initial connection to the VPN server failed (code 10)");
         }
         // One address can fail while another works.
@@ -100,17 +148,21 @@ impl Diagnostic {
             || lower.contains("none of the endpoints were pinged successfully")
             || lower.contains("none of the endpoints has been pinged successfully")
         {
-            self.connected = false;
+            self.disconnected();
             self.ping_failed = true;
         }
     }
 
-    // net/src/ping.cpp logs "Round N: tcp://name (IP:port) via ...".
+    // net/src/ping.cpp labels each probe with the transport and address.
     fn observe_probe(&mut self, lower: &str) {
         if lower.contains("starting tls handshake") && lower.contains("[hello-location]") {
             self.tls_started = true;
         }
-        let Some((_, target)) = lower.split_once("tcp://") else {
+        let scheme = match self.protocol {
+            Protocol::Http2 => "tcp://",
+            Protocol::Http3 => "udp://",
+        };
+        let Some((_, target)) = lower.split_once(scheme) else {
             return;
         };
         let Some((_, address)) = target.split_once(" (") else {
@@ -126,8 +178,12 @@ impl Diagnostic {
         }
     }
 
+    pub fn pending_probe(&self) -> bool {
+        !self.reached && self.failure.is_none() && self.selected.is_none()
+    }
+
     pub fn can_retry(&self) -> bool {
-        self.ping_failed && !self.reached && self.failure.is_none()
+        self.ping_failed && self.pending_probe()
     }
 
     pub fn reason(&self) -> Option<String> {
@@ -201,13 +257,20 @@ const MESSAGES: &[(&str, &str)] = &[
     ("failed to start listening", "cannot start the listener"),
 ];
 
-fn protocol_failure(lower: &str) -> Option<&'static str> {
+fn protocol_failure(lower: &str, protocol: Protocol) -> Option<&'static str> {
     if lower.contains("unexpected protocol is selected by server") {
-        Some("the VPN server did not negotiate HTTP/2 (ALPN)")
+        Some(match protocol {
+            Protocol::Http2 => "the VPN server did not negotiate HTTP/2 (ALPN)",
+            Protocol::Http3 => "the VPN server did not negotiate HTTP/3 (ALPN)",
+        })
     } else if lower.contains("failed to start http session with endpoint")
         || lower.contains("failed to initiate http2 session")
+        || lower.contains("failed to initiate http3 session")
     {
-        Some("cannot open an HTTP/2 session")
+        Some(match protocol {
+            Protocol::Http2 => "cannot open an HTTP/2 session",
+            Protocol::Http3 => "cannot open an HTTP/3 session",
+        })
     } else if lower.contains("ssl handshake completed with error")
         || lower.contains("error in tls handshake")
     {
@@ -247,8 +310,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quic_diagnostics_use_udp_and_keep_the_protocol_after_recovery() {
+        let mut state = Diagnostic::new(Protocol::Http3);
+        state.observe("Round 1: udp://vpn.test (192.0.2.1:443) via wlan0: Timed out");
+        state.observe("Failed to ping location");
+        assert!(state.reason().unwrap().contains("IPv4 timed out"));
+        state.observe("Successfully connected to endpoint");
+        state.observe("Waiting recovery: to next=5000ms error=1");
+        state.observe("Failed to start HTTP session with endpoint: private");
+        assert_eq!(
+            state.reason().as_deref(),
+            Some("cannot open an HTTP/3 session")
+        );
+    }
+
+    #[test]
+    fn a_denied_internal_tcp_probe_does_not_hide_the_quic_failure() {
+        let mut state = Diagnostic::new(Protocol::Http3);
+        for line in [
+            "PING on_timer: [hello-location] Round 1: udp://vpn.test (192.0.2.1:443) via wlan0: Timed out",
+            "TCP_SOCKET tcp_socket_connect: [hello-location] Failed to start connection (bufferevent_socket_connect returned error): Operation not permitted (1)",
+            "PING do_connect: [hello-location] Round 2: tcp://vpn.test (192.0.2.1:443) via wlan0: Failed to start connection: (1) Operation not permitted",
+        ] {
+            state.observe(line);
+            assert!(!state.can_retry());
+        }
+        state.observe("None of the endpoints has been pinged successfully");
+        assert!(state.can_retry());
+        assert!(state.reason().unwrap().contains("IPv4 timed out"));
+        state.observe("Error: 7");
+        assert!(!state.can_retry());
+
+        for (protocol, scheme) in [(Protocol::Http2, "tcp"), (Protocol::Http3, "udp")] {
+            let mut denied = Diagnostic::new(protocol);
+            denied.observe(&format!(
+                "PING do_connect: [hello-location] {scheme}://vpn.test Failed to start connection: (1) Operation not permitted"
+            ));
+            denied.observe("Failed to ping location");
+            assert!(!denied.can_retry());
+            assert!(denied.reason().unwrap().contains("blocked by the system"));
+        }
+    }
+
+    #[test]
     fn report_both_families_even_after_generic_disconnect() {
-        let mut state = Diagnostic::default();
+        let mut state = Diagnostic::new(Protocol::Http2);
         for line in [
             "PING [hello-location] Round 1: tcp://vpn.test ([2001:db8::1]:443) via wlan0: Failed to get a response: (101) Network is unreachable",
             "TCP_SOCKET [hello-location] [id=2/192.0.2.1:443] Starting TLS handshake (profile=chrome)...",
@@ -268,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_single_failed_address_is_not_a_location_failure() {
-        let mut state = Diagnostic::default();
+        let mut state = Diagnostic::new(Protocol::Http2);
         state.observe(
             "Failed to ping endpoint vpn.test ([2001:db8::1]:443) - error code PING_SOCKET_ERROR",
         );
@@ -286,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_new_connection_clears_probe_details_but_retains_the_dns_warning() {
-        let mut state = Diagnostic::default();
+        let mut state = Diagnostic::new(Protocol::Http2);
         for line in [
             "Can't enable DNS leak protection settings",
             "tcp://vpn.test (192.0.2.1:443) Connection refused",
@@ -318,7 +424,7 @@ mod tests {
             ),
             ("Failed to parse config private", "configuration"),
         ] {
-            let mut state = Diagnostic::default();
+            let mut state = Diagnostic::new(Protocol::Http2);
             state.observe("Failed to ping location");
             state.observe(error);
             state.observe("Error: 6 None of the endpoints were pinged successfully");
@@ -340,7 +446,7 @@ mod tests {
                 "HTTP/2",
             ),
         ] {
-            let mut state = Diagnostic::default();
+            let mut state = Diagnostic::new(Protocol::Http2);
             state.observe("Using endpoint: vpn.test, ping=15ms");
             state.observe(line);
             state.observe("Failed to ping location");

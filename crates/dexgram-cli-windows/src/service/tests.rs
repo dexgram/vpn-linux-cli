@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use dexgram_cli_support::foreground::TunnelControl;
 use dexgram_cli_support::status::{Dns, Status};
+use dexgram_cli_support::trusttunnel::{Protocol, ProtocolChoice};
 use dexgram_core::{Account, DeviceFingerprint, Selection};
 use zeroize::Zeroizing;
 
@@ -78,7 +79,7 @@ fn pair() -> (Channel<Peer>, Channel<Peer>) {
 fn query(controller: &mut Controller, request: Request) -> Result<Status> {
     let (mut client, server) = pair();
     let result = thread::spawn(move || client.query(request));
-    controller.handle(server, |_, _, _, _| panic!("Unexpected connection"))?;
+    controller.handle(server, |_, _, _, _, _| panic!("Unexpected connection"))?;
     result.join().unwrap()
 }
 
@@ -93,18 +94,26 @@ fn connect(
             city: Some("Québec".into()),
             server: None,
         };
-        client.connect(selection, true, Account::parse(NUMBER)?, || {
-            DeviceFingerprint::parse(ID)
-        })
+        client.connect(
+            selection,
+            true,
+            ProtocolChoice::Http3,
+            Account::parse(NUMBER)?,
+            || DeviceFingerprint::parse(ID),
+        )
     });
-    controller.handle(server, move |selection, ipv4_only, account, control| {
-        assert_eq!(selection.city.as_deref(), Some("Québec"));
-        assert_eq!(selection.country.as_deref(), Some("CA"));
-        assert!(ipv4_only);
-        assert!(account.expose_number() == NUMBER);
-        drop(account);
-        run(control)
-    })?;
+    controller.handle(
+        server,
+        move |selection, ipv4_only, protocol, account, control| {
+            assert_eq!(selection.city.as_deref(), Some("Québec"));
+            assert_eq!(selection.country.as_deref(), Some("CA"));
+            assert!(ipv4_only);
+            assert_eq!(protocol, ProtocolChoice::Http3);
+            assert!(account.expose_number() == NUMBER);
+            drop(account);
+            run(control)
+        },
+    )?;
     result.join().unwrap()
 }
 
@@ -115,6 +124,7 @@ fn verify(control: &mut dyn TunnelControl) -> Result<()> {
     )?;
     assert!(control.publish(snapshot.clone())?);
     snapshot.connected_tun(false, Dns::Default, false);
+    snapshot.set_protocol(Protocol::Http3);
     assert!(control.publish(snapshot)?);
     Ok(())
 }
@@ -139,8 +149,12 @@ fn closing_the_cli_keeps_the_verified_worker_and_disconnect_waits_for_cleanup() 
         finished.send(())?;
         Ok(())
     })?;
-    assert!(status.connected());
-    assert!(query(&mut controller, Request::Status)?.connected());
+    assert!(status.connected() && status.render().ends_with("http3"));
+    let active = query(&mut controller, Request::Status)?;
+    assert!(active.connected() && active.render().ends_with("http3"));
+    let mut json = Vec::new();
+    dexgram_cli_support::status::write_json(Ok(active), &mut json)?;
+    assert!(!String::from_utf8(json)?.contains("protocol"));
     let busy = connect(&mut controller, |_| panic!("Duplicate worker"));
     assert!(busy.err().unwrap().to_string().contains("already active"));
     assert!(query(&mut controller, Request::Disconnect)?.is_stopping());
@@ -223,7 +237,7 @@ fn a_connection_that_loses_its_cli_before_acknowledgement_is_cancelled() -> Resu
         .send(br#"{"connect":{"selection":{},"ipv4_only":false}}"#)?;
     client.0.send(NUMBER.as_bytes())?;
     let (finished, cleanup) = mpsc::channel();
-    controller.handle(server, move |_, _, _, control| {
+    controller.handle(server, move |_, _, _, _, control| {
         let result = verify(control);
         finished.send(result.is_err())?;
         result
@@ -249,9 +263,13 @@ fn malformed_or_unverified_replies_never_acknowledge_a_connection() -> Result<()
     ] {
         let (mut client, mut server) = pair();
         let caller = thread::spawn(move || {
-            client.connect(Selection::default(), false, Account::parse(NUMBER)?, || {
-                DeviceFingerprint::parse(ID)
-            })
+            client.connect(
+                Selection::default(),
+                false,
+                ProtocolChoice::Auto,
+                Account::parse(NUMBER)?,
+                || DeviceFingerprint::parse(ID),
+            )
         });
         assert!(matches!(server.receive_request()?, Request::Connect { .. }));
         drop(server.receive_account()?);
@@ -282,6 +300,7 @@ fn a_closed_channel_cannot_hide_the_original_startup_error() {
         .connect(
             Selection::default(),
             false,
+            ProtocolChoice::Http2,
             Account::parse(NUMBER).unwrap(),
             || panic!("Unexpected device request"),
         )
@@ -293,11 +312,28 @@ fn a_closed_channel_cannot_hide_the_original_startup_error() {
 }
 
 #[test]
+fn service_defaults_to_auto_for_a_request_without_a_protocol() -> Result<()> {
+    let (mut client, mut server) = pair();
+    client
+        .0
+        .send(br#"{"connect":{"selection":{},"ipv4_only":true}}"#)?;
+    assert!(matches!(
+        server.receive_request()?,
+        Request::Connect {
+            protocol: ProtocolChoice::Auto,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
 fn untrusted_requests_cannot_choose_paths_origins_or_engine_settings() -> Result<()> {
     for invalid in [
         r#"{"connect":{"selection":{},"ipv4_only":false,"client":"untrusted"}}"#,
         r#"{"connect":{"selection":{"api":"untrusted"},"ipv4_only":false}}"#,
         r#"{"connect":{"selection":{"country":"ABC"},"ipv4_only":true}}"#,
+        r#"{"connect":{"selection":{},"ipv4_only":true,"protocol":"invalid"}}"#,
         r#"{"connect":{"selection":{},"ipv4_only":true,"config":"untrusted"}}"#,
         r#"{"connect":{"selection":{},"ipv4_only":true,"ipv4_only":false}}"#,
         NUMBER,

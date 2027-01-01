@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use dexgram_cli_support::server_list_hint;
 use dexgram_cli_support::status::{MAX_REPLY_BYTES, Status};
+use dexgram_cli_support::trusttunnel::ProtocolChoice;
 use dexgram_core::{Account, DeviceFingerprint, Selection};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -16,8 +17,9 @@ pub(super) const LOCAL_TIMEOUT: Duration = Duration::from_secs(3);
 // Only the startup worker waits on this step. Status and stop stay responsive.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(15);
 // Per phase: login and catalog before the ID, then token, logout, config,
-// gateway, traffic check and cleanup (20 + 20 + 5 + 40 + 20 + 10 seconds).
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+// gateway, traffic check and cleanup. A second attempt can add 60 seconds
+// for handshake, config, gateway and cleanup (5 + 5 + 40 + 10).
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 const INVALID: &str = "Invalid DexGram service message.";
 const ACK: &[u8] = b"OK";
 const DEVICE: &[u8] = b"DEVICE";
@@ -30,6 +32,8 @@ pub(super) enum Request {
     Connect {
         selection: Selection,
         ipv4_only: bool,
+        #[serde(default)]
+        protocol: ProtocolChoice,
     },
 }
 
@@ -147,12 +151,14 @@ impl<S: Messages> Channel<S> {
         &mut self,
         selection: Selection,
         ipv4_only: bool,
+        protocol: ProtocolChoice,
         account: Account,
         device: impl FnOnce() -> Result<DeviceFingerprint>,
     ) -> Result<Status> {
         self.send(&serde_json::to_vec(&Request::Connect {
             selection,
             ipv4_only,
+            protocol,
         })?)?;
         self.send(account.expose_number().as_bytes())?;
         drop(account);

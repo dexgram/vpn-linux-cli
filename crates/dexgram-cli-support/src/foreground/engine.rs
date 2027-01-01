@@ -1,17 +1,22 @@
 //! Bounded protocol for the DexGram build of TrustTunnelClient.
 //! Configuration is sent once. Keeping stdin open ties the engine to its owner.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::{self, JoinHandle};
+use std::process::{Child, Command, Stdio};
+use std::task::Poll;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use zeroize::Zeroizing;
 
-use super::with_cleanup;
+use super::engine_io::{self, Input, Output};
+use crate::with_cleanup;
 
+const MAX_EVENT_BYTES: usize = 64;
+const MAX_PENDING_EVENTS: usize = 32;
+const IO_POLL: Duration = Duration::from_millis(25);
+pub(super) const NO_GATEWAY: u8 = 6;
 const MAX_CONFIG: usize = 4 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const PROTOCOL_ERROR: &str =
@@ -69,7 +74,7 @@ pub(super) fn stopped(code: u8) -> anyhow::Error {
         2 => "configuration rejected",
         3 => "local address already in use",
         5 => "VPN authentication failed",
-        6 => "no reachable gateway",
+        NO_GATEWAY => "no reachable gateway",
         7 => "server certificate rejected",
         8 => "server certificate not yet valid, check the system clock",
         10 => "initial connection failed",
@@ -82,8 +87,8 @@ pub(super) fn stopped(code: u8) -> anyhow::Error {
 fn parse(line: &[u8]) -> Result<Event> {
     let line = line.strip_suffix(b"\n").context(PROTOCOL_ERROR)?;
     match line.strip_suffix(b"\r").unwrap_or(line) {
-        b"DGTT/1" => Ok(Event::Ready(Protocol::Socks)),
-        b"DGTT/1 TUN" => Ok(Event::Ready(Protocol::Tun)),
+        b"DGTT/2" => Ok(Event::Ready(Protocol::Socks)),
+        b"DGTT/2 TUN" => Ok(Event::Ready(Protocol::Tun)),
         b"ADMIN" if cfg!(target_os = "macos") => {
             bail!("Run sudo -v in this terminal before starting utun.")
         }
@@ -119,108 +124,185 @@ fn parse(line: &[u8]) -> Result<Event> {
     }
 }
 
-fn read_events(output: impl Read, send: mpsc::SyncSender<Result<Event>>) {
-    let mut reader = BufReader::new(output);
-    loop {
-        let mut line = Vec::new();
-        let event = match reader.by_ref().take(64).read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => parse(&line),
-            Err(error) => Err(error).context("Cannot read TrustTunnel status."),
+// Only a failure before the first CONNECTED may carry credentials to a
+// second attempt. Decide whether to retry after draining the shutdown events.
+pub(super) enum Attempt<T> {
+    Finished,
+    NoGateway(T),
+    TimedOut(T),
+}
+
+fn final_result<T>(mut result: Result<Attempt<T>>, pending: Vec<Event>) -> Result<Attempt<T>> {
+    for event in pending {
+        let cause = match event {
+            Event::Stopped(0) => continue,
+            Event::Stopped(NO_GATEWAY) => match result {
+                Ok(Attempt::NoGateway(value) | Attempt::TimedOut(value)) => {
+                    result = Ok(Attempt::NoGateway(value));
+                    continue;
+                }
+                _ => stopped(NO_GATEWAY),
+            },
+            Event::Stopped(code) => stopped(code),
+            Event::Connected
+                if matches!(result, Ok(Attempt::NoGateway(_) | Attempt::TimedOut(_))) =>
+            {
+                anyhow!("TrustTunnel connected during shutdown. Refusing to retry.")
+            }
+            Event::Ready(_) | Event::Accepted => anyhow!(PROTOCOL_ERROR),
+            Event::Connected | Event::Waiting | Event::Interface(_) => continue,
         };
-        let invalid = event.is_err();
-        // An unresponsive supervisor or a malformed stream must never block cleanup.
-        if send.try_send(event).is_err() || invalid {
-            break;
+        result = Err(match result {
+            Ok(_) => cause,
+            Err(error) => error.context(cause),
+        });
+    }
+    result
+}
+
+struct Events<R> {
+    input: BufReader<R>,
+    line: Vec<u8>,
+}
+
+impl<R: Read> Events<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input: BufReader::with_capacity(MAX_EVENT_BYTES * MAX_PENDING_EVENTS, input),
+            line: Vec::with_capacity(MAX_EVENT_BYTES),
+        }
+    }
+
+    // Retain a partial record across poll intervals, never across EOF.
+    fn poll(&mut self) -> Result<Poll<Option<Event>>> {
+        let remaining = u64::try_from(MAX_EVENT_BYTES - self.line.len())?;
+        let read = self
+            .input
+            .by_ref()
+            .take(remaining)
+            .read_until(b'\n', &mut self.line);
+        match read {
+            Ok(0) if self.line.is_empty() => return Ok(Poll::Ready(None)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Poll::Pending),
+            Err(error) => return Err(error).context("Cannot read TrustTunnel status."),
+            Ok(_) => {}
+        }
+        let event = parse(&self.line);
+        self.line.clear();
+        event.map(|event| Poll::Ready(Some(event)))
+    }
+
+    fn drain(&mut self, pending: &mut Vec<Event>) -> Result<bool> {
+        loop {
+            match self.poll()? {
+                Poll::Pending => return Ok(false),
+                Poll::Ready(None) => return Ok(true),
+                Poll::Ready(Some(event)) => {
+                    if pending.len() >= MAX_PENDING_EVENTS {
+                        let overflow = "TrustTunnel status overflow during shutdown.";
+                        if let Event::Stopped(code) = event
+                            && code != 0
+                        {
+                            return Err(stopped(code).context(overflow));
+                        }
+                        bail!(overflow);
+                    }
+                    pending.push(event);
+                }
+            }
         }
     }
 }
 
-fn send_config(mut input: ChildStdin, config: Zeroizing<String>) -> Result<ChildStdin> {
+fn send_config(input: &mut Input, config: &str, deadline: Instant) -> Result<()> {
     ensure!(
         (1..=MAX_CONFIG).contains(&config.len()),
         "Invalid TrustTunnel configuration size."
     );
-    let size = u32::try_from(config.len())?;
-    input.write_all(&size.to_be_bytes())?;
-    input.write_all(config.as_bytes())?;
-    Ok(input)
+    let size = u32::try_from(config.len())?.to_be_bytes();
+    for mut bytes in std::iter::once(size.as_slice()).chain(config.as_bytes().chunks(8192)) {
+        while !bytes.is_empty() {
+            ensure!(
+                Instant::now() < deadline,
+                "TrustTunnel configuration timed out."
+            );
+            match input.write(bytes) {
+                Ok(0) => bail!("TrustTunnel closed the configuration pipe."),
+                Ok(count) => bytes = bytes.get(count..).context(PROTOCOL_ERROR)?,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    #[cfg(unix)]
+                    engine_io::wait_writable(input, deadline)?;
+                    #[cfg(windows)]
+                    thread::sleep(IO_POLL.min(deadline.saturating_duration_since(Instant::now())));
+                }
+                Err(error) => {
+                    return Err(error).context("Cannot send the TrustTunnel configuration.");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct Engine {
     child: Child,
     protocol: Protocol,
-    reader: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<Result<ChildStdin>>>,
-    events: Receiver<Result<Event>>,
+    input: Option<Input>,
+    events: Events<Output>,
     configured: bool,
     closed: bool,
 }
 
 impl Engine {
     pub(super) fn start(mut command: Command, protocol: Protocol) -> Result<Self> {
+        let (input, output) = engine_io::attach(&mut command)
+            .context("Cannot create the private TrustTunnel pipes.")?;
         let child = command
             .arg(match protocol {
                 Protocol::Socks => "--dexgram-stdin",
                 Protocol::Tun => "--dexgram-tun",
             })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .context("Cannot start the bundled TrustTunnel client.")?;
-        let (send, events) = mpsc::sync_channel(32);
+        // Command owns copies of the child's pipe ends until it is dropped.
+        drop(command);
         let mut engine = Self {
             child,
             protocol,
-            events,
-            writer: None,
-            reader: None,
+            input: Some(input),
+            events: Events::new(output),
             configured: false,
             closed: false,
         };
-        if let Err(error) = engine.handshake(send) {
-            return with_cleanup(Err(error), engine.shutdown());
+        if let Err(error) = engine.handshake() {
+            return with_cleanup(Err(error), engine.close());
         }
         Ok(engine)
     }
 
-    pub(super) fn run<T>(mut self, execute: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub(super) fn run<T>(
+        mut self,
+        execute: impl FnOnce(&mut Self) -> Result<Attempt<T>>,
+    ) -> Result<Attempt<T>> {
         let result = execute(&mut self);
-        let cleanup = self.shutdown();
-        with_cleanup(self.final_result(result), cleanup)
+        self.finish(result)
     }
 
-    // The engine can reject authentication during a health request. Its
-    // terminal event may arrive after the HTTP response. The reader has now
-    // finished, so check the remaining events before reporting success.
-    fn final_result<T>(&self, result: Result<T>) -> Result<T> {
-        for event in self.events.try_iter() {
-            let cause = match event {
-                Ok(Event::Stopped(0)) => continue,
-                Ok(Event::Stopped(code)) => stopped(code),
-                Ok(_) => continue,
-                Err(error) => error,
-            };
-            return match result {
-                Ok(_) => Err(cause),
-                Err(error) => Err(error.context(cause)),
-            };
-        }
-        result
+    // Terminal failures can arrive during an HTTP request or after closing
+    // stdin. Preserve both the last event and any independent cleanup error.
+    fn finish<T>(&mut self, result: Result<Attempt<T>>) -> Result<Attempt<T>> {
+        let mut pending = Vec::new();
+        let cleanup = self.shutdown(&mut pending);
+        with_cleanup(final_result(result, pending), cleanup)
     }
 
-    fn handshake(&mut self, send: mpsc::SyncSender<Result<Event>>) -> Result<()> {
-        let output = self
-            .child
-            .stdout
-            .take()
-            .context("Missing TrustTunnel status pipe.")?;
-        self.reader = Some(
-            thread::Builder::new()
-                .name("trusttunnel-status".into())
-                .spawn(move || read_events(output, send))?,
-        );
+    fn close(&mut self) -> Result<()> {
+        self.finish(Ok(Attempt::<()>::Finished)).map(drop)
+    }
+
+    fn handshake(&mut self) -> Result<()> {
         ensure!(
             self.next(HANDSHAKE)? == Some(Event::Ready(self.protocol)),
             "{PROTOCOL_ERROR}"
@@ -230,19 +312,14 @@ impl Engine {
 
     pub(super) fn configure(&mut self, config: Zeroizing<String>) -> Result<()> {
         let input = self
-            .child
-            .stdin
-            .take()
+            .input
+            .as_mut()
             .context("Missing TrustTunnel input pipe.")?;
-        // A stopped engine can fill the pipe. A separate worker lets us enforce
-        // the deadline and kill the reader before joining a blocked write.
-        self.writer = Some(
-            thread::Builder::new()
-                .name("trusttunnel-input".into())
-                .spawn(move || send_config(input, config))?,
-        );
+        let deadline = Instant::now() + HANDSHAKE;
+        send_config(input, &config, deadline)?;
+        drop(config);
         ensure!(
-            self.next(HANDSHAKE)? == Some(Event::Accepted),
+            self.next(deadline.saturating_duration_since(Instant::now()))? == Some(Event::Accepted),
             "TrustTunnel did not accept the configuration in time."
         );
         self.configured = true;
@@ -257,87 +334,103 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn next(&self, timeout: Duration) -> Result<Option<Event>> {
-        match self.events.recv_timeout(timeout) {
-            Ok(event) => event.map(Some),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                if self.configured {
-                    bail!("TrustTunnel stopped reporting its state.");
+    pub(super) fn next(&mut self, timeout: Duration) -> Result<Option<Event>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.events.poll()? {
+                Poll::Ready(Some(event)) => return Ok(Some(event)),
+                Poll::Ready(None) => break,
+                Poll::Pending => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    // Ordinary supervision already has its own poll interval.
+                    thread::sleep(if self.configured {
+                        remaining
+                    } else {
+                        remaining.min(IO_POLL)
+                    });
                 }
-                #[cfg(target_os = "macos")]
-                if self.protocol == Protocol::Tun {
-                    bail!(
-                        "Cannot start the utun engine. Run sudo -v in this terminal and use the complete DexGram bundle."
-                    );
-                }
-                bail!(
-                    "TrustTunnel initialization failed. Use the engine bundled with DexGram VPN."
-                );
             }
         }
-    }
-
-    fn close_input(&mut self) -> Result<()> {
-        drop(self.child.stdin.take());
-        if let Some(writer) = self.writer.take() {
-            let input = writer
-                .join()
-                .map_err(|_| anyhow!("TrustTunnel input worker failed."))?
-                .context("Cannot send the TrustTunnel configuration.")?;
-            drop(input);
+        if self.configured {
+            bail!("TrustTunnel stopped reporting its state.");
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        if self.protocol == Protocol::Tun {
+            bail!(
+                "Cannot start the utun engine. Run sudo -v in this terminal and use the complete DexGram bundle."
+            );
+        }
+        bail!("TrustTunnel initialization failed. Use the engine bundled with DexGram VPN.")
     }
 
-    fn shutdown(&mut self) -> Result<()> {
+    fn shutdown(&mut self, pending: &mut Vec<Event>) -> Result<()> {
         if self.closed {
             return Ok(());
         }
+        drop(self.input.take());
         let deadline = Instant::now()
             + Duration::from_secs(match self.protocol {
                 Protocol::Socks => 3,
                 // Leave time for route and DNS restoration before forcing an exit.
                 Protocol::Tun => 10,
             });
-        let mut input = Ok(());
+        let mut drained = Ok(false);
         let exit = loop {
-            if self.child.stdin.is_some()
-                || self.writer.as_ref().is_some_and(JoinHandle::is_finished)
-            {
-                input = self.close_input();
-            }
-            if let Some(status) = self.child.try_wait()? {
+            // Report pipe failures even if waiting for the child also fails.
+            let status = match self.child.try_wait() {
+                Ok(status) => status,
+                Err(error) => break Err(error).context("Cannot check TrustTunnel exit."),
+            };
+            if let Some(status) = status {
+                self.closed = true;
                 break if self.configured && !status.success() {
                     Err(anyhow!("TrustTunnel exited with {status}."))
                 } else {
                     Ok(())
                 };
             }
-            if Instant::now() >= deadline {
-                self.child.kill().context("Cannot stop TrustTunnel.")?;
-                self.child.wait().context("Cannot reap TrustTunnel.")?;
-                break Err(anyhow!(
-                    "TrustTunnel did not stop in time and was forcibly stopped."
-                ));
+            if matches!(drained, Ok(false)) {
+                drained = self.events.drain(pending);
             }
-            thread::sleep(Duration::from_millis(25));
+            if Instant::now() >= deadline {
+                break self.force_stop();
+            }
+            thread::sleep(IO_POLL);
         };
+        if self.closed && matches!(drained, Ok(false)) {
+            drained = self.events.drain(pending);
+            if matches!(drained, Ok(false)) {
+                // A concurrent fork may briefly retain the descriptor until exec.
+                thread::sleep(IO_POLL.min(deadline.saturating_duration_since(Instant::now())));
+                drained = self.events.drain(pending);
+            }
+        }
+        let output = drained.and_then(|eof| {
+            ensure!(
+                !self.closed || eof,
+                "TrustTunnel status pipe still open after exit."
+            );
+            Ok(())
+        });
+        with_cleanup(exit, output)
+    }
+
+    fn force_stop(&mut self) -> Result<()> {
+        self.child.kill().context("Cannot stop TrustTunnel.")?;
+        self.child.wait().context("Cannot reap TrustTunnel.")?;
         self.closed = true;
-        let input = with_cleanup(input, self.close_input());
-        let reader = match self.reader.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| anyhow!("TrustTunnel status worker failed.")),
-            None => Ok(()),
-        };
-        with_cleanup(exit, with_cleanup(input, reader))
+        bail!("TrustTunnel did not stop in time and was forcibly stopped.")
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Err(error) = self.shutdown() {
+        if !self.closed
+            && let Err(error) = self.close()
+        {
             crate::diagnostic(format_args!("TrustTunnel cleanup failed. {error:#}"));
         }
     }
@@ -349,13 +442,15 @@ mod tests {
 
     #[test]
     fn only_complete_control_messages_are_accepted() -> Result<()> {
-        assert_eq!(parse(b"DGTT/1\r\n")?, Event::Ready(Protocol::Socks));
-        assert_eq!(parse(b"DGTT/1 TUN\n")?, Event::Ready(Protocol::Tun));
+        assert_eq!(parse(b"DGTT/2\r\n")?, Event::Ready(Protocol::Socks));
+        assert_eq!(parse(b"DGTT/2 TUN\n")?, Event::Ready(Protocol::Tun));
         assert_eq!(parse(b"STOP 6\n")?, Event::Stopped(6));
         for line in [
             "",
             "CONNECTED",
-            "DGTT/2\n",
+            "DGTT/1\n",
+            "DGTT/1 TUN\n",
+            "DGTT/3\n",
             "CONNECTED secret\n",
             "STOP +6\n",
             "STOP 256\n",
@@ -399,12 +494,105 @@ mod tests {
 
     #[test]
     fn engine_output_is_bounded_and_never_appears_in_an_error() {
+        let secret = "private-value".repeat(4096);
+        let mut events = Events::new(secret.as_bytes());
+        assert_eq!(events.poll().unwrap_err().to_string(), PROTOCOL_ERROR);
+    }
+
+    #[test]
+    fn late_probe_failure_is_retryable_but_hard_failures_are_terminal() {
+        let retry = final_result(Ok(Attempt::TimedOut(7)), vec![Event::Stopped(NO_GATEWAY)]);
+        assert!(matches!(retry, Ok(Attempt::NoGateway(7))));
+        for event in [
+            Event::Stopped(5),
+            Event::Stopped(7),
+            Event::Connected,
+            Event::Accepted,
+        ] {
+            let result = final_result(
+                Ok(Attempt::TimedOut(7)),
+                vec![Event::Stopped(NO_GATEWAY), event],
+            );
+            assert!(result.is_err());
+        }
+        assert!(final_result(Ok(Attempt::<()>::Finished), vec![Event::Stopped(6)]).is_err());
+    }
+
+    #[test]
+    fn a_partial_frame_survives_would_block_but_never_eof() -> Result<()> {
+        struct Fragments {
+            next: std::vec::IntoIter<io::Result<&'static [u8]>>,
+        }
+        impl Read for Fragments {
+            fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+                match self.next.next() {
+                    Some(part) => part?.read(data),
+                    None => Ok(0),
+                }
+            }
+        }
+        let mut events = Events::new(Fragments {
+            next: vec![
+                Ok(b"ST".as_slice()),
+                Err(io::ErrorKind::WouldBlock.into()),
+                Ok(b"OP 6\nCONNEC"),
+            ]
+            .into_iter(),
+        });
+        assert!(events.poll()?.is_pending());
+        assert_eq!(events.poll()?, Poll::Ready(Some(Event::Stopped(6))));
+        assert_eq!(events.poll().unwrap_err().to_string(), PROTOCOL_ERROR);
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_handles_cannot_block_writes_or_cleanup() -> Result<()> {
+        use std::sync::mpsc;
+        // Hold both child handles in Command, even after the direct child
+        // exits. Release them on timeout so a regression cannot hang the suite.
+        let mut holder = Command::new("unused");
+        let (mut input, output) = engine_io::attach(&mut holder)?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()?;
+        assert!(child.wait()?.success());
         let (send, receive) = mpsc::sync_channel(1);
-        read_events("private-value".repeat(4096).as_bytes(), send);
-        assert_eq!(
-            receive.recv().unwrap().unwrap_err().to_string(),
-            PROTOCOL_ERROR
-        );
-        assert!(receive.recv().is_err());
+        let work = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let write = send_config(&mut input, &"x".repeat(MAX_CONFIG), deadline);
+            let mut engine = Engine {
+                child,
+                protocol: Protocol::Socks,
+                input: Some(input),
+                events: Events::new(output),
+                configured: true,
+                closed: false,
+            };
+            let cleanup = engine.close();
+            send.send((write, cleanup)).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        drop(holder);
+        work.join().unwrap();
+        let (write, cleanup) = result?;
+        assert!(write.unwrap_err().to_string().contains("timed out"));
+        assert!(format!("{:#}", cleanup.unwrap_err()).contains("still open"));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_events_are_bounded_and_an_overflow_is_fatal() -> Result<()> {
+        let mut data = "WAIT\n".repeat(MAX_PENDING_EVENTS);
+        let mut pending = Vec::new();
+        assert!(Events::new(data.as_bytes()).drain(&mut pending)?);
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS);
+        data.push_str("STOP 5\n");
+        let error = Events::new(data.as_bytes())
+            .drain(&mut Vec::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("overflow"));
+        assert!(format!("{error:#}").contains("authentication failed"));
+        Ok(())
     }
 }

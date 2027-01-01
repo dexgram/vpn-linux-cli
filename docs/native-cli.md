@@ -20,6 +20,37 @@ tunnel. `connect FR --tun` explicitly requests the same mode. Scripts and
 applications that need a proxy must pass `--socks5`. Missing privileges
 stop the command without starting a proxy.
 
+## Choose the VPN protocol
+
+`check` and `connect` default to `--protocol auto` for SOCKS5, the system
+tunnel and the Windows service. The CLI starts with HTTP/3 over QUIC. If
+the initial gateway probe fails or times out, it stops the engine and tries
+HTTP/2 over TCP on the same server. An authentication or certificate error
+ends the attempt.
+
+Use `check FR --protocol http2` to skip QUIC or `check FR --protocol http3`
+to require it. Run `status` during a connection to see the active protocol.
+The JSON v1 output is unchanged. Use the CLI and engine from the same
+bundle. [Update the installed Windows service](#uninstall) too.
+
+For a persistent choice create a personal `config.toml` in the following
+location. The file is optional and accepts only `protocol`. Keep your
+login in the OS credential store.
+
+- Windows reads `%LOCALAPPDATA%\DexGram VPN\config.toml`. When using the
+  service, the regular CLI reads the file and sends the validated choice.
+- macOS reads `~/Library/Application Support/DexGram VPN/config.toml`.
+  Use permissions `0700` for the directory and `0600` for the file.
+
+```toml
+protocol = "http3"
+```
+
+Use `"http2"` for TCP or `"auto"` for automatic selection. An explicit
+`--protocol` takes precedence for one session and leaves the file unchanged.
+Stop the active session before changing protocols. A manually created
+`config.toml` stays in place during removal.
+
 ## Try a test bundle
 
 Download the artifact for your machine from a successful **Native CLI tests**
@@ -125,8 +156,9 @@ To forget the number, run `./dexgram-vpn logout` as your regular user.
    This can register a device. The personal installation keeps the same UUID.
 3. `connect FR --socks5` keeps the proxy running in the foreground. You
    can replace `FR` with `Paris`, `--city "Silicon Valley"` or `--server DOMAIN`.
-   A pinned server disables fallback. `--ipv4-only` changes the address
-   family used to reach the gateway.
+   A pinned server prevents a switch to an alternate gateway. Automatic
+   selection can still retry HTTP/2 on that server. `--ipv4-only` changes
+   the address family used to reach the gateway.
 4. Wait for `connected` before using the proxy. The default URI for
    applications that support remote DNS is `socks5h://127.0.0.1:1080`.
    Use `connect FR --socks5 --port 1081` to choose another port. The
@@ -148,7 +180,7 @@ current network settings before connecting. Normal traffic can resume
 outside the VPN after a failure or disconnect. Avoid sensitive traffic
 during these tests.
 
-Use the complete bundle with TrustTunnel `1.3.0-dexgram.2`. The CLI
+Use the complete bundle with TrustTunnel `1.3.0-dexgram.3`. The CLI
 requires the built-in API for this mode. Unset `DEXGRAM_BACKEND_URL`
 if you customized it. With `connect`, `--client` and `--port` require `--socks5`.
 `--ipv4-only` limits the gateway connection and leaves the system routes
@@ -302,7 +334,7 @@ Never parse engine logs or read the state files as a GUI API.
 
 ## Engine and local state
 
-The bundle includes **TrustTunnel Client 1.3.0-dexgram.2**. The upstream
+The bundle includes **TrustTunnel Client 1.3.0-dexgram.3**. The upstream
 1.3.0 console client opens a seekable TOML file. The DexGram build adds a
 private stdin mode for these platforms. The CLI starts the companion beside
 its own executable and checks the protocol before logging in. Use

@@ -4,19 +4,21 @@
 an active subscription and your 16-digit DexGram account number.
 
 > [!NOTE]
-> **0.1.5 is in development.** Try the [Windows and macOS CLIs](docs/native-cli.md)
-> with an experimental [system tunnel](docs/native-cli.md#system-tunnel).
-> Run [`login`](docs/native-cli.md#save-or-forget-an-account) once to reuse
-> your account from Windows Credential Manager or macOS Keychain.
-> `connect FR` uses Wintun on Windows and utun on macOS by default.
-> Install the optional [Windows service](docs/native-cli.md#windows-service)
-> once to run `connect` and `disconnect` in the same regular PowerShell.
-> Use `connect FR --socks5` for a local proxy without administrator rights.
-> Both native bundles support [full removal](docs/native-cli.md#uninstall)
-> with `--uninstall`, including saved logins and the local device ID.
-> The [native workflow](.github/workflows/native-cli.yml) builds test bundles
-> with the matching TrustTunnel engine on new [stable, alpha or beta tags](docs/releasing.md#publish-from-a-tag).
-> See the [roadmap](todo.md).
+> **0.1.5 is in development.** Linux, Windows and macOS try
+> [HTTP/3 over QUIC first](#choose-the-vpn-protocol) and fall back to
+> HTTP/2 if the initial gateway probe fails or times out. Use `--protocol`
+> to force a transport or [save a preference](#save-a-protocol-preference).
+>
+> On [Windows and macOS](docs/native-cli.md), `connect FR` starts an
+> experimental [system tunnel](docs/native-cli.md#system-tunnel) using
+> Wintun or utun. Use `connect FR --socks5` for a local proxy without
+> administrator rights. The optional [Windows service](docs/native-cli.md#windows-service)
+> lets you connect and disconnect from a regular PowerShell.
+>
+> Try a [test bundle](docs/native-cli.md#try-a-test-bundle), save your
+> account with [`login`](docs/native-cli.md#save-or-forget-an-account) or
+> remove the bundle and saved login with [`--uninstall`](docs/native-cli.md#uninstall).
+> See the [roadmap](todo.md) for the remaining checks.
 
 The instructions below cover **Linux**. Its independent CLI uses the
 official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
@@ -358,11 +360,95 @@ the old filters and persists across reboots. You can
 [switch destinations](docs/systemd.md#change-the-destination) without
 running `login` again.
 
+## Choose the VPN protocol
+
+Linux, Windows and macOS use the same options for `check` and `connect`.
+The choice applies to the connection from TrustTunnel to the VPN server.
+Both transports verify the server certificate.
+
+| Option | Connection to the selected server |
+| --- | --- |
+| `--protocol auto` (default) | Try HTTP/3 over QUIC (UDP 443) first. If the initial gateway probe fails or times out, retry once over HTTP/2 (TCP 443) on the same server. |
+| `--protocol http3` | Require HTTP/3. Stop if TrustTunnel cannot confirm QUIC. |
+| `--protocol http2` | Use HTTP/2 from the start. Useful on networks that block UDP. |
+
+The CLI reuses the VPN credentials for the retry. Authentication failures,
+certificate errors and a failed engine shutdown stop the attempt. The
+automatic switch to HTTP/2 only applies during initial connection setup.
+
+While connected, run `dexgram-vpn status` in another terminal. Use
+`sudo dexgram-vpn status` for a Linux connection started as root. Look for
+`http3` or `http2` at the end of the status line. Linux clears the previous
+protocol during recovery and displays the current one only when confirmed.
+
+To compare transports, stop the active VPN first. Substitute a server
+domain from `list` for `vpn.example.org`.
+
+```sh
+dexgram-vpn check --server vpn.example.org --protocol http3
+dexgram-vpn check --server vpn.example.org --protocol http2
+```
+
+The stock Linux engine can [probe TCP internally](docs/troubleshooting.md#gateway-probes)
+even with `--protocol http3`. In that mode the CLI stops the tunnel if
+the engine selects TCP or fails to identify the transport, including
+after a reconnect. On [Windows and macOS](docs/native-cli.md#choose-the-vpn-protocol),
+use the CLI and engine from the same bundle.
+
+### Save a protocol preference
+
+Set `protocol` at the top level of `config.toml`, before any `[killswitch]`
+or `[dns]` section. Keep existing account and storage fields. Change the
+existing key if present. For example, to force HTTP/2, use
+
+```toml
+protocol = "http2"
+```
+
+Use `"http3"` to require QUIC or `"auto"` to restore automatic selection.
+Profiles without this key use `"auto"`.
+
+| Profile | File |
+| --- | --- |
+| Linux personal, including `sudo … connect --personal` | `~/.config/dexgram-vpn/config.toml` in the original user's home, or `$XDG_CONFIG_HOME/dexgram-vpn/config.toml` |
+| Linux system service | `/etc/dexgram-vpn/config.toml` |
+| Windows, including requests to the Windows service | `%LOCALAPPDATA%\DexGram VPN\config.toml` |
+| macOS | `~/Library/Application Support/DexGram VPN/config.toml` |
+
+A personal file may contain just the protocol, even without a saved login.
+On Linux and macOS keep the directory private (`0700`) and the file
+readable and writable only by its owner (`0600`). On Windows and macOS
+the file accepts only the protocol. Login details stay in the OS vault.
+
+`--protocol` overrides the personal file for one session and leaves it
+unchanged. For example, `dexgram-vpn check FR --protocol auto` tries QUIC
+first even if you saved `"http2"`. A running Linux foreground connection
+keeps its choice when switching destinations. Stop the connection before
+changing the protocol.
+
+### Linux system profile
+
+Update the CLI and the installed service together. From a local console,
+use the following commands to restore automatic selection without changing
+the location filters.
+
+```sh
+sudo dexgram-vpn connect --system --protocol auto
+sudo dexgram-vpn status
+```
+
+The service saves an explicit choice across reboots. Without `--protocol`,
+it keeps the existing setting. A country filter can select another server
+on restart. Add `--server vpn.example.org` to pin the same gateway. If
+startup fails after a profile change, the CLI tries to restore the previous
+profile and service state. Check the error and `sudo dexgram-vpn status`.
+
 ## Read JSON from the CLI
 
 Run `dexgram-vpn json` to see examples without signing in. For scripts
 and desktop applications, use `--json` on `list` (also called `servers`)
-or `status`. The default table and status text are unchanged.
+or `status`. JSON v1 omits the protocol. Use [text status](#choose-the-vpn-protocol)
+to see the confirmed transport.
 
 ```sh
 dexgram-vpn list --personal --json
@@ -436,8 +522,8 @@ relying on this feature.
 
 ## Save your account
 
-`login` verifies your account without registering a device. Choose the
-profile that matches how you plan to connect.
+`login` verifies your account without registering a device. On Linux,
+choose the profile that matches how you plan to connect.
 
 | Command | Configuration file | Account storage |
 | --- | --- | --- |
@@ -445,9 +531,14 @@ profile that matches how you plan to connect.
 | `dexgram-vpn login --file` | `~/.config/dexgram-vpn/config.toml` | Plain text, readable only by your user |
 | `sudo dexgram-vpn login --system` | `/etc/dexgram-vpn/config.toml` | Plain text, readable only by root |
 
-The account number grants access to your account. Profiles use mode `0600`
-in private directories (`0700`). An absolute `XDG_CONFIG_HOME` replaces
-`~/.config`. The CLI prints the effective path on login.
+Keep your account number private. Enter all 16 digits, including leading
+zeros. Linux hides the input. Windows and macOS show asterisks. On all
+three platforms, the prompt and `--account-stdin` reject lines longer than
+128 bytes. Spaces and hyphens are allowed and count toward the limit.
+The line ending is excluded.
+
+Linux profiles use mode `0600` in private directories (`0700`). An absolute
+`XDG_CONFIG_HOME` replaces `~/.config`. The CLI prints the effective path on login.
 
 - Personal keyring login needs `secret-tool` and an unlocked Secret Service
   session. Debian and Ubuntu provide `secret-tool` in `libsecret-tools`.
@@ -462,7 +553,10 @@ in private directories (`0700`). An absolute `XDG_CONFIG_HOME` replaces
   or `connect`, `--account-stdin` reads the number from a pipe. Keep the
   number out of command-line arguments and shell history.
 - `dexgram-vpn logout` removes the personal login and its keyring entry.
-  It leaves the active connection, system profile and device ID intact.
+  It keeps a forced protocol in your personal file and leaves the active
+  connection, system profile and device ID intact. If the CLI reports
+  that it restored your profile, resolve the reported filesystem or
+  keyring error and retry `dexgram-vpn logout`.
 
 ## Use a local SOCKS5 proxy
 
@@ -497,7 +591,8 @@ dexgram-vpn connect FR --city Paris --port 1081
 Use `--ipv4-only` to reach a server over IPv4. The exit can still use IPv6.
 If the initial gateway probe fails, `check` and SOCKS5 `connect` can try
 one other matching server in the same country. Pinning a server by domain
-or with `--server` disables this fallback. TUN does not use it.
+or with `--server` prevents switching servers. TUN always keeps the selected
+server. Both modes support the [protocol retry](#choose-the-vpn-protocol).
 
 ## Kill switch and recovery
 
@@ -541,7 +636,7 @@ before changing lockdown or removing the package.
   `service` register or update the device. The client closes its API session
   before starting TrustTunnel. The session token and VPN credentials stay
   in memory. TrustTunnel reads its configuration from a sealed memory file
-  and connects over HTTP/2 with server certificate verification.
+  and verifies the server certificate with [either transport](#choose-the-vpn-protocol).
 - Profiles omit the backend URL. A [custom test API](docs/troubleshooting.md#test-api-behavior-locally)
   uses an `api_id` fingerprint so saved credentials stay tied to their origin.
 - Local control commands use a Unix socket with user ID checks. `status`
@@ -573,10 +668,12 @@ and the planned Iced GUI integration. Each CLI works without a GUI.
 ## Build and test
 
 Use the [native build instructions](docs/native-cli.md#build-and-test-from-source)
-for Windows and macOS. Run the following workspace checks on Linux.
+for Windows and macOS. The [native workflow](.github/workflows/native-cli.yml)
+builds test bundles with the matching TrustTunnel engine on manual runs
+and new [stable, alpha or beta tags](docs/releasing.md#publish-from-a-tag).
 
-See [Rust best practices](docs/rust-best-practices.md) for guidance on
-error handling, regression tests and code review.
+Run the following workspace checks on Linux. See [Rust best practices](docs/rust-best-practices.md)
+for guidance on error handling, regression tests and code review.
 
 ### Try the CLI from a local checkout
 
@@ -600,8 +697,18 @@ Regular users can also supply `trusttunnel_client` on `PATH`. As root the
 CLI only searches the bundled location, the engine path set at build time
 and `/opt/trusttunnel_client/`. It ignores `PATH` and `HOME` for engine
 discovery. Use `--client PATH` to select an engine you trust explicitly.
-On NixOS, `nix-build` provides both executables. Run
-`./result/bin/dexgram-vpn check FR` or use
+
+On NixOS, run these commands from the repository root. A successful
+build creates the `result` symlink there. Use that path to test the
+local CLI with its packaged engine.
+
+```sh
+nix-build &&
+./result/bin/dexgram-vpn --version &&
+./result/bin/dexgram-vpn check FR --protocol auto
+```
+
+For a Cargo build in the development shell, use
 `nix-shell --run 'cargo run --locked -- check FR'`.
 
 ### Run the tests

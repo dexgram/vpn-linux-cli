@@ -283,6 +283,7 @@ mod tests {
             phase: Phase::Blocked,
             allow_lan: false,
             peers: &[],
+            protocol: crate::Protocol::Http2,
         }
     }
 
@@ -392,6 +393,7 @@ mod tests {
             phase: Phase::Excluding(&link, &classes),
             allow_lan: false,
             peers: &[],
+            protocol: crate::Protocol::Http2,
         };
         let batch = policy().batch(false);
         let mut table = rules("dexgram_v1_connected");

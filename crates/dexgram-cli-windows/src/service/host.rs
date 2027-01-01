@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use dexgram_cli_support::diagnostic;
 use dexgram_cli_support::foreground::run_managed_tun;
+use dexgram_cli_support::with_cleanup;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -18,11 +19,11 @@ use windows_service::service_control_handler::{
 };
 use windows_service::{define_windows_service, service_dispatcher};
 
+use super::NAME;
 use super::manager::STOP_LIMIT;
 use super::pipe::{self, Listener, Pipe};
 use super::protocol::Channel;
 use super::worker::Controller;
-use super::{NAME, rollback};
 use crate::HOST;
 
 // The dispatcher supplies a function pointer. Only the protected executable
@@ -66,11 +67,12 @@ fn serve(listener: Listener, stop: &AtomicBool, controller: &mut Controller) -> 
                 let request = Channel(Pipe(stream));
                 // A malformed frame, busy caller or closed terminal may end
                 // this request. It must not terminate a different live tunnel.
-                if let Err(error) =
-                    controller.handle(request, |selection, ipv4_only, account, control| {
-                        run_managed_tun(&HOST, selection, ipv4_only, account, control)
-                    })
-                {
+                if let Err(error) = controller.handle(
+                    request,
+                    |selection, ipv4_only, protocol, account, control| {
+                        run_managed_tun(&HOST, selection, ipv4_only, protocol, account, control)
+                    },
+                ) {
                     diagnostic(format_args!("VPN control request failed: {error:#}"));
                 }
             }
@@ -94,12 +96,10 @@ fn run(handle: &ServiceStatusHandle, stop: &AtomicBool) -> Result<()> {
     report(handle, ServiceState::Running, ServiceExitCode::NO_ERROR)?;
     let mut controller = Controller::default();
     let result = serve(listener, stop, &mut controller);
-    let pending = report(handle, ServiceState::StopPending, ServiceExitCode::NO_ERROR);
+    let pending = report(handle, ServiceState::StopPending, ServiceExitCode::NO_ERROR)
+        .context("Cannot report the pending service stop.");
     let cleanup = controller.shutdown();
-    match result.and(pending) {
-        Ok(()) => cleanup,
-        Err(error) => rollback(error, cleanup),
-    }
+    with_cleanup(with_cleanup(result, pending), cleanup)
 }
 
 fn service_main(_: Vec<OsString>) {

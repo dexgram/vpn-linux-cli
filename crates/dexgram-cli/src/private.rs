@@ -26,14 +26,24 @@ pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
 
 pub(crate) struct PrivateDir(File);
 
-/// The renamed file is visible. Rolling back its external dependencies
-/// (in particular, a keyring entry) would leave it unusable.
+/// The directory change is visible, but may be lost after a crash.
+/// Preserve any external dependencies until the change is durable.
 #[derive(Debug)]
-pub(crate) struct PublishedButNotSynced;
+pub(crate) enum DirectorySyncFailed {
+    Published,
+    Removed,
+}
 
-impl std::fmt::Display for PublishedButNotSynced {
+impl std::fmt::Display for DirectorySyncFailed {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("File published, but the directory could not be synchronized.")
+        let change = match self {
+            Self::Published => "published",
+            Self::Removed => "removed",
+        };
+        write!(
+            out,
+            "File {change}, but the directory could not be synchronized."
+        )
     }
 }
 
@@ -199,7 +209,7 @@ impl PrivateDir {
             }
         })();
         if matches!(result, Ok(true)) {
-            self.0.sync_all().context(PublishedButNotSynced)?;
+            self.0.sync_all().context(DirectorySyncFailed::Published)?;
         } else if let Err(error) = unlinkat(&self.0, temp.as_str(), AtFlags::empty()) {
             let message = format!("Cannot remove the temporary file for {name}. {error}");
             return match result {
@@ -212,8 +222,26 @@ impl PrivateDir {
 
     pub fn remove(&self, name: &str) -> Result<()> {
         unlinkat(&self.0, name, AtFlags::empty())?;
-        self.0.sync_all()?;
-        Ok(())
+        self.0.sync_all().context(DirectorySyncFailed::Removed)
+    }
+}
+
+#[cfg(test)]
+impl LockedDir {
+    // Keep the real lock while exercising relative file operations through an
+    // O_PATH descriptor. Only the directory fsync fails.
+    pub(crate) fn without_directory_sync<T>(&mut self, run: impl FnOnce(&Self) -> T) -> T {
+        let fd = openat(
+            &self.dir.0,
+            ".",
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        let original = std::mem::replace(&mut self.dir.0, File::from(fd));
+        let result = run(self);
+        self.dir.0 = original;
+        result
     }
 }
 
@@ -259,7 +287,7 @@ mod tests {
             std::fs::read(temp.base().join("config.toml")).unwrap(),
             b"new"
         );
-        assert!(error.is::<PublishedButNotSynced>());
+        assert!(error.is::<DirectorySyncFailed>());
         assert!(error.to_string().contains("published"));
     }
 

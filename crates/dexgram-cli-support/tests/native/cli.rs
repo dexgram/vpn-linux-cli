@@ -128,6 +128,15 @@ fn help_matches_the_linux_command_order_and_explains_the_native_workflow() {
         assert!(login.contains(hint), "Missing {hint} from login help");
     }
     let connect = help(&["connect", "--help"]);
+    for action in ["connect", "check"] {
+        let text = help(&[action, "--help"]);
+        for hint in ["--protocol", "auto", "http2", "http3", "QUIC"] {
+            assert!(text.contains(hint), "Missing {hint} from {action} help");
+        }
+        let invalid = run(home.path(), &[action, "FR", "--protocol", "unknown"], &[]);
+        assert_eq!(invalid.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("--protocol"));
+    }
     assert_eq!(connect.contains("--foreground"), windows && cfg!(windows));
     if windows && cfg!(windows) {
         assert!(connect.contains("returns to PowerShell"));

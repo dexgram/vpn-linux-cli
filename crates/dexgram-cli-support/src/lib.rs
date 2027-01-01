@@ -3,16 +3,18 @@
 #[cfg(feature = "foreground")]
 pub mod foreground;
 pub mod http;
+mod input;
 pub mod json;
 pub mod selection;
 pub mod status;
 pub mod trusttunnel;
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, Write};
 
-use anyhow::{Context, Result, ensure};
-use dexgram_core::{Account, NoMatchingServers, Server};
-use zeroize::Zeroizing;
+use anyhow::{Context, Result};
+use dexgram_core::{NoMatchingServers, Server};
+
+pub use input::account_id;
 
 /// Keep an account accidentally supplied to `login` out of Clap diagnostics.
 #[must_use]
@@ -37,43 +39,18 @@ pub fn parse_cli<C: clap::Parser>() -> C {
     })
 }
 
-/// Read one account from a pipe or a hidden terminal prompt.
+/// Combine the operation with a required cleanup step.
 ///
 /// # Errors
-/// Rejects invalid or oversized input and an interactive `--account-stdin`.
-pub fn account_id(from_stdin: bool) -> Result<Account> {
-    if from_stdin {
-        piped_account()
-    } else {
-        prompt_account(rpassword::ConfigBuilder::new().build())
+/// Preserve the original error and report any additional cleanup failure.
+pub fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("Cleanup also failed. {cleanup:#}")))
+        }
     }
-}
-
-fn piped_account() -> Result<Account> {
-    use std::io::Read;
-    const MAX_ACCOUNT_LINE: u64 = 128;
-    ensure!(
-        !io::stdin().is_terminal(),
-        "Omit --account-stdin to use the hidden prompt."
-    );
-    let mut line = Zeroizing::new(String::new());
-    let bytes = io::stdin()
-        .lock()
-        .take(MAX_ACCOUNT_LINE + 1)
-        .read_line(&mut line)?;
-    ensure!(
-        bytes as u64 <= MAX_ACCOUNT_LINE || line.ends_with('\n'),
-        "Account input too long. Provide a single 16-digit account number."
-    );
-    Account::parse(&line)
-}
-
-fn prompt_account(config: rpassword::Config) -> Result<Account> {
-    let raw = Zeroizing::new(
-        rpassword::prompt_password_with_config("DexGram account number (16 digits): ", config)
-            .context("Hidden input unavailable. Use a terminal or --account-stdin.")?,
-    );
-    Account::parse(&raw)
 }
 
 pub fn server_list_hint(error: &anyhow::Error) -> &'static str {

@@ -1,8 +1,64 @@
 //! Shared TrustTunnel TOML schema. Each platform supplies the listener and transport.
 use anyhow::Result;
 use dexgram_core::Access;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtocolChoice {
+    #[default]
+    Auto,
+    Http2,
+    Http3,
+}
+
+impl ProtocolChoice {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Http2 | Self::Http3 => self.first().name(),
+        }
+    }
+
+    pub const fn first(self) -> Protocol {
+        match self {
+            Self::Auto | Self::Http3 => Protocol::Http3,
+            Self::Http2 => Protocol::Http2,
+        }
+    }
+
+    /// A failed initial gateway probe may change transport only once.
+    pub const fn fallback(self, current: Protocol) -> Option<Protocol> {
+        match (self, current) {
+            (Self::Auto, Protocol::Http3) => Some(Protocol::Http2),
+            _ => None,
+        }
+    }
+}
+
+/// A concrete engine attempt always has a single transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Http2,
+    Http3,
+}
+
+impl Default for Protocol {
+    fn default() -> Self {
+        ProtocolChoice::default().first()
+    }
+}
+
+impl Protocol {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Http2 => "http2",
+            Self::Http3 => "http3",
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct Settings<'a> {
@@ -41,7 +97,7 @@ struct Endpoint<'a> {
     addresses: Vec<String>,
     username: &'a str,
     password: &'a str,
-    upstream_protocol: &'static str,
+    upstream_protocol: Protocol,
     skip_verification: bool,
     has_ipv6: bool,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -73,16 +129,17 @@ impl Listener {
     }
 }
 
-/// Serialize the selected gateway and credentials for the engine only.
+/// Serialize a configuration with a single upstream protocol.
 ///
 /// # Errors
 /// Reports serialization failures without exposing the configuration.
-pub fn settings(
+pub fn settings_with_protocol(
     access: &Access,
     listener: Listener,
     ipv4_only: bool,
     dns: &[String],
     loglevel: LogLevel,
+    protocol: Protocol,
 ) -> Result<Zeroizing<String>> {
     let config = Settings {
         loglevel,
@@ -94,7 +151,7 @@ pub fn settings(
             addresses: access.server().addresses(ipv4_only),
             username: access.username(),
             password: access.password(),
-            upstream_protocol: "http2",
+            upstream_protocol: protocol,
             skip_verification: false,
             has_ipv6: true,
             dns_upstreams: if matches!(listener, Listener::Tun { .. }) {

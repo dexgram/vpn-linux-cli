@@ -59,6 +59,7 @@ impl KillSwitch {
             phase: Phase::Blocked,
             allow_lan: self.allow_lan,
             peers: &[],
+            protocol: crate::Protocol::Http2,
         }
     }
 }
@@ -110,14 +111,18 @@ fn recover_exclusions<R: Runner>(
 pub fn check() -> Result<()> {
     let nft = firewall()?;
     let peers = ["192.0.2.1:443".parse()?, "[2001:db8::1]:443".parse()?];
-    nft.check(Policy {
-        phase: Phase::Connected(&interface::Link {
-            index: 1,
-            addresses: peers.iter().map(|a: &SocketAddr| a.ip()).collect(),
-        }),
-        allow_lan: true,
-        peers: &peers,
-    })
+    for protocol in [crate::Protocol::Http2, crate::Protocol::Http3] {
+        nft.check(Policy {
+            phase: Phase::Connected(&interface::Link {
+                index: 1,
+                addresses: peers.iter().map(|a: &SocketAddr| a.ip()).collect(),
+            }),
+            allow_lan: true,
+            peers: &peers,
+            protocol,
+        })?;
+    }
+    Ok(())
 }
 
 /// The last kernel policy is distinct from the user preference and from
@@ -261,6 +266,7 @@ pub(crate) struct Protection<R = Nft> {
     expected: Snapshot,
     checked: Instant,
     peers: Vec<SocketAddr>,
+    protocol: crate::Protocol,
     exclusions: Option<exclude::Exclusions>,
     // Drop the routing rules before releasing the runtime directory lock.
     lease: LockedDir,
@@ -271,6 +277,7 @@ impl<R: Runner> Protection<R> {
         self.expected = self.nft.apply(Policy {
             phase,
             peers: &self.peers,
+            protocol: self.protocol,
             allow_lan: self.allow_lan,
         })?;
         self.checked = Instant::now();
@@ -287,7 +294,8 @@ impl<R: Runner> Protection<R> {
         self.install(Phase::Api)
     }
 
-    pub fn connecting(&mut self, peers: Vec<SocketAddr>) -> Result<()> {
+    pub fn connecting(&mut self, peers: Vec<SocketAddr>, protocol: crate::Protocol) -> Result<()> {
+        self.protocol = protocol;
         self.peers = peers;
         self.install(Phase::Connecting)
     }
@@ -394,6 +402,7 @@ fn tun_session<R: Runner>(
         expected,
         allow_lan: settings.allow_lan,
         peers: Vec::new(),
+        protocol: crate::Protocol::Http2,
         exclusions: None,
         checked: Instant::now(),
         lease,

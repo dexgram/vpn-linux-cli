@@ -33,7 +33,7 @@ struct Filters {
     #[arg(long, value_name = "CITY")]
     city: Option<String>,
 
-    /// Use a specific server domain from the catalog and disable fallback.
+    /// Pin the server domain. Auto can still retry HTTP/2 on that server.
     #[arg(long, value_name = "DOMAIN")]
     server: Option<String>,
 }

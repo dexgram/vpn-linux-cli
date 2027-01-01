@@ -106,9 +106,14 @@ and reads the installed table back. The normal host firewall still applies.
 | `blocked` | None |
 | `bootstrap` | Root TCP to the fixed bootstrap resolver addresses on port 443 |
 | `api` | Root TCP to the resolved API addresses on the origin's port |
-| `connecting` | Root TCP to the selected TrustTunnel gateway addresses on port 443 |
+| `connecting` | Root traffic to the selected TrustTunnel gateway addresses on port 443, TCP for HTTP/2 or UDP for HTTP/3 |
 | `connected` | The same gateway, the confirmed `dexgram0` device matched by name and index, and any active [application exclusions](#application-exclusions) |
 
+- Automatic selection starts with a UDP gateway exception. After a failed
+  QUIC probe the client stops the engine, verifies the firewall, then
+  atomically replaces that exception with TCP for the same addresses.
+  The kill switch remains active during the change. Bootstrap and login
+  continue to use HTTPS over TCP.
 - The baseline permits loopback, DHCP discovery, IPv6 neighbor discovery
   and related ICMP errors. Replies to endpoint connections are restricted
   to established inbound traffic. There is no general exemption for old
@@ -132,7 +137,7 @@ and reads the installed table back. The normal host firewall still applies.
   `networking.nftables.flushRuleset` before enabling the service. Test
   firewall reloads, suspend and boot ordering on the target machine.
 - The firewall assumes trusted root processes. Endpoint exceptions match
-  root and the exact TCP destination, so other root processes can also use
+  root, the transport and the exact destination, so other root processes can also use
   those sockets. Raw layer-2 traffic, other network namespaces, boot
   networking in the initramfs and a compromised host are outside its scope.
 - `--no-killswitch` explicitly opts out for an interactive TUN. Service

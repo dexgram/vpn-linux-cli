@@ -116,14 +116,22 @@ fn exceptions_rotate_and_an_engine_error_returns_to_blocked() {
         assert_eq!(host.phase().as_deref(), Some("bootstrap"));
         guard.api(vec!["192.0.2.2:443".parse()?])?;
         assert!(!host.rules.borrow().as_ref().unwrap().contains("192.0.2.1"));
-        guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+        guard.connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http3)?;
+        {
+            let rules = host.rules.borrow();
+            let current = rules.as_ref().unwrap();
+            assert!(current.contains("192.0.2.3 udp dport 443"));
+            assert!(!current.contains("192.0.2.3 tcp dport 443"));
+        }
+        guard.connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http2)?;
         assert!(!host.rules.borrow().as_ref().unwrap().contains("192.0.2.2"));
         guard.link(false, &AtomicBool::new(false))?;
         assert_eq!(host.phase().as_deref(), Some("connecting"));
         {
             let rules = host.rules.borrow();
             let current = rules.as_ref().unwrap();
-            assert!(current.contains("192.0.2.3"));
+            assert!(current.contains("192.0.2.3 tcp dport 443"));
+            assert!(!current.contains("192.0.2.3 udp dport 443"));
             assert!(!current.contains("192.0.2.2"));
             assert!(!current.contains("192.0.2.1"));
         }
@@ -146,7 +154,7 @@ fn lockdown_changes_never_remove_live_rules_and_apply_on_clean_stop() {
     for enabled in [true, false] {
         let stop = AtomicBool::new(false);
         host.session(&stop, false, |guard| {
-            guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+            guard.connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http2)?;
             host.set(enabled);
             assert_eq!(host.phase().as_deref(), Some("connecting"));
             stop.store(true, Ordering::Relaxed);
@@ -254,7 +262,7 @@ fn corrupt_lockdown_keeps_boot_and_teardown_blocked_without_peers() {
     host.set(true);
     let stop = AtomicBool::new(false);
     let result = host.session(&stop, false, |guard| {
-        guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+        guard.connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http2)?;
         std::fs::write(host.persistent.base().join("dexgram-vpn/lockdown"), "bad")?;
         stop.store(true, Ordering::Relaxed);
         Ok(())
@@ -274,7 +282,7 @@ fn teardown_reports_both_the_engine_failure_and_the_rejected_block() {
     let host = Host::new();
     let error = host
         .session(&AtomicBool::new(false), false, |guard| {
-            guard.connecting(vec!["192.0.2.3:443".parse()?])?;
+            guard.connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http2)?;
             host.reject.set(true);
             anyhow::bail!("engine failed")
         })
@@ -303,7 +311,9 @@ fn teardown_preserves_an_engine_failure_when_the_lock_is_unavailable() {
         },
         || Ok(Firewall(&host)),
         |guard| {
-            guard.unwrap().connecting(vec!["192.0.2.3:443".parse()?])?;
+            guard
+                .unwrap()
+                .connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http2)?;
             anyhow::bail!("engine failed")
         },
     )
@@ -422,7 +432,9 @@ fn teardown_blocks_even_if_the_preference_lock_becomes_unavailable() {
         },
         || Ok(Firewall(&host)),
         |guard| {
-            guard.unwrap().connecting(vec!["192.0.2.3:443".parse()?])?;
+            guard
+                .unwrap()
+                .connecting(vec!["192.0.2.3:443".parse()?], crate::Protocol::Http2)?;
             assert_eq!(host.phase().as_deref(), Some("connecting"));
             stop.store(true, Ordering::Relaxed);
             Ok(())

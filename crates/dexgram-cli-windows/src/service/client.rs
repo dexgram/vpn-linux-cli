@@ -86,13 +86,14 @@ fn native(action: Action, account_stdin: bool) -> Result<()> {
                 "A foreground session is running. Use status or disconnect first."
             );
             require_idle(&service)?;
-            let (selection, ipv4_only, account) = args.for_service(&HOST, account_stdin)?;
+            let (selection, ipv4_only, protocol, account) =
+                args.for_service(&HOST, account_stdin)?;
             let device = HOST.reserve_service_device()?;
             diagnostic(
                 "Starting Wintun through the Windows service. System routes and DNS will change.",
             );
             let connected = pipe::connect(&service)?
-                .connect(selection, ipv4_only, account, device)
+                .connect(selection, ipv4_only, protocol, account, device)
                 .context("Cannot start the VPN through the Windows service.")?;
             output(connected.render())?;
             output("You can close PowerShell. Run 'dexgram-vpn disconnect' to stop the VPN.")

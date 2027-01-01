@@ -152,35 +152,40 @@ fn isolated_firewall() -> Result<()> {
     for public in [v4, v6] {
         probe(nft, public, false, true)?;
     }
-    for phase in [
-        Phase::Blocked,
-        Phase::Bootstrap,
-        Phase::Api,
-        Phase::Connecting,
-        Phase::Connected(&tun),
-    ] {
-        let snapshot = fw.apply(Policy {
-            phase,
-            allow_lan: true,
-            peers: &peers,
-        })?;
-        for public in [v4, v6] {
-            probe(nft, public, false, false)?;
+    for protocol in [crate::Protocol::Http2, crate::Protocol::Http3] {
+        for phase in [
+            Phase::Blocked,
+            Phase::Bootstrap,
+            Phase::Api,
+            Phase::Connecting,
+            Phase::Connected(&tun),
+        ] {
+            let snapshot = fw.apply(Policy {
+                phase,
+                allow_lan: true,
+                peers: &peers,
+                protocol,
+            })?;
+            for public in [v4, v6] {
+                probe(nft, public, false, false)?;
+            }
+            for dest in ["203.0.113.8:443", "[2001:db8:2::8]:443"] {
+                let quic = protocol == crate::Protocol::Http3
+                    && matches!(phase, Phase::Connecting | Phase::Connected(_));
+                probe(nft, dest, true, phase != Phase::Blocked && !quic)?;
+                probe(nft, dest, false, quic)?;
+            }
+            probe(nft, "203.0.113.9:443", true, false)?;
+            probe(nft, "192.168.10.1:53", false, false)?;
+            probe(nft, "192.168.10.1:853", true, false)?;
+            probe(nft, "192.168.10.1:80", false, true)?;
+            probe(nft, "127.0.0.1:9999", false, true)?;
+            ip("route add 198.51.100.10/32 dev dexgram0")?;
+            probe(nft, v4, false, matches!(phase, Phase::Connected(_)))?;
+            ip("route del 198.51.100.10/32 dev dexgram0")?;
+            probe(nft, v4, false, false)?;
+            fw.verify(&snapshot)?;
         }
-        for dest in ["203.0.113.8:443", "[2001:db8:2::8]:443"] {
-            probe(nft, dest, true, phase != Phase::Blocked)?;
-            probe(nft, dest, false, false)?;
-        }
-        probe(nft, "203.0.113.9:443", true, false)?;
-        probe(nft, "192.168.10.1:53", false, false)?;
-        probe(nft, "192.168.10.1:853", true, false)?;
-        probe(nft, "192.168.10.1:80", false, true)?;
-        probe(nft, "127.0.0.1:9999", false, true)?;
-        ip("route add 198.51.100.10/32 dev dexgram0")?;
-        probe(nft, v4, false, matches!(phase, Phase::Connected(_)))?;
-        ip("route del 198.51.100.10/32 dev dexgram0")?;
-        probe(nft, v4, false, false)?;
-        fw.verify(&snapshot)?;
     }
     // Losing the interface must not let a packet escape via the default route.
     ip("link del dexgram0")?;

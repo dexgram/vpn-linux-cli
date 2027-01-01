@@ -4,11 +4,13 @@ TrustTunnel Client 1.3.0
 https://github.com/TrustTunnel/TrustTunnelClient/releases/tag/v1.3.0
 Licensed under the Apache License, Version 2.0. See TrustTunnel-LICENSE.txt.
 
-DexGram changes in 1.3.0-dexgram.2 add a bounded stdin configuration mode,
+DexGram changes in 1.3.0-dexgram.3 add a bounded stdin configuration mode,
 offline validation, state notifications and shutdown on pipe closure.
 The system tunnel mode checks privileges, reserves a machine-wide lock,
 restricts the configuration and reports interface and DNS setup separately
-from the gateway state. The modified files are trusttunnel_client.cpp and
+from the gateway state. Each attempt uses one protocol so the supervisor
+can retry a failed QUIC probe over HTTP/2. The modified files are
+net/src/ping.cpp, core/src/vpn_fsm.cpp, trusttunnel_client.cpp and
 vpn/trusttunnel/client.h. See dexgram-stdin.patch, dexgram_stdin.h and
 dexgram_tun.h under packaging/trusttunnel in the DexGram VPN source tree.
 

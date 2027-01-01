@@ -22,7 +22,8 @@ use cli::{Action, Cli, diagnostic, output};
 use dexgram_cli_support::{parse_cli, write_catalog};
 use dexgram_core::{Catalog, Selection};
 use dexgram_vpn::{
-    Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ServiceConfig, Storage,
+    Account, Client, DeviceFingerprint, DnsSettings, Event, Mode, Prepared, ProtocolChoice,
+    ServiceConfig, Storage,
 };
 use status::ConnectionStatus;
 
@@ -100,17 +101,33 @@ enum MissingAccount {
     RequireLogin,
 }
 
+struct PersonalLogin {
+    account: Account,
+    saved: bool,
+    protocol: ProtocolChoice,
+}
+
 fn resolve_account(
     origin: &str,
     from_stdin: bool,
     missing: MissingAccount,
-) -> Result<(Account, bool)> {
-    if from_stdin {
-        return Ok((cli::account_id(true)?, false));
-    }
-    if let Some(account) = identity::saved_account(origin, None)? {
+) -> Result<PersonalLogin> {
+    let profile = identity::personal_profile((!from_stdin).then_some(origin), None)?;
+    let protocol = profile.protocol;
+    if let Some(account) = profile.account {
         diagnostic("Using the saved DexGram account.");
-        return Ok((account, true));
+        return Ok(PersonalLogin {
+            account,
+            saved: true,
+            protocol,
+        });
+    }
+    if from_stdin {
+        return Ok(PersonalLogin {
+            account: cli::account_id(true)?,
+            saved: false,
+            protocol,
+        });
     }
     if matches!(missing, MissingAccount::RequireLogin) {
         anyhow::bail!("No personal account saved. Run 'dexgram-vpn login' or use --account-stdin.");
@@ -125,7 +142,11 @@ fn resolve_account(
             "No personal account saved. Run this command with sudo to use the system profile, or use 'dexgram-vpn login' for a personal account."
         );
     }
-    Ok((cli::account_id(false)?, false))
+    Ok(PersonalLogin {
+        account: cli::account_id(false)?,
+        saved: false,
+        protocol,
+    })
 }
 
 fn report(event: &Event<'_>, run_mode: RunMode<'_>, mut out: impl Write) -> io::Result<()> {
@@ -135,6 +156,14 @@ fn report(event: &Event<'_>, run_mode: RunMode<'_>, mut out: impl Write) -> io::
         Event::Connecting(s) => diagnostic(format_args!(
             "Connecting to {} ({}) via {}:443…",
             s.city, s.country, s.domain
+        )),
+        Event::Trying(protocol) => diagnostic(format_args!(
+            "Trying {} for the VPN gateway.",
+            protocol.name()
+        )),
+        Event::Transport(protocol) => diagnostic(format_args!(
+            "Using {} for the VPN gateway.",
+            protocol.name()
         )),
         Event::Retrying(reason) => {
             diagnostic(format_args!(
@@ -211,7 +240,7 @@ fn run(args: Cli) -> Result<()> {
     let from_stdin = args.account_stdin;
     match args.action {
         Action::InternalDeviceId { existing_only } => identity::send_to_parent(existing_only),
-        Action::InternalAccount { origin } => Account::send_saved_to_parent(&origin),
+        Action::InternalAccount { origin } => Account::send_saved_to_parent(origin.as_deref()),
         Action::Firewall { command } => firewall_cli::manage(command),
         Action::LockdownMode { command } => firewall_cli::lockdown(command),
         Action::Login {
@@ -321,6 +350,7 @@ fn service(config: std::path::PathBuf, check_config: bool, from_stdin: bool) -> 
     ensure!(geteuid().is_root(), "The system service must run as root.");
     let client = Client::for_service()?;
     let mut tunnel = Prepared::new(None, settings.mode, settings.ipv4_only)?;
+    tunnel.protocol = settings.protocol;
     if settings.mode == Mode::Tun {
         tunnel = tunnel.with_tun_settings(settings.killswitch, settings.dns)?;
     }
@@ -351,7 +381,11 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool, json: b
         } else {
             profile.missing_account()
         };
-        let (account, _) = resolve_account(&client.origin(), from_stdin, missing)?;
+        let account = if from_stdin {
+            cli::account_id(true)?
+        } else {
+            resolve_account(&client.origin(), false, missing)?.account
+        };
         client.list(account, selection)?
     };
     write_catalog(&servers, json)
@@ -359,10 +393,11 @@ fn list(selection: &Selection, profile: &cli::Profile, from_stdin: bool, json: b
 
 fn check(selection: &Selection, opts: &cli::Tunnel, from_stdin: bool) -> Result<()> {
     let mode = Mode::Check(opts.port.unwrap_or(0));
-    let tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
+    let mut tunnel = Prepared::new(opts.client.as_deref(), mode, opts.ipv4_only)?;
     let client = interactive_client()?;
-    let (account, _) = resolve_account(&client.origin(), from_stdin, MissingAccount::Prompt)?;
-    connect(&client, account, selection, tunnel, RunMode::Check).map(drop)
+    let login = resolve_account(&client.origin(), from_stdin, MissingAccount::Prompt)?;
+    tunnel.protocol = opts.protocol.unwrap_or(login.protocol);
+    connect(&client, login.account, selection, tunnel, RunMode::Check).map(drop)
 }
 
 fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
@@ -388,7 +423,7 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
             "The service manages its own engine, port, IP, firewall and DNS settings. Edit {} or use --personal.",
             ServiceConfig::PATH
         );
-        return systemd::connect(&selection, tun);
+        return systemd::connect(&selection, tun, opts.protocol);
     }
     let (mode, tun_settings) = if tun {
         let policy = firewall_cli::interactive(no_killswitch, block_lan)?;
@@ -396,7 +431,7 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
     } else {
         (Mode::Socks(opts.port.unwrap_or(1080)), None)
     };
-    if location_only && !from_stdin {
+    if location_only && opts.protocol.is_none() && !from_stdin {
         if let Some(message) = control::switch(&selection, mode == Mode::Tun)? {
             return output(message);
         }
@@ -411,15 +446,18 @@ fn start_connection(args: cli::Connect, from_stdin: bool) -> Result<()> {
     };
     let mut tunnel = prepare()?;
     let client = interactive_client()?;
-    let (mut account, saved) =
-        resolve_account(&client.origin(), from_stdin, profile.missing_account())?;
-    let socket = saved.then(control::bind).transpose()?;
+    let login = resolve_account(&client.origin(), from_stdin, profile.missing_account())?;
+    let protocol = opts.protocol.unwrap_or(login.protocol);
+    tunnel.protocol = protocol;
+    let mut account = login.account;
+    let socket = login.saved.then(control::bind).transpose()?;
     let run_mode = RunMode::Interactive {
         switch_socket: socket.as_ref(),
     };
     while let Some(next) = connect(&client, account, &selection, tunnel, run_mode)? {
         (account, selection) = next;
         tunnel = prepare()?;
+        tunnel.protocol = protocol;
     }
     Ok(())
 }
@@ -508,7 +546,8 @@ impl ForegroundSwitch {
                     .get()
                     .context("Waiting for the server list.")?
                     .check(selection)?;
-                identity::saved_account(&origin, Some(&self.stop))?
+                identity::personal_profile(Some(&origin), Some(&self.stop))?
+                    .account
                     .context("No saved personal account. Run 'dexgram-vpn login' first.")
             })
         })

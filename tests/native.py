@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -114,8 +115,47 @@ def probe_engine(engine, config):
                     proc.wait(timeout=5)
         assert proc.returncode == 0 and not any(value in stdout + stderr for value in PRIVATE)
         events = stdout.splitlines()
-        assert events[:2] == [b"DGTT/1", b"ACCEPTED"]
+        assert events[:2] == [b"DGTT/2", b"ACCEPTED"]
         assert b"WAIT" in events and b"CONNECTED" not in events
+
+
+def probe_quic(engine, config):
+    # Keep both ports open and ignore UDP. The managed engine must report
+    # the failed probe without taking the TCP path behind the CLI's back.
+    with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen()
+        udp.bind(tcp.getsockname())
+        udp.settimeout(10)
+        destination = f"127.0.0.1:{tcp.getsockname()[1]}".encode()
+        listener = f"127.0.0.1:{free_port()}".encode()
+        config = config.replace(b"http2", b"http3").replace(b"192.0.2.1:443", destination)
+        config = config.replace(b"127.0.0.1:1081", listener)
+        with subprocess.Popen([engine, "--dexgram-stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            timeout = threading.Timer(25, proc.kill)
+            timeout.start()
+            try:
+                proc.stdin.write(frame(config))
+                proc.stdin.flush()
+                packet = udp.recv(65535)
+                assert len(packet) >= 1200 and packet[0] & 0xC0 == 0xC0, "Expected QUIC Initial"
+                events = []
+                for line in proc.stdout:
+                    events.append(line.strip())
+                    if line.startswith(b"STOP "):
+                        break
+                stdout, stderr = proc.communicate(timeout=10)
+            finally:
+                timeout.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        assert proc.returncode == 0
+        assert not any(value in stdout + stderr + b"".join(events) for value in PRIVATE)
+        assert events[:2] == [b"DGTT/2", b"ACCEPTED"]
+        assert events[-1] == b"STOP 6" and b"CONNECTED" not in events
+        assert not select.select([tcp], [], [], 0)[0], "Unexpected TCP fallback in HTTP/3 mode"
 
 
 def check_windows_bundle(cli, engine, elevated):
@@ -154,6 +194,9 @@ change_system_dns = true
     expected = wintun if os.name == "nt" else tun
     for data, valid in [
         (tun, os.name != "nt"), (wintun, sys.platform != "darwin"),
+        (expected.replace(b"http2", b"http3"), True),
+        (expected.replace(b"http2", b"auto"), False),
+        (expected.replace(b"http2", b"invalid"), False),
         (socks, False),
         (expected.replace(b"skip_verification = false", b"skip_verification = true"), False),
         (expected.replace(b"change_system_dns = true", b"change_system_dns = false"), False),
@@ -169,7 +212,7 @@ change_system_dns = true
         run = subprocess.run([engine, "--dexgram-validate-tun"], input=frame(data),
                              capture_output=True, timeout=15)
         assert (run.returncode == 0) == valid
-        assert run.stdout.splitlines() == ([b"DGTT/1 TUN", b"ACCEPTED"] if valid else [b"DGTT/1 TUN"])
+        assert run.stdout.splitlines() == ([b"DGTT/2 TUN", b"ACCEPTED"] if valid else [b"DGTT/2 TUN"])
         assert not any(value in run.stderr for value in PRIVATE)
     for args in [["--dexgram-validate"], ["--dexgram-stdin"], ["--dexgram-validate-tun", "-s"]]:
         run = subprocess.run([engine, *args], input=frame(expected), capture_output=True, timeout=15)
@@ -184,12 +227,12 @@ change_system_dns = true
         assert hashlib.sha256(dll.read_bytes()).hexdigest() == (
             "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce")
         assert b"Prebuilt Binaries License" in engine.with_name("Wintun-LICENSE.txt").read_bytes()
-        assert run.stdout.splitlines() in ([b"DGTT/1 TUN"], [b"ADMIN"])
+        assert run.stdout.splitlines() in ([b"DGTT/2 TUN"], [b"ADMIN"])
         if cli.parent == engine.parent:
-            check_windows_bundle(cli, engine, run.stdout.splitlines() == [b"DGTT/1 TUN"])
+            check_windows_bundle(cli, engine, run.stdout.splitlines() == [b"DGTT/2 TUN"])
     elif sys.platform == "darwin":
         assert not engine.with_name("wintun.dll").exists()
-        assert run.stdout.splitlines() == ([b"DGTT/1 TUN"] if os.geteuid() == 0 else [b"ADMIN"])
+        assert run.stdout.splitlines() == ([b"DGTT/2 TUN"] if os.geteuid() == 0 else [b"ADMIN"])
     else:
         assert run.stdout.splitlines() == [b"UNSUPPORTED"]
 
@@ -214,6 +257,8 @@ address = "127.0.0.1:1081"
 
     for data, valid in [
         (frame(config), True), (frame(config + b"#" + b"x" * 65536), True),
+        (frame(config.replace(b"http2", b"http3")), True),
+        (frame(config.replace(b"http2", b"auto")), False),
         (frame(config)[:-1], False), (frame(b""), False), (b"\xff" * 4, False),
         (frame(b"fixture-private"), False),
         (frame(config.replace(b"false", b"true")), False),
@@ -222,11 +267,12 @@ address = "127.0.0.1:1081"
     ]:
         run = subprocess.run([engine, "--dexgram-validate"], input=data, capture_output=True, timeout=15)
         assert (run.returncode == 0) == valid
-        assert run.stdout.splitlines() == ([b"DGTT/1", b"ACCEPTED"] if valid else [b"DGTT/1"])
+        assert run.stdout.splitlines() == ([b"DGTT/2", b"ACCEPTED"] if valid else [b"DGTT/2"])
         assert not any(value in run.stderr for value in PRIVATE)
     validate_tun(cli, engine, config)
     probe_engine(engine, config)
-    print("Bundled TrustTunnel SOCKS5 and TUN configuration, preflight, loopback TLS and shutdown passed.")
+    probe_quic(engine, config)
+    print("Bundled TrustTunnel configuration, preflight, loopback TLS, QUIC failure and shutdown passed.")
 
 
 def exercise(cli, fixture, api, home, engine=None, credentials=False):
@@ -374,6 +420,10 @@ def exercise(cli, fixture, api, home, engine=None, credentials=False):
         assert status() == DISCONNECTED
 
     for domain, result, flags in [
+        ("tcp-only.test", 0, ["--server", "tcp-only.test"]),
+        ("tcp-only.test", 1, ["--server", "tcp-only.test", "--protocol", "http3"]),
+        ("forced-tcp.test", 0, ["--protocol", "http2"]),
+        ("one.test", 0, ["--protocol", "auto"]),
         ("one.test", 0, []), ("ipv4.test", 0, ["--ipv4-only"]),
         ("unreachable.test", 0, []), ("unreachable.test", 1, ["--server", "unreachable.test"]),
         ("certificate.test", 1, []), ("unhealthy.test", 1, []), ("malformed.test", 1, []),
@@ -384,11 +434,46 @@ def exercise(cli, fixture, api, home, engine=None, credentials=False):
         assert api.calls == ["/v1/auth/account-id", "/v1/vpn/servers", "/v1/vpn/token", "/v1/auth/logout"]
         assert status() == DISCONNECTED
 
+    device, = home.rglob("device-id")
+    config = device.with_name("config.toml")
+    with config.open("x", encoding="utf-8") as settings:
+        config.chmod(0o600)
+        settings.write('protocol = "invalid"\n')
+    api.calls.clear()
+    run("check", "CA", *tunnel, expected=1, diagnostic=b"Invalid config.toml")
+    assert not api.calls
+    for choice, domain, result, flags in [
+        ("http2", "forced-tcp.test", 0, []),
+        ("http2", "one.test", 0, ["--protocol", "http3"]),
+        ("http3", "tcp-only.test", 1, []),
+        ("http3", "tcp-only.test", 0, ["--protocol", "auto"]),
+        ("auto", "tcp-only.test", 0, []),
+    ]:
+        api.catalog = [server(domain)]
+        text = f'protocol = "{choice}"\n'
+        config.write_text(text, encoding="utf-8")
+        run("check", "CA", *tunnel, *flags, expected=result)
+        assert config.read_text(encoding="utf-8") == text
+    config.unlink()
+
+    api.catalog = [server("tcp-only.test")]
+    api.calls.clear()
+    with foreground(["connect", "--socks5", *tunnel, "--port", str(free_port())]) as proc:
+        connected = wait_for("connected", proc)
+        assert b"http2" in run("status")
+        assert connected["server"]["domain"] == "tcp-only.test" and "protocol" not in connected
+        run("disconnect")
+        stdout, stderr = proc.communicate(timeout=10)
+        verify(["connect"], proc.returncode, stdout, stderr, 0)
+        assert stderr.count(b"Retrying the same server over HTTP/2") == 1
+        assert api.calls.count("/v1/vpn/token") == 1
     api.catalog = [server("recovery.test")]
     port = free_port()
     args = ["connect", "Québec", "--socks5", *tunnel, "--port", str(port)]
     with foreground(args) as proc:
         connected = wait_for("connected", proc)
+        assert b"http3" in run("status")
+        assert "protocol" not in connected
         assert connected["version"] == 1 and connected["server"]["domain"] == "recovery.test"
         assert connected["connection"] == {"mode": "socks5", "port": port}
         advance(port)

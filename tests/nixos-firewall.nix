@@ -149,6 +149,18 @@ let
     set -eu
     test "$1" = "--config"
     grep -q 'device_name = "dexgram0"' "$2"
+    # Paris supports QUIC. Vienna requires an HTTP/2 retry on the same gateway.
+    if grep -q 'hostname = "vienna.test"' "$2"; then
+      if grep -q 'upstream_protocol = "http3"' "$2"; then
+        echo "Failed to ping location" >&2
+        exit 1
+      fi
+      grep -q 'upstream_protocol = "http2"' "$2"
+      echo "Selected endpoint: tcp://vienna.test" >&2
+    else
+      grep -q 'upstream_protocol = "http3"' "$2"
+      echo "Selected endpoint: udp://paris.test" >&2
+    fi
     ip tuntap add dev dexgram0 mode tun
     cleanup() {
       ip -4 rule del pref 30801 table 880 || true
@@ -265,7 +277,9 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl start dexgram-test-api")
     machine.wait_for_open_port(18895)
     machine.succeed("systemctl start dexgram-test-tun")
-    machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Paris'")
+    machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Paris.*http3'")
+    machine.succeed("nft -n list table inet dexgram_vpn | grep '192.0.2.1 udp dport 443'")
+    machine.fail("nft -n list table inet dexgram_vpn | grep '192.0.2.1 tcp dport 443'")
     machine.succeed("resolvectl dns dexgram0 | grep -F 192.0.2.53")
     machine.succeed("resolvectl domain dexgram0 | grep -F '~.'")
     machine.fail("dexgram-vpn status | grep 'only LAN DNS'")
@@ -335,7 +349,9 @@ pkgs.testers.runNixOSTest {
         machine.fail("dexgram-vpn connect --server missing.test")
         machine.succeed("dexgram-vpn status | grep 'Connected to Paris'")
         machine.succeed("dexgram-vpn connect AT")
-        machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on'")
+        machine.wait_until_succeeds("dexgram-vpn status | grep 'Connected to Vienna.*TUN.*kill switch on.*http2'")
+        machine.succeed("nft -n list table inet dexgram_vpn | grep '192.0.2.2 tcp dport 443'")
+        machine.fail("nft -n list table inet dexgram_vpn | grep '192.0.2.2 udp dport 443'")
         machine.succeed("dexgram-vpn firewall status | grep 'application exclusions active'")
         machine.succeed(exclude + probe + "excluded")
         machine.succeed("kill $(cat " + pid + ")")

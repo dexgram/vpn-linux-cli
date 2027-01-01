@@ -6,6 +6,8 @@ use std::thread::{self, JoinHandle};
 use anyhow::{Context, Result, anyhow};
 use dexgram_cli_support::foreground::TunnelControl;
 use dexgram_cli_support::status::Status;
+use dexgram_cli_support::trusttunnel::ProtocolChoice;
+use dexgram_cli_support::with_cleanup;
 use dexgram_core::{Account, DeviceFingerprint, Selection};
 
 use super::protocol::{Channel, Messages, Request};
@@ -99,8 +101,7 @@ impl Controller {
         if let Some(worker) = self.worker.take() {
             let stop = worker.stop();
             let cleanup = worker.join();
-            stop?;
-            cleanup?;
+            with_cleanup(stop, cleanup)?;
         }
         // The listener may already have joined the failed worker. Report
         // the same failure to the service manager in either shutdown order.
@@ -113,7 +114,13 @@ impl Controller {
     pub(super) fn handle<S>(
         &mut self,
         mut channel: Channel<S>,
-        run: impl FnOnce(&Selection, bool, Account, &mut dyn TunnelControl) -> Result<()>
+        run: impl FnOnce(
+            &Selection,
+            bool,
+            ProtocolChoice,
+            Account,
+            &mut dyn TunnelControl,
+        ) -> Result<()>
         + Send
         + 'static,
     ) -> Result<()>
@@ -145,6 +152,7 @@ impl Controller {
             Request::Connect {
                 selection,
                 ipv4_only,
+                protocol,
             } => {
                 let account = channel.receive_account()?;
                 if self.failure.is_some() {
@@ -163,7 +171,7 @@ impl Controller {
                 let thread = thread::Builder::new()
                     .name("dexgram-wintun".into())
                     .spawn(move || {
-                        let result = run(&selection, ipv4_only, account, &mut control);
+                        let result = run(&selection, ipv4_only, protocol, account, &mut control);
                         if let Some(mut startup) = control.startup {
                             let error = result.err().unwrap_or_else(|| {
                                 anyhow!("The tunnel stopped before verification.")
@@ -186,4 +194,31 @@ impl Drop for Controller {
             dexgram_cli_support::diagnostic(format_args!("VPN cleanup failed: {error:#}"));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_reports_both_a_failed_stop_and_a_failed_join() {
+    let snapshot = Arc::new(Mutex::new(Status::default()));
+    let poison = Arc::clone(&snapshot);
+    assert!(
+        thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison test snapshot");
+        })
+        .join()
+        .is_err()
+    );
+    let worker = thread::spawn(|| Err(anyhow!("tunnel worker failed")));
+    let mut controller = Controller {
+        worker: Some(Worker {
+            snapshot,
+            thread: worker,
+        }),
+        failure: None,
+    };
+    let error = format!("{:#}", controller.shutdown().unwrap_err());
+    assert!(error.contains("status lock failed"), "{error}");
+    assert!(error.contains("tunnel worker failed"), "{error}");
+    controller.shutdown().unwrap();
 }

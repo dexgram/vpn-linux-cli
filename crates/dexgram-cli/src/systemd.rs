@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use dexgram_core::Selection;
-use dexgram_vpn::{Client, Mode, ServiceConfig};
+use dexgram_vpn::{Client, Mode, ProtocolChoice, ServiceConfig};
 
 use crate::control::ServiceCatalog;
 
@@ -110,13 +110,14 @@ fn check_switch(catalog: ServiceCatalog, destination: &Selection) -> Result<()> 
     }
 }
 
-pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
+pub fn connect(destination: &Selection, tun: bool, protocol: Option<ProtocolChoice>) -> Result<()> {
     Client::check_service_env()?;
     let program = systemctl()?;
     let previous = Cell::new(State::Idle);
-    let switching = !destination.is_empty();
-    ServiceConfig::apply_destination(
+    let switching = !destination.is_empty() || protocol.is_some();
+    ServiceConfig::apply_connection(
         destination,
+        protocol,
         |config| {
             ensure!(
                 !tun || config.mode == Mode::Tun,
@@ -134,7 +135,7 @@ pub fn connect(destination: &Selection, tun: bool) -> Result<()> {
                     crate::control::status()?.is_none(),
                     "A foreground VPN is running as root. Stop it before starting the service."
                 );
-            } else if switching {
+            } else if !destination.is_empty() {
                 // The current tunnel may have broken DNS or no Internet access.
                 // Never require a new API login through it to change servers.
                 check_switch(crate::control::system_catalog()?, destination)

@@ -10,6 +10,7 @@ use dexgram_core::{Server, valid_country, valid_domain};
 use serde::{Deserialize, Serialize};
 
 use crate::json;
+use crate::trusttunnel::Protocol;
 
 pub const MAX_REPLY_BYTES: usize = 2048;
 const LAN_WARNING: &str = " · Warning — /etc/resolv.conf lists only LAN DNS servers. The kill switch blocks direct DNS to them. Check systemd-resolved.";
@@ -140,6 +141,9 @@ enum State {
     Connected {
         server: Location,
         connection: Connection,
+        // Private control channel only. Keep the public JSON v1 shape stable.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol: Option<Protocol>,
     },
     Recovering {
         server: Location,
@@ -223,6 +227,7 @@ impl Status {
         self.transition(|server| {
             Some(State::Connected {
                 server,
+                protocol: None,
                 connection: Connection::Socks5 {
                     port: NonZeroU16::new(port)?,
                 },
@@ -237,7 +242,19 @@ impl Status {
             dns_warning,
             lan_dns_only: false,
         };
-        self.transition(|server| Some(State::Connected { server, connection }));
+        self.transition(|server| {
+            Some(State::Connected {
+                server,
+                connection,
+                protocol: None,
+            })
+        });
+    }
+
+    pub fn set_protocol(&mut self, transport: Protocol) {
+        if let State::Connected { protocol, .. } = &mut self.state {
+            *protocol = Some(transport);
+        }
     }
 
     pub fn dns_warning(&mut self) {
@@ -288,6 +305,9 @@ impl Status {
         let wire: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
         ensure!(
             wire.get("state").is_some_and(serde_json::Value::is_string)
+                && wire
+                    .get("protocol")
+                    .is_none_or(serde_json::Value::is_string)
                 && wire.get("reason").is_none_or(serde_json::Value::is_string)
                 && wire.get("server").is_none_or(|s| s.get("city").is_some())
                 && wire.get("connection").is_none_or(|c| {
@@ -419,8 +439,17 @@ impl Status {
             State::Recovering { server } => format!("Reconnecting to {server}…"),
             State::Stopping {} => "Disconnecting.".into(),
             State::Unavailable { .. } => "Status unavailable.".into(),
-            State::Connected { server, connection } => {
-                format!("Connected to {server} · {connection}")
+            State::Connected {
+                server,
+                connection,
+                protocol,
+            } => {
+                let mut text = format!("Connected to {server} · {connection}");
+                if let Some(transport) = protocol {
+                    text.push_str(" · ");
+                    text.push_str(transport.name());
+                }
+                text
             }
         };
         if text.len() > MAX_REPLY_BYTES {
@@ -455,7 +484,7 @@ impl Status {
 /// # Errors
 /// Returns any query or output failure after attempting to write the snapshot.
 pub fn write_json(result: Result<Status>, out: impl Write) -> Result<()> {
-    let (status, outcome) = match result {
+    let (mut status, outcome) = match result {
         Ok(status) => {
             let outcome = status.outcome();
             (status, outcome)
@@ -467,6 +496,9 @@ pub fn write_json(result: Result<Status>, out: impl Write) -> Result<()> {
             Err(error.context("Cannot determine the local VPN status.")),
         ),
     };
+    if let State::Connected { protocol, .. } = &mut status.state {
+        *protocol = None;
+    }
     match (outcome, json::write(out, &status)) {
         (Ok(()), output) => output,
         (Err(error), Ok(())) => Err(error),

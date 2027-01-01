@@ -78,7 +78,7 @@ fn health(listener: &TcpListener, host: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     ensure!(std::env::args().skip(1).eq(["--dexgram-stdin"]));
-    emit("DGTT/1")?;
+    emit("DGTT/2")?;
     let mut input = io::stdin().lock();
     let mut size = [0; 4];
     if input.read(&mut size[..1])? == 0 {
@@ -94,8 +94,15 @@ fn main() -> Result<()> {
     ensure!(endpoint["username"].as_str() == Some("fixture-user"));
     ensure!(endpoint["password"].as_str() == Some("fixture-\"password\\é"));
     ensure!(endpoint["skip_verification"].as_bool() == Some(false));
-    ensure!(endpoint["upstream_protocol"].as_str() == Some("http2"));
+    let transport = endpoint["upstream_protocol"]
+        .as_str()
+        .context("Missing protocol")?;
     let host = endpoint["hostname"].as_str().context("Missing hostname")?;
+    match host {
+        "tcp-only.test" | "unreachable.test" => ensure!(matches!(transport, "http2" | "http3")),
+        "forced-tcp.test" => ensure!(transport == "http2"),
+        _ => ensure!(transport == "http3"),
+    }
     let address: SocketAddr = doc["listener"]["socks"]["address"]
         .as_str()
         .context("Missing listener")?
@@ -108,6 +115,7 @@ fn main() -> Result<()> {
     // check that the listener also goes away after an abrupt parent exit.
     let listener;
     match host {
+        "tcp-only.test" if transport == "http3" => emit("STOP 6")?,
         "unreachable.test" => emit("STOP 6")?,
         "certificate.test" => emit("STOP 7")?,
         "malformed.test" => emit("fixture-private-value")?,

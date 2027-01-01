@@ -43,7 +43,7 @@ pub enum Action {
         existing_only: bool,
     },
     #[command(hide = true)]
-    InternalAccount { origin: String },
+    InternalAccount { origin: Option<String> },
     /// Verify your account and save a personal or system profile.
     ///
     /// By default, the Linux keyring stores the number. The personal profile
@@ -198,6 +198,10 @@ pub enum Switch {
 
 #[derive(Args)]
 pub struct Tunnel {
+    /// Override config.toml. Auto (default) tries HTTP/3 (QUIC) then HTTP/2. System connections save this choice.
+    #[arg(long, value_enum)]
+    pub protocol: Option<dexgram_vpn::ProtocolChoice>,
+
     /// Local SOCKS5 port (1080 for connect, a free port for check).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,

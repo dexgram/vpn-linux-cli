@@ -13,8 +13,8 @@ use dexgram_core::Transport;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::private::{LockedDir, MAX_PROFILE, PrivateDir, PublishedButNotSynced};
-use crate::{Account, Client};
+use crate::private::{DirectorySyncFailed, LockedDir, MAX_PROFILE, PrivateDir};
+use crate::{Account, Client, ProtocolChoice};
 
 const CONFIG: &str = "config.toml";
 const INVALID: &str = "Invalid config.toml. Check the private dexgram-vpn configuration.";
@@ -34,12 +34,19 @@ enum Profile {
         #[serde(alias = "origin", skip_serializing_if = "Option::is_none")]
         api_id: Option<String>,
         account_id: String,
+        #[serde(default)]
+        protocol: ProtocolChoice,
     },
     Keyring {
         #[serde(alias = "origin", skip_serializing_if = "Option::is_none")]
         api_id: Option<String>,
         key: String,
+        #[serde(default)]
+        protocol: ProtocolChoice,
     },
+    // A user can set the transport without saving a login.
+    #[serde(untagged)]
+    Preferences { protocol: ProtocolChoice },
 }
 
 impl Drop for Profile {
@@ -81,9 +88,39 @@ impl SavedProfile {
         Ok(())
     }
 
+    fn remove_login(&self, dir: &LockedDir) -> Result<Option<Self>> {
+        let protocol = self.profile.protocol();
+        let preferences = if protocol == ProtocolChoice::Auto {
+            None
+        } else {
+            let profile = Profile::Preferences { protocol };
+            let text = profile.serialize_private()?;
+            Some(Self { profile, text })
+        };
+        let change = if let Some(settings) = &preferences {
+            publish_profile(dir, Some(self), &settings.text).map(drop)
+        } else {
+            self.verify(dir)?;
+            dir.remove(CONFIG).context("Cannot remove config.toml.")
+        };
+        if let Err(failure) = change {
+            if failure.is::<DirectorySyncFailed>()
+                && matches!(self.profile, Profile::Keyring { .. })
+            {
+                // A crash could bring back the old key reference. Keep the key
+                // and restore its reference so a later logout can finish.
+                let restore = publish_profile(dir, preferences.as_ref(), &self.text);
+                return Err(restore_error(failure, restore));
+            }
+            return Err(failure);
+        }
+        Ok(preferences)
+    }
+
     fn check_origin(&mut self, expected: &str) -> Result<bool> {
         let saved = match &mut self.profile {
             Profile::File { api_id, .. } | Profile::Keyring { api_id, .. } => api_id,
+            Profile::Preferences { .. } => return Ok(false),
         };
         let binding = api_id(expected);
         let legacy = saved.as_deref() == Some(expected);
@@ -104,20 +141,45 @@ fn lock_profile(base: &Path) -> Result<LockedDir> {
         .lock()
 }
 
+fn publish_profile(dir: &LockedDir, previous: Option<&SavedProfile>, text: &str) -> Result<bool> {
+    dir.publish_checked(CONFIG, text.as_bytes(), previous.is_some(), || {
+        previous.map_or(Ok(()), |saved| saved.verify(dir))
+    })
+    .context("Cannot write config.toml.")
+}
+
 impl Profile {
-    fn new(origin: &str, account: &Account, storage: Storage) -> Result<Self> {
+    fn protocol(&self) -> ProtocolChoice {
+        match self {
+            Self::File { protocol, .. }
+            | Self::Keyring { protocol, .. }
+            | Self::Preferences { protocol } => *protocol,
+        }
+    }
+
+    fn new(
+        origin: &str,
+        account: &Account,
+        storage: Storage,
+        protocol: ProtocolChoice,
+    ) -> Result<Self> {
         let api_id = api_id(origin);
         Ok(match storage {
             Storage::File => Self::File {
                 api_id,
                 account_id: account.0.expose_number().to_owned(),
+                protocol,
             },
             Storage::Keyring => {
                 // The keyring entry name is independent of the account and device ID.
                 let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
                     .trim()
                     .to_owned();
-                Self::Keyring { api_id, key }
+                Self::Keyring {
+                    api_id,
+                    key,
+                    protocol,
+                }
             }
         })
     }
@@ -232,40 +294,76 @@ fn lock_for_lookup(dir: PrivateDir, stop: Option<&AtomicBool>) -> Result<LockedD
     dir.lock()
 }
 
+/// One private profile read supplies the login and its transport preference.
+#[derive(Default)]
+pub struct PersonalProfile {
+    pub account: Option<Account>,
+    pub protocol: ProtocolChoice,
+}
+
+impl PersonalProfile {
+    /// Omit the origin for an explicit stdin login. Never query the keyring in that case.
+    ///
+    /// # Errors
+    /// Reports invalid settings, origin mismatches, cancelled or failed lookups.
+    pub fn read(origin: Option<&str>, stop: Option<&AtomicBool>) -> Result<Self> {
+        read_profile(&base_dir()?, origin, &secret_tool, stop)
+    }
+}
+
+fn read_profile(
+    base: &Path,
+    origin: Option<&str>,
+    tool: &dyn Fn() -> Command,
+    stop: Option<&AtomicBool>,
+) -> Result<PersonalProfile> {
+    let Some(dir) =
+        PrivateDir::open(base, false).context("Cannot open the configuration directory.")?
+    else {
+        return Ok(PersonalProfile::default());
+    };
+    let dir = lock_for_lookup(dir, stop)?;
+    let Some(mut saved) = SavedProfile::read(&dir)? else {
+        return Ok(PersonalProfile::default());
+    };
+    let protocol = saved.profile.protocol();
+    let Some(origin) = origin else {
+        return Ok(PersonalProfile {
+            account: None,
+            protocol,
+        });
+    };
+    if saved.check_origin(origin)? {
+        // Only migrate a legacy profile after checking its original binding.
+        let updated = saved.profile.serialize_private()?;
+        publish_profile(&dir, Some(&saved), &updated)
+            .context("Cannot update the saved account format.")?;
+        saved.text = updated;
+    }
+    drop(dir);
+    let account = match &saved.profile {
+        Profile::Preferences { .. } => None,
+        Profile::File { account_id, .. } => Some(Account::parse(account_id)?),
+        Profile::Keyring { key, .. } => {
+            let number = secret_command(tool, key, SecretOperation::Lookup(stop))?;
+            let dir = PrivateDir::open(base, false)?
+                .context("Personal configuration directory no longer available.")?;
+            saved.verify(&lock_for_lookup(dir, stop)?)?;
+            Some(Account::parse(
+                std::str::from_utf8(&number).context(TOOL_ERROR)?,
+            )?)
+        }
+    };
+    Ok(PersonalProfile { account, protocol })
+}
+
 fn load(
     base: &Path,
     origin: &str,
     tool: &dyn Fn() -> Command,
     stop: Option<&AtomicBool>,
 ) -> Result<Option<Account>> {
-    let Some(dir) =
-        PrivateDir::open(base, false).context("Cannot open the configuration directory.")?
-    else {
-        return Ok(None);
-    };
-    let dir = lock_for_lookup(dir, stop)?;
-    let Some(mut saved) = SavedProfile::read(&dir)? else {
-        return Ok(None);
-    };
-    if saved.check_origin(origin)? {
-        // Only migrate a legacy profile after checking its original binding.
-        let updated = saved.profile.serialize_private()?;
-        dir.publish_checked(CONFIG, updated.as_bytes(), true, || saved.verify(&dir))
-            .context("Cannot update the saved account format.")?;
-        saved.text = updated;
-    }
-    drop(dir);
-    let account = match &saved.profile {
-        Profile::File { account_id, .. } => Account::parse(account_id)?,
-        Profile::Keyring { key, .. } => {
-            let number = secret_command(tool, key, SecretOperation::Lookup(stop))?;
-            let dir = PrivateDir::open(base, false)?
-                .context("Personal configuration directory no longer available.")?;
-            saved.verify(&lock_for_lookup(dir, stop)?)?;
-            Account::parse(std::str::from_utf8(&number).context(TOOL_ERROR)?)?
-        }
-    };
-    Ok(Some(account))
+    Ok(read_profile(base, Some(origin), tool, stop)?.account)
 }
 
 fn save(
@@ -282,7 +380,11 @@ fn save(
         saved.check_origin(origin)?;
     }
     drop(dir);
-    let profile = Profile::new(origin, account, storage)?;
+    let protocol = old
+        .as_ref()
+        .map(|saved| saved.profile.protocol())
+        .unwrap_or_default();
+    let profile = Profile::new(origin, account, storage, protocol)?;
     let text = profile.serialize_private()?;
     if let Profile::Keyring { key, .. } = &profile {
         secret_command(tool, key, SecretOperation::Store(account)).context(
@@ -292,16 +394,12 @@ fn save(
     }
     let published = (|| -> Result<()> {
         let dir = lock_profile(base)?;
-        let installed = dir
-            .publish_checked(CONFIG, text.as_bytes(), old.is_some(), || {
-                old.as_ref().map_or(Ok(()), |saved| saved.verify(&dir))
-            })
-            .context("Cannot write config.toml.")?;
+        let installed = publish_profile(&dir, old.as_ref(), &text)?;
         ensure!(installed, "Another process created config.toml.");
         Ok(())
     })();
     if let Err(failure) = published {
-        if failure.is::<PublishedButNotSynced>() {
+        if failure.is::<DirectorySyncFailed>() {
             return Err(failure);
         }
         if let Err(error) = profile.clear_unused_key(base, tool) {
@@ -318,6 +416,23 @@ fn save(
     Ok(())
 }
 
+fn restore_error(failure: anyhow::Error, restore: Result<bool>) -> anyhow::Error {
+    match restore {
+        Ok(true) => {
+            failure.context("Personal profile restored. Retry logout to remove the keyring entry.")
+        }
+        Ok(false) => {
+            failure.context("Another profile was saved. The old keyring entry may still exist.")
+        }
+        Err(error) if error.is::<DirectorySyncFailed>() => failure.context(format!(
+            "Personal profile restored but not synchronized. Retry logout. {error:#}"
+        )),
+        Err(error) => failure.context(format!(
+            "Cannot restore the personal profile. The old keyring entry may still exist. {error:#}"
+        )),
+    }
+}
+
 fn forget(base: &Path, tool: &dyn Fn() -> Command) -> Result<bool> {
     let Some(dir) = PrivateDir::open(base, false)? else {
         return Ok(false);
@@ -326,28 +441,22 @@ fn forget(base: &Path, tool: &dyn Fn() -> Command) -> Result<bool> {
     let Some(saved) = SavedProfile::read(&dir)? else {
         return Ok(false);
     };
+    if matches!(saved.profile, Profile::Preferences { .. }) {
+        return Ok(false);
+    }
     // Remove the reference while locked. Never unlink a file after a prompt.
-    saved.verify(&dir)?;
-    dir.remove(CONFIG).context("Cannot remove config.toml.")?;
+    let preferences = saved.remove_login(&dir)?;
     drop(dir);
     if let Profile::Keyring { .. } = &saved.profile {
         if let Err(failure) = saved.profile.clear_unused_key(base, tool) {
             // Only restore the reference if nobody else saved a new profile.
             let restore = lock_profile(base)
-                .and_then(|dir| dir.publish(CONFIG, saved.text.as_bytes(), false));
-            return Err(match restore {
-                Ok(true) => failure.context(
-                    "Personal profile restored. Retry logout to remove the keyring entry.",
-                ),
-                Ok(false) => failure
-                    .context("Another profile was saved. The old keyring entry may still exist."),
-                Err(error) => {
-                    failure.context(format!("Cannot restore the personal profile. {error:#}"))
-                }
-            });
+                .and_then(|dir| publish_profile(&dir, preferences.as_ref(), &saved.text));
+            return Err(restore_error(failure, restore));
         }
         ensure!(
-            lock_profile(base)?.try_read(CONFIG, MAX_PROFILE)?.is_none(),
+            lock_profile(base)?.try_read(CONFIG, MAX_PROFILE)?.as_ref()
+                == preferences.as_ref().map(|settings| &settings.text),
             "The previous account was removed. Another profile was saved during logout."
         );
     }
@@ -412,12 +521,12 @@ impl Account {
         load(&base_dir()?, origin, &secret_tool, Some(stop))
     }
 
-    /// Forget the local account and keep the device ID and other sessions.
+    /// Forget the local account and keep a forced protocol, device ID and other sessions.
     ///
     /// # Errors
     /// Reports removal errors and intervening edits. A failed keyring removal
     /// attempts to restore the previous reference without replacing a new profile.
-    /// Returns `Ok(false)` if no profile exists.
+    /// Returns `Ok(false)` if no login is saved.
     pub fn forget() -> Result<bool> {
         forget(&base_dir()?, &secret_tool)
     }
@@ -427,7 +536,7 @@ impl Account {
     /// # Errors
     /// Rejects an unexpected identity or output descriptor and propagates
     /// account retrieval and write errors.
-    pub fn send_saved_to_parent(origin: &str) -> Result<()> {
+    pub fn send_saved_to_parent(origin: Option<&str>) -> Result<()> {
         use rustix::fs::{fcntl_get_seals, fstat};
         use rustix::process::geteuid;
         let out = std::io::stdout();
@@ -441,11 +550,13 @@ impl Account {
                 && fcntl_get_seals(&out).is_ok(),
             "Internal account channel unavailable."
         );
-        if let Some(account) = Self::remembered(origin)? {
-            let mut pipe = out.lock();
+        let profile = PersonalProfile::read(origin, None)?;
+        let mut pipe = out.lock();
+        writeln!(pipe, "{}", profile.protocol.name())?;
+        if let Some(account) = profile.account {
             pipe.write_all(account.0.expose_number().as_bytes())?;
-            pipe.flush()?;
         }
+        pipe.flush()?;
         Ok(())
     }
 }
@@ -530,6 +641,127 @@ esac
     fn only_unprivileged_keyring_commands_use_path() {
         assert!(keyring_program(true).is_absolute());
         assert_eq!(keyring_program(false), Path::new("secret-tool"));
+    }
+
+    #[test]
+    fn a_transport_preference_works_without_a_login_and_survives_storage_changes() -> Result<()> {
+        for choice in [
+            ProtocolChoice::Auto,
+            ProtocolChoice::Http2,
+            ProtocolChoice::Http3,
+        ] {
+            let state = StateDir::new();
+            let base = state.base();
+            let tool = fake_tool(&state);
+            assert_eq!(
+                read_profile(base, Some(ORIGIN), &tool, None)?.protocol,
+                ProtocolChoice::Auto
+            );
+            let text = format!("protocol = \"{}\"\n", choice.name());
+            let dir = PrivateDir::open(base, true)?.unwrap().lock()?;
+            assert!(dir.publish(CONFIG, text.as_bytes(), false)?);
+            drop(dir);
+            let initial = read_profile(base, Some(ORIGIN), &tool, None)?;
+            assert!(initial.account.is_none());
+            assert_eq!(initial.protocol, choice);
+            assert!(!forget(base, &tool)?);
+            for storage in [Storage::Keyring, Storage::File] {
+                save(base, ORIGIN, &Account::parse(ID)?, storage, &tool)?;
+                let saved = read_profile(base, Some(ORIGIN), &tool, None)?;
+                assert_eq!(saved.protocol, choice);
+                assert!(saved.account.unwrap().0.expose_number() == ID);
+                let piped =
+                    read_profile(base, None, &|| panic!("Unexpected keyring lookup"), None)?;
+                assert!(piped.account.is_none());
+                assert_eq!(piped.protocol, choice);
+            }
+            assert!(forget(base, &tool)?);
+            let logged_out = read_profile(base, Some(ORIGIN), &tool, None)?;
+            assert!(logged_out.account.is_none());
+            assert_eq!(logged_out.protocol, choice);
+            if choice != ProtocolChoice::Auto {
+                assert!(fs::read_to_string(config(&state))? == text);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyring_logout_keeps_only_the_forced_protocol_and_can_retry() -> Result<()> {
+        let state = StateDir::new();
+        let base = state.base();
+        let tool = fake_tool(&state);
+        let settings = b"protocol = \"http2\"\n";
+        let dir = PrivateDir::open(base, true)?.unwrap().lock()?;
+        assert!(dir.publish(CONFIG, settings, false)?);
+        drop(dir);
+        save(base, ORIGIN, &Account::parse(ID)?, Storage::Keyring, &tool)?;
+        let path = config(&state);
+        let before = fs::read(&path)?;
+        assert!(forget(base, &|| Command::new("/missing/secret-tool")).is_err());
+        assert!(fs::read(&path)? == before);
+        assert!(forget(base, &tool)?);
+        assert!(fs::read(&path)? == settings);
+        assert!(!forget(base, &tool)?);
+
+        // A failed prompt must not bring a login back over a manual edit.
+        save(base, ORIGIN, &Account::parse(ID)?, Storage::Keyring, &tool)?;
+        let edited = b"protocol = \"http3\"\n";
+        assert!(
+            forget(base, &|| {
+                fs::write(&path, edited).unwrap();
+                Command::new("/missing/secret-tool")
+            })
+            .is_err()
+        );
+        assert!(fs::read(&path)? == edited);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsynced_logout_keeps_a_retryable_keyring_reference() -> Result<()> {
+        for protocol in ["auto", "http2", "http3"] {
+            let state = StateDir::new();
+            let base = state.base();
+            let tool = fake_tool(&state);
+            let dir = PrivateDir::open(base, true)?.unwrap().lock()?;
+            let preference = format!("protocol = \"{protocol}\"\n");
+            assert!(dir.publish(CONFIG, preference.as_bytes(), false)?);
+            drop(dir);
+            save(base, ORIGIN, &Account::parse(ID)?, Storage::Keyring, &tool)?;
+            let mut dir = lock_profile(base)?;
+            let before = SavedProfile::read(&dir)?.unwrap();
+            let error = dir
+                .without_directory_sync(|locked| before.remove_login(locked))
+                .err()
+                .unwrap();
+            assert!(error.is::<DirectorySyncFailed>());
+            assert!(error.to_string().contains("Retry logout"));
+            before.verify(&dir)?;
+            drop(dir);
+            assert!(load(base, ORIGIN, &tool, None)?.is_some());
+            assert!(forget(base, &tool)?);
+            if protocol == "auto" {
+                assert!(!config(&state).try_exists()?);
+            } else {
+                assert!(fs::read_to_string(config(&state))? == preference);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_preference_cannot_hide_a_broken_login_or_unknown_field() {
+        for settings in [
+            "protocol = 'invalid'",
+            "protocol = 'http2'\nprotocol = 'http3'",
+            "protocol = 'http3'\nunknown = true",
+            "protocol = 'http3'\nstorage = 'file'",
+            "protocol = 'http3'\naccount_id = '0123456789012345'",
+            "protocol = 'http3'\nstorage = 'keyring'\nkey = 'test'\naccount_id = 'private'",
+        ] {
+            assert!(toml::from_str::<Profile>(settings).is_err());
+        }
     }
 
     #[test]
@@ -925,7 +1157,13 @@ esac
     fn a_failed_publish_does_not_clear_a_key_adopted_by_an_intervening_save() {
         let state = StateDir::new();
         let base = state.base();
-        let profile = Profile::new(ORIGIN, &Account::parse(ID).unwrap(), Storage::Keyring).unwrap();
+        let profile = Profile::new(
+            ORIGIN,
+            &Account::parse(ID).unwrap(),
+            Storage::Keyring,
+            ProtocolChoice::Auto,
+        )
+        .unwrap();
         let text = profile.serialize_private().unwrap();
         let dir = PrivateDir::open(base, true).unwrap().unwrap();
         assert!(dir.publish(CONFIG, text.as_bytes(), false).unwrap());
@@ -981,6 +1219,7 @@ esac
         let replacement = Profile::File {
             account_id: BAD.into(),
             api_id: api_id(ORIGIN),
+            protocol: ProtocolChoice::Auto,
         }
         .serialize_private()
         .unwrap();

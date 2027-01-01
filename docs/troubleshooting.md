@@ -42,14 +42,26 @@ free loopback port and does not require root.
 | DNS-over-HTTPS bootstrap failed | Check the physical network, system clock and HTTPS connectivity to the bootstrap resolver. A captive portal may require signing in before enabling protection. |
 | Firewall integrity check failed | Inspect firewall manager reloads and ruleset replacement. The client tried to restore blocking before stopping. Verify the table before reconnecting. |
 
-The initial [TrustTunnel probe](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/ping.cpp#L244-L258)
+### Gateway probes
+
+The default `--protocol auto` tries QUIC first. A failed initial probe
+can add a delay on networks that block UDP. Use `--protocol http2` to
+skip that probe. Compare [both protocols on the same gateway](../README.md#choose-the-vpn-protocol).
+
+With HTTP/2 the initial [TrustTunnel probe](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/ping.cpp#L244-L258)
 opens TCP and [waits for the first TLS response](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/tcp_socket.cpp#L1183-L1199).
 A failure here can occur before VPN authentication. If all addresses fail
 before gateway selection, `check` stops the engine and tries a direct TCP
 connection to port 443 on each address. These checks time out after 2.5 seconds
 per address and send no credentials or application data.
 
-The engine has 40 seconds per server to confirm the connection. If the
+The Linux TrustTunnel 1.3.0 engine can [try TCP after a QUIC socket error](https://github.com/TrustTunnel/TrustTunnelClient/blob/v1.3.0/net/src/ping.cpp#L410-L415).
+With `--protocol http3`, the CLI skips its own TCP checks and stops the
+tunnel if the engine reports a TCP selection. A TCP probe can therefore
+appear in a packet capture even with HTTP/3 required. Protected TUN opens
+only the UDP gateway exception for that attempt.
+
+Each engine attempt has up to 40 seconds to confirm the connection. If the
 local proxy listener is still starting, the CLI briefly retries `/health`
 without repeating authentication or device registration. Engine logs can
 contain secrets. Keep raw logs, account numbers and configuration files private.

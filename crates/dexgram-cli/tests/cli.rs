@@ -690,6 +690,11 @@ fn service_check_is_private_offline_and_independent_of_personal_settings() {
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("built-in API"));
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), profile);
+    for protocol in ["auto", "http2", "http3", "unexpected"] {
+        fs::write(&path, format!("{profile}protocol = '{protocol}'\n")).unwrap();
+        let expected = if protocol == "unexpected" { 78 } else { 0 };
+        assert_eq!(run(&check).status.code(), Some(expected));
+    }
     let protected = format!(
         "{profile}[killswitch]\nallow_lan=false\nlockdown=true\n[dns]\nupstreams=['tls://dns.example']"
     );
@@ -719,4 +724,33 @@ fn service_check_is_private_offline_and_independent_of_personal_settings() {
     fs::remove_file(&path).unwrap();
     fs::hard_link(&other, &path).unwrap();
     assert_eq!(run(&check).status.code(), Some(78));
+}
+
+#[test]
+fn protocol_is_validated_before_preparing_the_engine() {
+    for command in ["connect", "check"] {
+        for protocol in ["auto", "http2", "http3", "http1"] {
+            let result = client()
+                .args([
+                    command,
+                    "FR",
+                    "--protocol",
+                    protocol,
+                    "--client",
+                    "/missing-engine",
+                ])
+                .output()
+                .unwrap();
+            let error = String::from_utf8(result.stderr).unwrap();
+            assert!(!result.status.success());
+            if protocol == "http1" {
+                assert!(
+                    error.contains("invalid value") && error.contains("http3"),
+                    "{error}"
+                );
+            } else {
+                assert!(error.contains("specified by --client"), "{error}");
+            }
+        }
+    }
 }

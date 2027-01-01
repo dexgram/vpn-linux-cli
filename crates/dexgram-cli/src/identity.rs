@@ -11,7 +11,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use dexgram_vpn::{Account, DeviceFingerprint};
+use clap::ValueEnum;
+use dexgram_vpn::{Account, DeviceFingerprint, PersonalProfile, ProtocolChoice};
 use rustix::fs::{FileType, MemfdFlags, fstat, memfd_create};
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
@@ -143,17 +144,18 @@ pub fn send_to_parent(existing_only: bool) -> Result<()> {
 
 /// The unprivileged process reads its own profile. The account travels
 /// through a private anonymous file descriptor, never through arguments or the environment.
-pub fn saved_account(origin: &str, stop: Option<&AtomicBool>) -> Result<Option<Account>> {
+pub fn personal_profile(
+    origin: Option<&str>,
+    stop: Option<&AtomicBool>,
+) -> Result<PersonalProfile> {
     let Some(mut child) = as_caller()? else {
-        return stop.map_or_else(
-            || Account::remembered(origin),
-            |stop| Account::remembered_until(origin, stop),
-        );
+        return PersonalProfile::read(origin, stop);
     };
     let mut transfer = File::from(memfd_create("dexgram-account", MemfdFlags::CLOEXEC)?);
     transfer.set_permissions(Permissions::from_mode(0o600))?;
     child
-        .args(["internal-account", origin])
+        .arg("internal-account")
+        .args(origin)
         .stdin(Stdio::null())
         .stdout(Stdio::from(transfer.try_clone()?));
     let output = dexgram_vpn::run_helper(&mut child, 0, ACCOUNT_TIMEOUT, stop)
@@ -163,18 +165,66 @@ pub fn saved_account(origin: &str, stop: Option<&AtomicBool>) -> Result<Option<A
         "Cannot load the saved account of the original sudo user."
     );
     transfer.rewind()?;
-    let mut raw = Zeroizing::new(String::new());
-    transfer.take(17).read_to_string(&mut raw)?;
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    ensure!(raw.len() == 16, "Invalid local account response.");
-    Ok(Some(Account::parse(&raw)?))
+    // A transport name, one newline and at most one canonical account number.
+    const MAX_RESPONSE: usize = 5 + 1 + 16;
+    let mut raw = Zeroizing::new(String::with_capacity(MAX_RESPONSE + 1));
+    transfer
+        .take(MAX_RESPONSE as u64 + 1)
+        .read_to_string(&mut raw)?;
+    parse_profile(&raw, origin.is_some())
+}
+
+fn parse_profile(raw: &str, allow_account: bool) -> Result<PersonalProfile> {
+    const INVALID: &str = "Invalid local profile response.";
+    let (name, number) = raw.split_once('\n').context(INVALID)?;
+    let protocol = ProtocolChoice::from_str(name, false).map_err(|_| anyhow::anyhow!(INVALID))?;
+    let account = if number.is_empty() {
+        None
+    } else {
+        ensure!(
+            allow_account && number.len() == 16 && number.bytes().all(|n| n.is_ascii_digit()),
+            INVALID
+        );
+        Some(Account::parse(number)?)
+    };
+    Ok(PersonalProfile { account, protocol })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sudo_profile_channel_only_accepts_a_known_choice_and_an_optional_account() -> Result<()>
+    {
+        for choice in [
+            ProtocolChoice::Auto,
+            ProtocolChoice::Http2,
+            ProtocolChoice::Http3,
+        ] {
+            let mut raw = format!("{}\n", choice.name());
+            let preferences = parse_profile(&raw, false)?;
+            assert!(preferences.account.is_none());
+            assert_eq!(preferences.protocol, choice);
+            raw.push_str("0123456789012345");
+            let login = parse_profile(&raw, true)?;
+            assert!(login.account.is_some());
+            assert_eq!(login.protocol, choice);
+            assert!(parse_profile(&raw, false).is_err());
+        }
+        for invalid in [
+            "",
+            "http3",
+            "http3\n123",
+            "http2\n01234567890123456",
+            "http3\n\n",
+            "private\n",
+        ] {
+            let error = parse_profile(invalid, true).err().unwrap();
+            assert_eq!(error.to_string(), "Invalid local profile response.");
+        }
+        Ok(())
+    }
 
     #[test]
     fn user_and_direct_root_load_their_own_device() {

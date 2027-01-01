@@ -8,13 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use dexgram_core::{Access, Account, DeviceFingerprint, Selection, ServerFilter, Session};
 
 use super::account::{self, Prompt};
-use super::engine::{Engine, Event, Protocol, TunInterface, stopped};
-use super::state::SessionLock;
-use super::{Platform, TunDevice, Tunnel, api, warn, with_cleanup};
+use super::engine::{Attempt, Engine, Event, NO_GATEWAY, Protocol, TunInterface, stopped};
+use super::state::{self, SessionLock};
+use super::{Platform, TunDevice, Tunnel, api, warn};
 use crate::http::HttpTransport;
 use crate::status::{Dns, Status};
-use crate::trusttunnel::{self, Listener, LogLevel};
-use crate::{diagnostic, output};
+use crate::trusttunnel::{self, Listener, LogLevel, Protocol as Transport, ProtocolChoice};
+use crate::{diagnostic, output, with_cleanup};
 
 const POLL: Duration = Duration::from_millis(150);
 const STARTUP: Duration = Duration::from_secs(40);
@@ -60,13 +60,17 @@ enum Probe {
 #[derive(Default)]
 struct Startup {
     connected: bool,
+    ever_connected: bool,
     interface: Option<TunInterface>,
 }
 
 impl Startup {
     fn advance(&mut self, link: &Link, event: Event) -> Result<Option<Probe>> {
         match event {
-            Event::Connected => self.connected = true,
+            Event::Connected => {
+                self.connected = true;
+                self.ever_connected = true;
+            }
             Event::Waiting => self.connected = false,
             Event::Interface(interface) => {
                 let matches_host = match link {
@@ -113,6 +117,7 @@ impl Tunnel {
         let api = api()?;
         let client = host.engine(self.client, mode)?;
         let dir = (host.state_dir)()?;
+        let choice = state::protocol(&dir, self.protocol)?;
         let resolve_account = || account::resolve(host, &api, from_stdin, Prompt::IfMissing);
         let (link, guard, engine, account) = match mode {
             Mode::Tun => {
@@ -151,24 +156,10 @@ impl Tunnel {
             api,
             control: &mut foreground,
             ipv4_only: self.ipv4_only,
+            choice,
+            transport: choice.first(),
         };
-        let result = (|| {
-            let retry = supervisor.start(engine, guard, account, &filter)?;
-            if let Some(alternate) = retry {
-                let port = supervisor
-                    .link
-                    .socks_port()
-                    .context("Unexpected tunnel retry.")?;
-                diagnostic("Gateway probe failed. Trying one alternate in the same country.");
-                let guard = reserve(port)?;
-                Engine::start((host.command)(&client), Protocol::Socks)?.run(|engine| {
-                    let retry = supervisor.attempt(engine, Some(guard), alternate)?;
-                    ensure!(retry.is_none(), "No further gateway retries allowed.");
-                    Ok(())
-                })?;
-            }
-            Ok(())
-        })();
+        let result = supervisor.start(engine, guard, account, &filter, host, &client);
         with_cleanup(result, foreground.session.release())?;
         match mode {
             Mode::Check => {
@@ -241,6 +232,7 @@ pub fn run_managed_tun(
     host: &Platform,
     selection: &Selection,
     ipv4_only: bool,
+    choice: ProtocolChoice,
     account: Account,
     control: &mut dyn TunnelControl,
 ) -> Result<()> {
@@ -254,10 +246,10 @@ pub fn run_managed_tun(
         api,
         control,
         ipv4_only,
+        choice,
+        transport: choice.first(),
     };
-    let retry = supervisor.start(engine, None, account, &filter)?;
-    ensure!(retry.is_none(), "Unexpected system tunnel retry.");
-    Ok(())
+    supervisor.start(engine, None, account, &filter, host, &client)
 }
 
 struct Supervisor<'a> {
@@ -265,6 +257,8 @@ struct Supervisor<'a> {
     api: HttpTransport,
     control: &'a mut dyn TunnelControl,
     ipv4_only: bool,
+    choice: ProtocolChoice,
+    transport: Transport,
 }
 
 impl Supervisor<'_> {
@@ -274,8 +268,10 @@ impl Supervisor<'_> {
         guard: Option<TcpListener>,
         account: Account,
         filter: &ServerFilter<'_>,
-    ) -> Result<Option<Access>> {
-        engine.run(|engine| {
+        host: &Platform,
+        client: &std::path::Path,
+    ) -> Result<()> {
+        let mut attempt = engine.run(|engine| {
             ensure!(!self.control.stopping()?, "Connection cancelled.");
             // A user may have left the account prompt open for a long time.
             engine.ensure_running()?;
@@ -289,7 +285,24 @@ impl Supervisor<'_> {
                 Ok(device)
             })?;
             self.attempt(engine, guard, access)
-        })
+        })?;
+        // The previous engine must be reaped and all its output checked
+        // before any new process acquires the same port or system interface.
+        while let Some(access) = self.retry(attempt)? {
+            let (engine, guard) = if let Some(port) = self.link.socks_port() {
+                let guard = reserve(port)?;
+                (
+                    Engine::start((host.command)(client), Protocol::Socks)?,
+                    Some(guard),
+                )
+            } else {
+                let (command, device) = (host.tun)(client)?;
+                self.link = Link::Tun(device);
+                (Engine::start(command, Protocol::Tun)?, None)
+            };
+            attempt = engine.run(|engine| self.attempt(engine, guard, access))?;
+        }
+        Ok(())
     }
 
     fn publish(&mut self, status: &Status) -> Result<()> {
@@ -300,20 +313,20 @@ impl Supervisor<'_> {
         Ok(())
     }
 
-    // Return credentials only for the core's single permitted alternate.
+    // Reuse credentials only for a transport retry or the single eligible alternate.
     // The caller must reap the first engine before reusing its port.
     fn attempt(
         &mut self,
         engine: &mut Engine,
         guard: Option<TcpListener>,
         access: Access,
-    ) -> Result<Option<Access>> {
+    ) -> Result<Attempt<Access>> {
         let result = self.connect(engine, guard, access);
         // Invalidate a confirmed snapshot before child cleanup can block.
         // During fallback the original session remains in its startup phase.
         let final_state = match &result {
-            Ok(Some(_)) => return result,
-            Ok(None) => Status::stopping(),
+            Ok(Attempt::NoGateway(_) | Attempt::TimedOut(_)) => return result,
+            Ok(Attempt::Finished) => Status::stopping(),
             Err(_) => Status::unavailable(),
         };
         with_cleanup(result, self.control.publish(final_state).map(drop))
@@ -323,17 +336,18 @@ impl Supervisor<'_> {
         &mut self,
         engine: &mut Engine,
         guard: Option<TcpListener>,
-        mut access: Access,
-    ) -> Result<Option<Access>> {
+        access: Access,
+    ) -> Result<Attempt<Access>> {
         ensure!(!self.control.stopping()?, "Connection cancelled.");
         let mut status = Status::connecting(access.server());
         self.publish(&status)?;
-        let config = trusttunnel::settings(
+        let config = trusttunnel::settings_with_protocol(
             &access,
             self.link.listener(),
             self.ipv4_only,
             &[],
             LogLevel::Info,
+            self.transport,
         )?;
         drop(guard);
         engine.configure(config)?;
@@ -341,18 +355,18 @@ impl Supervisor<'_> {
         let mut startup = Startup::default();
         let probe = loop {
             ensure!(!self.control.stopping()?, "Connection cancelled.");
-            ensure!(
-                start.elapsed() < STARTUP,
-                "TrustTunnel connection unconfirmed after 40 seconds."
-            );
+            if start.elapsed() >= STARTUP {
+                if !startup.ever_connected {
+                    return Ok(Attempt::TimedOut(access));
+                }
+                bail!("TrustTunnel connection unconfirmed after 40 seconds.");
+            }
             let Some(event) = engine.next(POLL)? else {
+                engine.ensure_running()?;
                 continue;
             };
-            if event == Event::Stopped(6)
-                && self.link.socks_port().is_some()
-                && access.switch_to_alternate()
-            {
-                return Ok(Some(access));
+            if event == Event::Stopped(NO_GATEWAY) && !startup.ever_connected {
+                return Ok(Attempt::NoGateway(access));
             }
             if let Some(probe) = startup.advance(&self.link, event)? {
                 break probe;
@@ -363,7 +377,32 @@ impl Supervisor<'_> {
         if !matches!(self.link, Link::Check(_)) {
             self.supervise(engine, &mut status, &probe)?;
         }
-        Ok(None)
+        Ok(Attempt::Finished)
+    }
+
+    fn retry(&mut self, attempt: Attempt<Access>) -> Result<Option<Access>> {
+        let (mut access, timed_out) = match attempt {
+            Attempt::Finished => return Ok(None),
+            Attempt::NoGateway(access) => (access, false),
+            Attempt::TimedOut(access) => (access, true),
+        };
+        ensure!(!self.control.stopping()?, "Connection cancelled.");
+        if let Some(next) = self.choice.fallback(self.transport) {
+            diagnostic("QUIC gateway probe failed. Retrying the same server over HTTP/2.");
+            self.transport = next;
+            return Ok(Some(access));
+        }
+        // Only a definitive failed probe allows switching to another server.
+        ensure!(
+            !timed_out,
+            "TrustTunnel connection unconfirmed after 40 seconds."
+        );
+        if self.link.socks_port().is_some() && access.switch_to_alternate() {
+            diagnostic("Gateway probe failed. Trying one alternate in the same country.");
+            self.transport = self.choice.first();
+            return Ok(Some(access));
+        }
+        Err(stopped(NO_GATEWAY))
     }
 
     fn verify(&mut self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
@@ -396,6 +435,7 @@ impl Supervisor<'_> {
                 Probe::Proxy(port) => status.connected_socks(*port),
                 Probe::Tun(_) => status.connected_tun(false, Dns::Default, false),
             }
+            status.set_protocol(self.transport);
             self.publish(status)?;
         }
         Ok(())

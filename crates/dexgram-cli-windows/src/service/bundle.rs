@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use dexgram_cli_support::foreground::uninstall::{Bundle, INVENTORY, WINDOWS};
+use dexgram_cli_support::with_cleanup;
 use winsafe::{HKEY, RegistryValue, co};
 
 use crate::wintun;
@@ -88,7 +89,7 @@ pub(super) fn stage(dir: &Path) -> Result<()> {
     })();
     drop(driver);
     if let Err(error) = result {
-        return super::rollback(error, remove(dir));
+        return with_cleanup(Err(error), remove(dir));
     }
     Ok(())
 }
@@ -99,9 +100,13 @@ pub(super) fn remove(dir: &Path) -> Result<()> {
         meta.is_dir() && meta.file_attributes() & REPARSE_POINT == 0,
         "Refusing to remove files through a reparse point."
     );
-    for name in WINDOWS.iter().copied().chain([INVENTORY]) {
-        remove_executable(&dir.join(name))?;
+    let mut cleanup = Ok(());
+    for name in WINDOWS {
+        cleanup = with_cleanup(cleanup, remove_executable(&dir.join(name)));
     }
+    // Leave the inventory available for another cleanup if a file is busy.
+    cleanup?;
+    remove_executable(&dir.join(INVENTORY))?;
     fs::remove_dir(dir).with_context(|| {
         format!(
             "Cannot remove {}. Unrecognized files were preserved.",

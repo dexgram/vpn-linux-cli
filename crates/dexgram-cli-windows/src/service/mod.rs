@@ -17,8 +17,6 @@ mod manager;
 mod pipe;
 
 #[cfg(windows)]
-use anyhow::Result;
-#[cfg(windows)]
 pub(super) use client::{check_service_idle, run};
 #[cfg(windows)]
 pub(super) use manager::uninstall_and_clear_user;
@@ -27,11 +25,3 @@ pub(super) use manager::uninstall_and_clear_user;
 const NAME: &str = "DexGramVPN";
 
 const PREVIOUS_FAILURE: &str = "The previous service session failed. Run 'dexgram-vpn disconnect' to see the error and clear the session.";
-
-#[cfg(windows)]
-fn rollback(error: anyhow::Error, cleanup: Result<()>) -> Result<()> {
-    match cleanup {
-        Ok(()) => Err(error),
-        Err(cleanup) => Err(error.context(format!("Cleanup also failed. {cleanup:#}"))),
-    }
-}

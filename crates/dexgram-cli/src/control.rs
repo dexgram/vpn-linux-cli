@@ -434,6 +434,52 @@ mod tests {
     }
 
     #[test]
+    fn text_status_reports_the_selected_protocol_after_recovery() {
+        let servers = test_catalog().into_servers();
+        for protocol in [dexgram_vpn::Protocol::Http2, dexgram_vpn::Protocol::Http3] {
+            let status = Mutex::new(ConnectionStatus::default());
+            let shutdown = SessionShutdown::default();
+            for event in [
+                crate::Event::Connecting(&servers[0]),
+                crate::Event::Transport(protocol),
+                crate::Event::Connected(crate::Mode::Socks(1080)),
+                crate::Event::Recovering,
+                crate::Event::Transport(protocol),
+                crate::Event::Connected(crate::Mode::Socks(1080)),
+            ] {
+                status.lock().unwrap().observe(&event);
+                assert_eq!(
+                    reply(STATUS, &status, &shutdown).ends_with(protocol.name()),
+                    matches!(event, crate::Event::Connected(_))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_never_infers_a_protocol_from_an_attempt_or_previous_connection() {
+        use crate::{Event, Mode};
+        use dexgram_vpn::Protocol;
+        let servers = test_catalog().into_servers();
+        let mut status = ConnectionStatus::default();
+        for event in [
+            Event::Trying(Protocol::Http2),
+            Event::Connecting(&servers[0]),
+            Event::Connected(Mode::Tun),
+        ] {
+            status.observe(&event);
+        }
+        assert!(!status.snapshot().render().contains("http2"));
+        status.observe(&Event::Recovering);
+        status.observe(&Event::Transport(Protocol::Http3));
+        status.observe(&Event::Connected(Mode::Tun));
+        assert!(status.snapshot().render().ends_with("http3"));
+        status.observe(&Event::Recovering);
+        status.observe(&Event::Connected(Mode::Tun));
+        assert!(!status.snapshot().render().contains("http3"));
+    }
+
+    #[test]
     fn text_status_tracks_the_engine_and_retains_the_original_messages() {
         use crate::{Event, Mode};
 

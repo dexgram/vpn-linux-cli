@@ -2,6 +2,7 @@
 //! Neither platform depends on Linux profiles, systemd or firewall code.
 mod account;
 mod engine;
+mod engine_io;
 mod state;
 mod tunnel;
 pub mod uninstall;
@@ -18,6 +19,7 @@ use keyring_core::Entry;
 
 use crate::http::HttpTransport;
 use crate::selection::{CountrySelection, Destination};
+use crate::trusttunnel::ProtocolChoice;
 use crate::{diagnostic, output, server_list_hint, status, write_catalog};
 
 pub use crate::parse_cli;
@@ -128,16 +130,6 @@ fn api() -> Result<HttpTransport> {
 
 fn warn(message: &str) {
     diagnostic(message);
-}
-
-fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
-    match (result, cleanup) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("Cleanup also failed. {cleanup:#}")))
-        }
-    }
 }
 
 const JSON_HELP: &str = "\
@@ -257,6 +249,9 @@ impl List {
 
 #[derive(Args)]
 struct Tunnel {
+    /// Override config.toml. Auto (default) tries HTTP/3 (QUIC) then HTTP/2.
+    #[arg(long, value_enum)]
+    protocol: Option<ProtocolChoice>,
     /// Local proxy port (1080 for connect --socks5, a free port for check).
     #[arg(long, help_heading = "SOCKS5 options", value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
@@ -343,7 +338,12 @@ impl Connect {
         self,
         host: &Platform,
         from_stdin: bool,
-    ) -> Result<(dexgram_core::Selection, bool, dexgram_core::Account)> {
+    ) -> Result<(
+        dexgram_core::Selection,
+        bool,
+        ProtocolChoice,
+        dexgram_core::Account,
+    )> {
         ensure!(
             self.prefers_service() && self.tunnel.client.is_none() && self.tunnel.port.is_none(),
             "The Windows service only supports system tunnels."
@@ -351,8 +351,9 @@ impl Connect {
         let selection = self.selection.resolve()?;
         let api = api()?;
         require_builtin(&api)?;
+        let protocol = state::protocol(&(host.state_dir)()?, self.tunnel.protocol)?;
         let account = account::resolve(host, &api, from_stdin, account::Prompt::IfMissing)?;
-        Ok((selection, self.tunnel.ipv4_only, account))
+        Ok((selection, self.tunnel.ipv4_only, protocol, account))
     }
 
     /// Run a foreground connection until disconnect or Ctrl+C.

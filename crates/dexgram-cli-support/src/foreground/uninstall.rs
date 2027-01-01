@@ -10,7 +10,7 @@ use ring::digest::{Context as Digest, SHA256};
 use serde::Deserialize;
 
 use super::{Platform, account, state};
-use crate::diagnostic;
+use crate::{diagnostic, with_cleanup};
 
 pub const INVENTORY: &str = "dexgram-bundle.json";
 pub const WINDOWS: &[&str] = &[
@@ -135,7 +135,7 @@ fn checksum(mut file: File) -> Result<String> {
     Ok(value)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
     version: u8,
@@ -212,6 +212,18 @@ impl Bundle {
         }))
     }
 
+    /// Recheck the validated cleanup list after a potentially blocking step.
+    ///
+    /// # Errors
+    /// Rejects a missing, unsafe or changed inventory before removal.
+    pub fn check_inventory(&self) -> Result<()> {
+        ensure!(
+            Self::load(&self.dir)?.inventory == self.inventory,
+            "The DexGram bundle inventory changed. Retry uninstall."
+        );
+        Ok(())
+    }
+
     /// Require every file in an installed copy to match the supplied bundle.
     ///
     /// # Errors
@@ -234,25 +246,36 @@ impl Bundle {
     /// # Errors
     /// Reports failed removals and preserves any unrecognized files.
     pub fn remove(self, remove_exe: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-        check_entry(&self.dir.symlink_metadata()?, true)?;
+        self.check_inventory()?;
         let mut executable = None;
+        let mut cleanup = Ok(());
         for (name, expected) in &self.inventory.files {
             let path = self.dir.join(name);
-            let Some(file) = regular(&path)? else {
-                continue;
-            };
-            if checksum(file)? != *expected {
-                diagnostic(format_args!("Kept modified file {name}."));
-            } else if name == self.exe {
-                executable = Some(path);
-            } else {
-                fs::remove_file(&path).with_context(|| format!("Cannot remove {name}."))?;
-            }
+            let result: Result<()> = (|| {
+                let Some(file) = regular(&path)? else {
+                    return Ok(());
+                };
+                if checksum(file)? != *expected {
+                    diagnostic(format_args!("Kept modified file {name}."));
+                } else if name == self.exe {
+                    executable = Some(path);
+                } else {
+                    fs::remove_file(&path)?;
+                }
+                Ok(())
+            })();
+            cleanup = with_cleanup(
+                cleanup,
+                result.with_context(|| format!("Cannot remove {name}.")),
+            );
         }
+        // Keep the CLI and its inventory for a retry if any file failed.
+        cleanup?;
+        self.check_inventory()?;
         if let Some(exe) = executable {
             remove_exe(&exe)?;
         }
-        fs::remove_file(self.dir.join(INVENTORY))?;
+        fs::remove_file(self.dir.join(INVENTORY)).context("Cannot remove the bundle inventory.")?;
         // Never delete a parent such as Downloads just because it is empty.
         let packaged = self
             .dir
@@ -335,6 +358,49 @@ mod tests {
         assert!(dir.join(INVENTORY).is_file());
         Bundle::load(&dir)?.remove(|path| Ok(fs::remove_file(path)?))?;
         assert!(!dir.exists() && home.path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_inventory_blocks_removal_before_any_file_is_deleted() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        let mut inventory = package(&dir)?;
+        let bundle = Bundle::load(&dir)?;
+        inventory
+            .files
+            .insert("native-cli.md".into(), "0".repeat(64));
+        fs::write(
+            dir.join(INVENTORY),
+            serde_json::to_vec(&serde_json::json!({
+                "version":1,"platform":inventory.platform,"files":inventory.files
+            }))?,
+        )?;
+        assert!(bundle.check_inventory().is_err());
+        assert!(bundle.remove(|_| panic!("unexpected removal")).is_err());
+        assert_eq!(fs::read_dir(dir)?.count(), inventory.files.len() + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_file_removal_keeps_the_installer_but_cleans_independent_files() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        package(&dir)?;
+        let bundle = Bundle::load(&dir)?;
+        let exe = dir.join(bundle.exe);
+        for name in ["LICENSE.txt", "NOTICE.txt"] {
+            fs::remove_file(dir.join(name))?;
+            fs::create_dir(dir.join(name))?;
+        }
+        let error = bundle.remove(|_| panic!("unexpected removal")).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("LICENSE.txt") && message.contains("NOTICE.txt"),
+            "{message}"
+        );
+        assert!(!dir.join("native-cli.md").try_exists()?);
+        assert!(exe.is_file() && dir.join(INVENTORY).is_file());
         Ok(())
     }
 

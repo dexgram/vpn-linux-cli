@@ -13,6 +13,7 @@ country = "FR"
 # city = "Paris"
 # server = "vpn.example.org" # Exact domain from dexgram-vpn list
 # ipv4_only = true           # Reach the VPN server over IPv4 only
+protocol = "auto"            # HTTP/3 first, then HTTP/2. Use "http3" or "http2" to force one.
 
 # The following sections are optional and only valid in TUN mode.
 # Remove both sections when switching to SOCKS.

@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 
 use super::{Platform, api, state, warn};
 use crate::http::{DEFAULT_ORIGIN, HttpTransport, api_id};
-use crate::{diagnostic, output, piped_account, prompt_account};
+use crate::input::{Feedback, piped_account, prompt_account};
+use crate::{diagnostic, output};
 
 fn service(origin: &str) -> String {
     service_key(api_id(origin).as_deref())
@@ -27,11 +28,7 @@ fn prompt() -> Result<Account> {
         io::stdin().is_terminal(),
         "Account input requires a terminal. Run 'dexgram-vpn login' in a terminal or use --account-stdin with a private pipe."
     );
-    prompt_account(
-        rpassword::ConfigBuilder::new()
-            .password_feedback_mask('*')
-            .build(),
-    )
+    prompt_account(Feedback::Masked)
 }
 
 fn saved(entry: &Entry) -> Result<Option<Account>> {

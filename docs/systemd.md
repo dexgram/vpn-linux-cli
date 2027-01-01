@@ -46,6 +46,7 @@ file contains a plain-text credential. Keep it out of Git, `configuration.nix`,
 account_id = "REPLACE_WITH_16_DIGITS"
 mode = "tun"
 country = "FR"
+protocol = "auto"
 
 [killswitch]
 enabled = true
@@ -65,6 +66,7 @@ upstreams = []
 | `server` | Optional exact server domain from the catalog. Pins the selected host. |
 | `port` | SOCKS mode only. Defaults to `1080` on `127.0.0.1`. |
 | `ipv4_only` | Use IPv4 for gateway selection and the protected API bootstrap. |
+| `protocol` | Defaults to `"auto"`. Try HTTP/3 (QUIC) first and retry an unreachable gateway over HTTP/2 (TCP). Set `"http3"` or `"http2"` to require one transport. |
 | `killswitch.enabled` | Require system nftables protection before TUN login. Defaults to `true`. |
 | `killswitch.lockdown` | Keep blocking after deliberate disconnect. Defaults to `false`. A saved CLI override takes precedence. |
 | `killswitch.allow_lan` | Allow local private and link-local networks outside TUN. Defaults to `true`. |
@@ -208,6 +210,19 @@ When testing a newer CLI against an older installed service that cannot
 share a server list, `connect` prints a warning and defers the destination
 check to startup. A typo can interrupt the connection in this case. Update
 the installed service too for local checks and offline access to `list`.
+
+Use [`connect --protocol`](../README.md#choose-the-vpn-protocol)
+to restart with a different transport. Without a destination, the service
+keeps its existing filters. Changing destinations without `--protocol`
+preserves the saved transport. Run `sudo dexgram-vpn connect --system --protocol auto`
+to reset a saved choice. A successful retry over TCP leaves the profile in
+automatic mode for the next startup. Older services reject the `protocol` key.
+Remove that top-level key before downgrading to a version without this option.
+
+When editing the file directly, put `protocol = "http2"` or
+`protocol = "http3"` before the first section header. Use
+`sudo dexgram-vpn service --check-config` and restart the service for
+the change to take effect.
 
 ### Inspect or stop the service
 

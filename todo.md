@@ -16,37 +16,30 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 | 5 | Build the first Linux GUI with Iced and identify shared components. | Planned |
 | 6 | Develop the Windows system kill switch and Iced integration. | Planned |
 | 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
-| 8 | Align commands, JSON responses and user experience across all three platforms. | Planned |
+| 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options and JSON v1. |
 
-## 0.1.5 handoff (2026-12-31)
+## 0.1.5 validation (2027-01-01)
 
-**Resume from this checkout after reboot.** A clean rebuild confirmed the
-Windows executable survived the crash. The CLI was rebuilt after the fixes
-below. For further code changes, follow the project's
-[Rust best practices](docs/rust-best-practices.md).
+The [completed work](#completed) covers all nine findings from the review
+against the project's [Rust best practices](docs/rust-best-practices.md).
 
-**Next step** — verify the [native workflow](.github/workflows/native-cli.yml)
-for the corrected sources, then test the [service](docs/native-cli.md#windows-service)
-on Windows x64. Extract the full `dexgram-vpn-windows-x86_64.zip` first.
-The local `target/x86_64-pc-windows-gnu/release/dexgram-vpn-windows.exe`
-is a standalone test build. See the [remaining checks](#remaining-release-checks).
+| Target | Latest local results |
+| --- | --- |
+| Linux | 321 workspace tests passed in debug and 321 in release with Rust 1.88.0. Both runs included the six optional engine and socket tests. |
+| Windows x64 | 82 Rust tests passed under Wine. Local API and engine fixtures covered protocol overrides, fallback and terminal input. |
+| macOS Intel and Apple Silicon | Rust checks passed and the shared Rust crates compiled for both architectures. The Linux host lacked the Apple SDK needed to link the CLI. |
 
-- **Linux** — with Rust 1.88.0, 288 workspace tests passed in debug and
-  288 in release, including six optional socket and engine tests in each run.
-  Formatting and strict Clippy passed. The optional
-  [kernel firewall test](docs/firewall.md#verify-the-target-host) compiled
-  but was not run.
-- **Windows** — 70 Rust tests passed under Wine. Service tests used a local
-  API and a simulated engine. Live SOCKS5 passed separately. Wintun routing,
-  DNS and access from a second Windows account still need a real machine.
-- **macOS** — both targets cross-compiled. The local Intel build needed
-  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`. Native utun tests are still open.
-- **Publishing** — leave Git operations to the maintainer. The proposed
-  commit command is in the ignored local file `tmp.md`. Before publishing,
-  check that all 14 new files are included, covering the nine files in
-  [service/](crates/dexgram-cli-windows/src/service/), Windows `uninstall.rs`,
-  shared `foreground/{account,uninstall}.rs`, `scripts/native-bundle.py`
-  and `tests/native-cleanup.py`.
+Formatting and strict Clippy passed for the workspace. Strict Clippy also
+passed for Windows x64 and both macOS targets. On loopback, the stock
+Linux TrustTunnel 1.3.0 client sent QUIC first and retried over TCP after
+a failed probe, including when its internal TCP attempt was denied.
+
+**Next step** — build fresh [native bundles](.github/workflows/native-cli.yml)
+with [TrustTunnel 1.3.0-dexgram.3](packaging/trusttunnel/NOTICE.txt).
+A branch push alone leaves the workflow idle. Run it manually or use a
+[new alpha or beta tag](docs/releasing.md#publish-from-a-tag) for test
+artifacts. Extract the full Windows ZIP before testing the service.
+See the [remaining release checks](#remaining-release-checks).
 
 ## 0.1.5 checklist
 
@@ -83,13 +76,35 @@ is a standalone test build. See the [remaining checks](#remaining-release-checks
 - [x] Test full removal under Wine from both Windows copies, including a
       reinstall before reboot. Exercise both macOS package layouts on
       Linux with a mock credential store and a running proxy.
+- [x] Share [`--protocol auto|http2|http3`](README.md#choose-the-vpn-protocol)
+      across Linux, macOS and Windows. In auto mode, retry a failed or
+      timed-out initial QUIC probe once over HTTP/2 on the same gateway
+      with the same credentials.
+- [x] Support a persistent `protocol` choice in personal `config.toml` files
+      on all three platforms and in the Linux system service profile.
+- [x] Require positive confirmation of forced HTTP/3 on Linux, including
+      after recovery. Clear stale transport information and show only a
+      confirmed protocol in text status. Preserve JSON v1.
+- [x] Check the Linux engine's exit status during shutdown. Stop retries
+      on a crash, unexpected signal or failed cleanup.
+- [x] Bound Windows and macOS engine I/O even when another process inherits
+      a pipe. Report incomplete messages and excess events during shutdown.
+      Check late errors before retrying a timed-out probe.
+- [x] On Linux, restore the keyring reference if directory synchronization
+      fails during logout. Preserve concurrent edits so logout can be retried.
+- [x] Report both the original failure and any Windows service cleanup
+      errors. Validate the installed bundle inventory before removing the
+      service and keep modified files.
+- [x] Limit account input to 128 bytes at the prompt and through
+      `--account-stdin`. Reject oversized lines in full and restore the
+      terminal after a cancelled prompt.
 - [x] Make `connect` start the system tunnel by default with signed Wintun
       on Windows x64 and kernel-assigned utun on macOS. Keep the local
       proxy available through `connect --socks5` and the temporary test
       through `check`. Neither proxy command requires administrator rights.
 - [x] Verify the TUN configuration offline, check the privilege and driver
       preflight, and test the tunnel-bound health request and JSON v1 state.
-- [x] Cross-compile the Rust CLIs for Windows x64 and both Mac architectures.
+- [x] Cross-compile the Windows x64 CLI and check both macOS targets.
       Test the Windows CLI under Wine. Simulate TUN startup, recovery and
       failure handling for both clients on Linux.
 - [x] Prevent the Windows service and foreground commands from taking over
@@ -107,8 +122,11 @@ is a standalone test build. See the [remaining checks](#remaining-release-checks
 
 ### Remaining release checks
 
+- [ ] On each platform, check the active protocol with UDP 443 available
+      and blocked. Pin the same server for both runs. Check `auto`,
+      `http3` and `http2` separately, then verify text status after recovery.
 - [ ] Verify the [native workflow](.github/workflows/native-cli.yml) artifacts
-      contain the matching CLI, TrustTunnel `1.3.0-dexgram.2`,
+      contain the matching CLI, TrustTunnel `1.3.0-dexgram.3`,
       `dexgram-bundle.json` and licenses. Confirm the Authenticode signature
       of `wintun.dll` is `Valid` before installing the Windows service.
 - [ ] On Windows x64, verify the hosted service and removal tests. Test
@@ -130,12 +148,22 @@ is a standalone test build. See the [remaining checks](#remaining-release-checks
       device reuse, `status --json` and cleanup after failure.
 - [ ] Rebuild the Debian package with `./scripts/build-deb` before sharing it.
       The copy in `target/dist/` predates the latest fixes.
-- [ ] Confirm the full NixOS package build before tagging a release. Only
-      the package expression has been evaluated so far.
+- [ ] Rebuild the [NixOS package](README.md#try-the-cli-from-a-local-checkout)
+      with `nix-build`. Run both [firewall VM tests](docs/firewall.md#verify-the-target-host)
+      and the isolated packet test. The latter compiled locally but still
+      needs a host with nftables.
+
+### Deferred Linux investigation
+
+- [ ] Investigate intermittent Tarsnap `Too many network failures` errors
+      with TUN active. Listing archives can fail even without a concurrent
+      backup while web traffic still works. Changing the MTU or switching
+      to HTTP/3 did not resolve it. The cause remains unknown.
 
 ## macOS build targets
 
 The workflow still builds Apple Silicon (`aarch64`) and Intel (`x86_64`).
+The December 31 local Intel build needed `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`.
 [Apple identifies Tahoe 26 as the final macOS release for Intel Macs](https://developer.apple.com/videos/play/wwdc2026/102/).
 
 - [ ] Prioritize Apple Silicon for regular builds and live tests. Decide

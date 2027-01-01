@@ -11,9 +11,12 @@ use toml::Spanned;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::private::{MAX_PROFILE, PrivateDir};
-use crate::{Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, Selection};
+use crate::{
+    Account, Client, DeviceFingerprint, DnsSettings, KillSwitch, Mode, ProtocolChoice, Selection,
+};
 
 const DEFAULT_TUN: &str = r#"mode = "tun"
+protocol = "auto"  # Use "http2" or "http3" to force a transport.
 
 [killswitch]
 enabled = true
@@ -36,6 +39,7 @@ enum Listener {
 struct Settings {
     account_id: Option<Spanned<String>>,
     mode: Listener,
+    protocol: Option<Spanned<ProtocolChoice>>,
     country: Option<Spanned<String>>,
     city: Option<Spanned<String>>,
     server: Option<Spanned<String>>,
@@ -50,6 +54,7 @@ pub struct ServiceConfig {
     pub account: Account,
     pub selection: Selection,
     pub mode: Mode,
+    pub protocol: ProtocolChoice,
     pub ipv4_only: bool,
     pub killswitch: KillSwitch,
     pub dns: DnsSettings,
@@ -156,11 +161,32 @@ impl ServiceConfig {
         activate: impl FnOnce() -> Result<()>,
         recover: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        Self::apply_connection(destination, None, check, activate, recover)
+    }
+
+    /// Apply destination and transport together under the same profile lock.
+    ///
+    /// # Errors
+    /// Reports validation, activation and rollback errors as in [Self::apply_destination].
+    pub fn apply_connection(
+        destination: &Selection,
+        protocol: Option<ProtocolChoice>,
+        check: impl FnOnce(Self) -> Result<()>,
+        activate: impl FnOnce() -> Result<()>,
+        recover: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             geteuid().is_root(),
             "Changing the service requires root privileges."
         );
-        apply_destination(Path::new(Self::PATH), destination, check, activate, recover)
+        apply_destination(
+            Path::new(Self::PATH),
+            destination,
+            protocol,
+            check,
+            activate,
+            recover,
+        )
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -204,6 +230,10 @@ impl ServiceConfig {
             dns,
             selection,
             ipv4_only: settings.ipv4_only,
+            protocol: settings
+                .protocol
+                .map(Spanned::into_inner)
+                .unwrap_or_default(),
         })
     }
 }
@@ -211,6 +241,7 @@ impl ServiceConfig {
 fn apply_destination(
     path: &Path,
     destination: &Selection,
+    protocol: Option<ProtocolChoice>,
     check: impl FnOnce(ServiceConfig) -> Result<()>,
     activate: impl FnOnce() -> Result<()>,
     recover: impl FnOnce() -> Result<()>,
@@ -224,12 +255,17 @@ fn apply_destination(
     };
     let original = read()?;
     let config = ServiceConfig::parse(&original)?;
-    let changed = !destination.is_empty() && config.selection != *destination;
+    let change_destination = !destination.is_empty() && config.selection != *destination;
+    let change_protocol = protocol.filter(|value| *value != config.protocol);
     check(config)?;
-    if !changed {
+    if !change_destination && change_protocol.is_none() {
         return activate();
     }
-    let updated = replace_destination(&original, destination)?;
+    let updated = replace_connection(
+        &original,
+        change_destination.then_some(destination),
+        change_protocol,
+    )?;
     let replace = |before: &str, after: &str, conflict: &str| {
         dir.publish_checked(name, after.as_bytes(), true, || {
             ensure!(read()?.as_str() == before, "{conflict}");
@@ -264,41 +300,62 @@ fn apply_destination(
 
 /// A new destination replaces all three filters together. Reuse TOML byte
 /// ranges to preserve credentials, comments, DNS and firewall settings.
-fn replace_destination(original: &str, destination: &Selection) -> Result<Zeroizing<String>> {
+fn replace_connection(
+    original: &str,
+    destination: Option<&Selection>,
+    protocol: Option<ProtocolChoice>,
+) -> Result<Zeroizing<String>> {
     let mut fields = Settings::decode(original)?;
     if let Some(old) = &mut fields.account_id {
         old.get_mut().zeroize();
     }
     let mut text = Zeroizing::new(original.to_owned());
-    let mut ranges: Vec<_> = [fields.country, fields.city, fields.server]
-        .into_iter()
-        .flatten()
-        .map(|field| field.span())
-        .collect();
-    ranges.sort_by_key(|range| Reverse(range.start));
-    for range in ranges {
-        // TOML keys occupy one line. The value may be a multiline string.
-        let start = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
-        let line_end = text[range.end..]
-            .find('\n')
-            .map_or(text.len(), |n| range.end + n + 1);
-        let end = if text[range.end..line_end].trim().is_empty() {
-            line_end
+    let mut edits = Vec::new();
+    if let Some(protocol) = protocol {
+        let value = format!("\"{}\"", protocol.name());
+        if let Some(old) = fields.protocol {
+            edits.push((old.span(), value));
         } else {
-            range.end
-        };
-        text.replace_range(start..end, "");
+            edits.push((0..0, format!("protocol = {value}\n")));
+        }
     }
-    let filters = toml::to_string(destination)
-        .map_err(|_| anyhow::anyhow!("Cannot save the requested destination."))?;
-    text.insert_str(0, &filters);
+    if let Some(destination) = destination {
+        for range in [fields.country, fields.city, fields.server]
+            .into_iter()
+            .flatten()
+            .map(|field| field.span())
+        {
+            // TOML keys occupy one line. The value may be a multiline string.
+            let start = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
+            let line_end = text[range.end..]
+                .find('\n')
+                .map_or(text.len(), |n| range.end + n + 1);
+            let end = if text[range.end..line_end].trim().is_empty() {
+                line_end
+            } else {
+                range.end
+            };
+            edits.push((start..end, String::new()));
+        }
+        let filters = toml::to_string(destination)
+            .map_err(|_| anyhow::anyhow!("Cannot save the requested destination."))?;
+        edits.push((0..0, filters));
+    }
+    // Remove existing keys before inserting at offset zero, even when the
+    // first key in the file is a filter.
+    edits.sort_by_key(|(range, _)| Reverse((range.start, range.end)));
+    for (range, value) in edits {
+        text.replace_range(range, &value);
+    }
     ensure!(
         text.len() as u64 <= MAX_PROFILE,
         "Service profile too large."
     );
+    let saved = ServiceConfig::parse(&text)?;
     ensure!(
-        ServiceConfig::parse(&text)?.selection == *destination,
-        "Cannot verify the requested destination."
+        destination.is_none_or(|value| saved.selection == *value)
+            && protocol.is_none_or(|value| saved.protocol == value),
+        "Cannot verify the requested connection settings."
     );
     Ok(text)
 }
@@ -417,6 +474,86 @@ mod tests {
     }
 
     #[test]
+    fn protocol_and_destination_can_be_added_at_the_first_filter_offset() -> Result<()> {
+        let original = format!("country = 'FR'\naccount_id = '{ACCOUNT}'\nmode = 'socks'\n");
+        let text =
+            replace_connection(&original, Some(&country("AT")), Some(ProtocolChoice::Http3))?;
+        let config = ServiceConfig::parse(&text)?;
+        assert!(config.selection == country("AT"));
+        assert_eq!(config.protocol, ProtocolChoice::Http3);
+        let commented = format!("protocol = 'http3' # keep\n{original}");
+        let updated = replace_connection(&commented, None, Some(ProtocolChoice::Http2))?;
+        assert_eq!(*updated, format!("protocol = \"http2\" # keep\n{original}"));
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_changes_preserve_filters_and_roll_back_with_the_destination() -> Result<()> {
+        let etc = StateDir::new();
+        let path = etc.base().join("config.toml");
+        let original = format!(
+            "account_id = '{ACCOUNT}'\nmode = 'tun'\ncountry = 'FR' # keep\n[killswitch]\nlockdown = true\n"
+        );
+        let dir = PrivateDir::open_path(etc.base(), false)?.unwrap();
+        dir.publish("config.toml", original.as_bytes(), false)?;
+        assert_eq!(ServiceConfig::load(&path)?.protocol, ProtocolChoice::Auto);
+        assert!(ServiceConfig::parse(&format!("protocol = 'invalid'\n{original}")).is_err());
+        apply_destination(
+            &path,
+            &Selection::default(),
+            Some(ProtocolChoice::Http3),
+            |_| Ok(()),
+            || Ok(()),
+            || panic!("unexpected rollback"),
+        )?;
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.ends_with(&original));
+        let active = ServiceConfig::load(&path)?;
+        assert_eq!(active.protocol, ProtocolChoice::Http3);
+        assert!(active.selection == country("FR"));
+        let error = apply_destination(
+            &path,
+            &country("AT"),
+            Some(ProtocolChoice::Http2),
+            |_| Ok(()),
+            || {
+                let changed = ServiceConfig::load(&path)?;
+                assert_eq!(changed.protocol, ProtocolChoice::Http2);
+                assert!(changed.selection == country("AT"));
+                anyhow::bail!("simulated startup failure")
+            },
+            || {
+                assert_eq!(fs::read_to_string(&path)?, saved);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("simulated startup failure"));
+        assert_eq!(fs::read_to_string(&path)?, saved);
+        apply_destination(
+            &path,
+            &country("AT"),
+            None,
+            |_| Ok(()),
+            || Ok(()),
+            || panic!("unexpected rollback"),
+        )?;
+        assert_eq!(ServiceConfig::load(&path)?.protocol, ProtocolChoice::Http3);
+        apply_destination(
+            &path,
+            &Selection::default(),
+            Some(ProtocolChoice::Auto),
+            |_| Ok(()),
+            || Ok(()),
+            || panic!("unexpected rollback"),
+        )?;
+        let restored = ServiceConfig::load(&path)?;
+        assert_eq!(restored.protocol, ProtocolChoice::Auto);
+        assert!(restored.selection == country("AT"));
+        Ok(())
+    }
+
+    #[test]
     fn switching_replaces_old_location_filters_and_preserves_every_other_setting() {
         let etc = StateDir::new();
         let path = etc.base().join("config.toml");
@@ -439,6 +576,7 @@ mod tests {
             apply_destination(
                 &path,
                 &selection,
+                None,
                 |current| {
                     assert_eq!(current.account.0.expose_number(), ACCOUNT);
                     Ok(())
@@ -463,6 +601,7 @@ mod tests {
         apply_destination(
             &path,
             &Selection::default(),
+            None,
             |_| Ok(()),
             || Ok(()),
             || unreachable!(),
@@ -488,6 +627,7 @@ mod tests {
             apply_destination(
                 &path,
                 &invalid,
+                None,
                 |_| unreachable!(),
                 || unreachable!(),
                 || unreachable!()
@@ -498,6 +638,7 @@ mod tests {
             apply_destination(
                 &path,
                 &country("ZZ"),
+                None,
                 |_| anyhow::bail!("no matching servers"),
                 || unreachable!(),
                 || unreachable!()
@@ -509,6 +650,7 @@ mod tests {
         let error = apply_destination(
             &path,
             &country("AT"),
+            None,
             |_| Ok(()),
             || {
                 assert!(ServiceConfig::load(&path)?.selection == country("AT"));
@@ -528,6 +670,7 @@ mod tests {
         let error = apply_destination(
             &path,
             &country("AT"),
+            None,
             |_| Ok(()),
             || anyhow::bail!("failure starting the new unit"),
             || anyhow::bail!("failure restarting the old unit"),
@@ -555,6 +698,7 @@ mod tests {
             apply_destination(
                 &path,
                 &country("AT"),
+                None,
                 |_| Ok(()),
                 || {
                     fs::write(&path, "# manual edit\n")?;
@@ -623,6 +767,7 @@ mod tests {
         let config = ServiceConfig::load(&path).unwrap();
         assert_eq!(config.account.0.expose_number(), ACCOUNT);
         assert!(config.mode == Mode::Tun && config.selection.country.is_none());
+        assert_eq!(config.protocol, ProtocolChoice::Auto);
         assert!(config.killswitch.enabled && !config.killswitch.lockdown);
         assert!(config.dns.upstreams.is_empty());
         assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);

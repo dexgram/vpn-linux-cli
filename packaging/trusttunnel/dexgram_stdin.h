@@ -29,7 +29,7 @@ inline bool read_config(std::string &config, bool tun) {
         return false;
     }
 #endif
-    report(tun ? "DGTT/1 TUN" : "DGTT/1");
+    report(tun ? "DGTT/2 TUN" : "DGTT/2");
     uint8_t header[4];
     if (std::fread(header, 1, sizeof(header), stdin) != sizeof(header)) {
         return false;
@@ -70,6 +70,11 @@ inline bool tun_schema(const toml::table &root) {
 }
 
 inline bool valid_config(const ag::TrustTunnelConfig &config, bool tun) {
+    // The supervisor owns fallback. Reject upstream auto (parallel probes).
+    if (config.location.upstream_protocol != ag::VPN_UP_HTTP2
+            && config.location.upstream_protocol != ag::VPN_UP_HTTP3) {
+        return false;
+    }
     if (config.location.skip_verification || !config.log_file_path.empty() || config.ssl_session_storage_path) {
         return false;
     }
@@ -80,7 +85,7 @@ inline bool valid_config(const ag::TrustTunnelConfig &config, bool tun) {
     const auto *listener = std::get_if<ag::TrustTunnelConfig::TunListener>(&config.listener);
     if (!listener || listener->use_existing || listener->netns || !listener->bound_if.empty()
             || !listener->change_system_dns || !config.killswitch_enabled || !config.exclusions.empty()
-            || config.mode != ag::VPN_MODE_GENERAL || config.location.upstream_protocol != ag::VPN_UP_HTTP2
+            || config.mode != ag::VPN_MODE_GENERAL
             || config.location.dns_upstreams || !config.legacy_dns_upstreams.empty()) {
         return false;
     }

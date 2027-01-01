@@ -28,6 +28,20 @@ catalog output, status model and TrustTunnel TOML schema. Its optional
 `foreground` feature is used by the two new clients. Linux keeps its own
 supervisor, storage, service, network and control code.
 
+All three clients share the [transport choice](../crates/dexgram-cli-support/src/trusttunnel.rs).
+Automatic selection starts with HTTP/3 and permits one HTTP/2 retry on the
+same gateway after a failed initial probe or a probe timeout. A forced
+transport disables this retry. Both attempts use the same VPN credentials
+and verify the server certificate. The private status includes the active
+transport for human-readable output. Public JSON v1 omits it.
+
+Personal connections resolve the command-line option first, then the
+`protocol` key of the user's `config.toml`, then automatic selection.
+On Linux the unprivileged helper reads the caller's profile under sudo.
+A preferences-only profile works without a saved account. On Windows and
+macOS the private file accepts only the transport preference. The Windows
+service receives the validated choice with the destination.
+
 ### Linux client
 
 | Responsibility | [`dexgram-core`](../crates/dexgram-core/src) | [`dexgram-cli`](../crates/dexgram-cli/src) on Linux |
@@ -131,7 +145,9 @@ Local `logout` deletes just the current origin's credential.
 The [engine patch](../packaging/trusttunnel/dexgram-stdin.patch) adds
 a length-prefixed TOML input and state events to TrustTunnel Client 1.3.0.
 The core closes its login session before the supervisor sends credentials.
-Both listeners use the upstream HTTP/2 transport and certificate validation.
+The managed engine accepts only a concrete HTTP/3 or HTTP/2 transport.
+It reports a failed initial QUIC probe to the supervisor. The supervisor
+waits for shutdown and cleanup before starting the HTTP/2 attempt.
 
 - `check` and `connect --socks5` reserve a loopback port. A fresh, anonymous
   `/health` request uses SOCKS5 with remote name resolution. Only a failed
@@ -151,8 +167,8 @@ Both listeners use the upstream HTTP/2 transport and certificate validation.
   listener setup. The CLI waits for both events and then binds an anonymous
   HTTPS health request to the tunnel IPv4 address, also binding the interface
   by name on macOS. A recovery requires a fresh check. Setup and verification
-  errors stop the session. TUN has no automatic fallback or persistent
-  system kill switch.
+  errors stop the session. TUN keeps the same server across transport
+  attempts and has no persistent system kill switch.
 
 Closing stdin requests normal shutdown. The supervisor waits for the
 engine to release the network resources before clearing the session. It
@@ -181,7 +197,7 @@ and verifies that both ends of this connection belong to its own process.
 The client disables impersonation and checks the pipe server's process ID
 against the running service before sending a request. The channel accepts
 bounded messages for status, disconnect and connect. A connect request
-supplies validated selection fields, the IPv4 preference and a separate
+supplies validated selection fields, the IPv4 and transport preferences and a separate
 16-digit account message. No caller path, API origin, TOML or executable
 is accepted. The service uses the built-in HTTPS transport and requests the
 personal installation ID only after matching the catalog.

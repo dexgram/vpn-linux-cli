@@ -217,3 +217,31 @@
      int disconnect();
  
      void notify_network_change(VpnNetworkState state);
+--- a/net/src/ping.cpp
++++ b/net/src/ping.cpp
+@@ -516,8 +516,9 @@
+         add_endpoint(self, list, endpoint, bound_if, relay, /*use_quic=*/false, /*no_quic_fallback=*/false);
+         add_endpoint(self, list, endpoint, bound_if, relay, /*use_quic=*/true, /*no_quic_fallback=*/true);
+     } else {
++        // DexGram retries in the supervisor only when the user chose auto.
+         add_endpoint(self, list, endpoint, bound_if, relay, /*use_quic=*/protocol == VPN_UP_HTTP3,
+-                /*no_quic_fallback=*/false);
++                /*no_quic_fallback=*/protocol == VPN_UP_HTTP3);
+     }
+ }
+ 
+--- a/core/src/vpn_fsm.cpp
++++ b/core/src/vpn_fsm.cpp
+@@ -183,7 +183,11 @@
+     vpn->client.quic_connector.reset();
+     bool failure_induces_location_unavailable = std::exchange(vpn->ping_failure_induces_location_unavailable, false);
+     if (result->ping_ms < 0) {
+-        VpnError error = failure_induces_location_unavailable
++        // Report a failed initial QUIC probe to DexGram before the retry loop
++        // replaces the cause with a generic connection failure. Keep recovery unchanged.
++        const bool initial_quic = !vpn->connected_once
++                && vpn->upstream_config->main_protocol == VPN_UP_HTTP3;
++        VpnError error = (failure_induces_location_unavailable || initial_quic)
+                 ? VpnError{VPN_EC_LOCATION_UNAVAILABLE, "None of the endpoints were pinged successfully"}
+                 : VpnError{VPN_EC_ERROR, "Failed to ping location"};
+         log_vpn(vpn, warn, "{}", error.text);

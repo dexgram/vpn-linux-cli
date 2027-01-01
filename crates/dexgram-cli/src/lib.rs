@@ -22,11 +22,12 @@ use dexgram_core::{Session, Transport};
 pub use api::Backend as Client;
 pub use config::Mode;
 pub use device::DeviceFingerprint;
+pub use dexgram_cli_support::trusttunnel::{Protocol, ProtocolChoice};
 pub use dexgram_core::{AccountRejected, Catalog, Selection, Server};
 pub use dns::{DnsSettings, system_dns_is_lan_only};
 pub use firewall::KillSwitch;
 pub use helper::run_helper;
-pub use profile::Storage;
+pub use profile::{PersonalProfile, Storage};
 pub use service::ServiceConfig;
 pub use tunnel::Prepared;
 
@@ -35,6 +36,10 @@ pub enum Event<'a> {
     Catalog(Catalog),
     Connecting(&'a Server),
     Retrying(&'a str),
+    /// A retry is about to start, before the engine selects an endpoint.
+    Trying(Protocol),
+    /// The transport selected by the engine for this verified connection.
+    Transport(Protocol),
     Gateway {
         ipv6: bool,
         result: &'static str,
@@ -199,9 +204,6 @@ impl Client {
             drop(backend);
             check_stop(stop)?;
             notify(Event::Catalog(catalog));
-            if let Some(guard) = guard.as_deref_mut() {
-                guard.connecting(access.server().sockets(prepared.ipv4_only).collect())?;
-            }
             prepared.run(access, stop, |port| self.check_proxy(port), notify, guard)
         })
     }

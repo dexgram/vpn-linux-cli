@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use dexgram_cli_support::foreground::uninstall::{self, Bundle};
 use dexgram_cli_support::output;
+use dexgram_cli_support::with_cleanup;
 use windows_service::service::{
     Service, ServiceAccess, ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceStartType,
     ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use super::{NAME, bundle, pipe, rollback};
+use super::{NAME, bundle, pipe};
 use crate::{HOST, Management};
 
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
@@ -153,8 +154,8 @@ fn install() -> Result<()> {
     let service = match manager.create_service(&info, rights) {
         Ok(service) => service,
         Err(error) => {
-            return rollback(
-                anyhow::Error::new(error).context("Cannot register the Windows service."),
+            return with_cleanup(
+                Err(error).context("Cannot register the Windows service."),
                 bundle::remove(&dir),
             );
         }
@@ -166,7 +167,7 @@ fn install() -> Result<()> {
             drop(service);
             bundle::remove(&dir)
         })();
-        return rollback(error, cleanup);
+        return with_cleanup(Err(error), cleanup);
     }
     output(format_args!(
         "DexGram VPN service installed in {} and running. Use 'dexgram-vpn connect FR' in a regular PowerShell as the same user.",
@@ -189,6 +190,18 @@ fn uninstall(service: Service, removal: Removal) -> Result<()> {
         !running_copy || removal == Removal::Full,
         "Run 'service uninstall' from the extracted bundle so Windows can remove the installed executable."
     );
+    // Validate the installed inventory before stopping the service, removing
+    // credentials or unregistering anything. A missing directory needs no cleanup.
+    let files = if dir.try_exists()? {
+        Some(Bundle::load(&dir).with_context(|| {
+            format!(
+                "Service still installed. Restore the bundle inventory in {} and retry.",
+                dir.display()
+            )
+        })?)
+    } else {
+        None
+    };
     if removal == Removal::ServiceOnly {
         ensure!(
             HOST.foreground_status()?.is_disconnected(),
@@ -201,21 +214,25 @@ fn uninstall(service: Service, removal: Removal) -> Result<()> {
         // Wait for it before removing its engine or deleting the service.
         uninstall::personal(&HOST)?;
     }
+    if let Some(files) = &files {
+        // Shutdown and credential prompts can take time.
+        files
+            .check_inventory()
+            .context("Service still registered. Check the installed files and retry.")?;
+    }
     service
         .delete()
         .context("Cannot remove the Windows service.")?;
     drop(service);
     // When launched from Program Files the full uninstaller owns this same
     // bundle and must remove the running executable last.
-    if !running_copy && dir.try_exists()? {
-        Bundle::load(&dir)
-            .and_then(|files| files.remove(bundle::remove_executable))
-            .with_context(|| {
-                format!(
-                    "Service unregistered. Some files remain in {}.",
-                    dir.display()
-                )
-            })?;
+    if !running_copy && let Some(files) = files {
+        files.remove(bundle::remove_executable).with_context(|| {
+            format!(
+                "Service unregistered. Some files remain in {}.",
+                dir.display()
+            )
+        })?;
     }
     Ok(())
 }

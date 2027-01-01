@@ -11,11 +11,46 @@ use dexgram_core::DeviceFingerprint;
 use fs2::FileExt;
 
 use crate::status::{MAX_REPLY_BYTES, Status};
+use crate::trusttunnel::ProtocolChoice;
 
 const INSTANCE: &str = "session.lock";
 const SNAPSHOT: &str = "status.json";
 const DEVICE: &str = "device-id";
 const LOGINS: &str = "accounts.lock";
+const CONFIG: &str = "config.toml";
+const MAX_CONFIG_BYTES: u64 = 8192;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preferences {
+    #[serde(default)]
+    protocol: ProtocolChoice,
+}
+
+// Only the personal CLI reads this file. The Windows service receives a
+// validated choice, never the path or contents of the user's profile.
+pub(super) fn protocol(dir: &Path, requested: Option<ProtocolChoice>) -> Result<ProtocolChoice> {
+    if let Some(choice) = requested {
+        return Ok(choice);
+    }
+    let path = dir.join(CONFIG);
+    if !inspect(dir, true)? || !inspect(&path, false)? {
+        return Ok(ProtocolChoice::default());
+    }
+    let mut text = String::new();
+    open(&path, false)?
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .context("Cannot read config.toml.")?;
+    ensure!(
+        text.len() as u64 <= MAX_CONFIG_BYTES,
+        "Oversized config.toml."
+    );
+    let settings: Preferences = toml::from_str(&text).map_err(|_| {
+        anyhow::anyhow!("Invalid config.toml. Set protocol to auto, http2 or http3.")
+    })?;
+    Ok(settings.protocol)
+}
 
 fn check_entry(meta: &fs::Metadata, directory: bool) -> Result<()> {
     ensure!(
@@ -348,6 +383,47 @@ impl SessionLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_uses_the_flag_then_the_private_file_then_auto() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        assert_eq!(protocol(&dir, None)?, ProtocolChoice::Auto);
+        assert!(!dir.exists());
+        prepare_dir(&dir)?;
+        let path = dir.join(CONFIG);
+        drop(open(&path, true)?);
+        for choice in [
+            ProtocolChoice::Auto,
+            ProtocolChoice::Http2,
+            ProtocolChoice::Http3,
+        ] {
+            let text = format!("protocol = \"{}\"\n", choice.name());
+            fs::write(&path, &text)?;
+            assert_eq!(protocol(&dir, None)?, choice);
+            assert_eq!(
+                protocol(&dir, Some(ProtocolChoice::Auto))?,
+                ProtocolChoice::Auto
+            );
+            assert_eq!(fs::read_to_string(&path)?, text);
+        }
+        for invalid in [
+            "protocol = 'private'",
+            "protocol = 'http3'\nprotocol = 'http2'",
+            "protocol = 'http2'\naccount_id = 'private'",
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(
+                !protocol(&dir, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("private")
+            );
+        }
+        fs::write(&path, " ".repeat(8193))?;
+        assert!(protocol(&dir, None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn uninstall_waits_for_the_owner_and_keeps_unrelated_files() -> Result<()> {
