@@ -26,6 +26,11 @@ workspace.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
   cargoBuildFlags = [ "-p" "dexgram-cli" ] ++ lib.optionals withGui [ "-p" "dexgram-gui" ];
   cargoTestFlags = [ "--workspace" ] ++ lib.optionals (!withGui) [ "--exclude" "dexgram-gui" ];
+  preCheck = ''
+    echo "DexGram VPN — Running cross-platform compatibility tests on Linux."
+    echo "Cargo compiles the Windows and macOS clients to test their Linux-compatible code."
+    echo "Only Linux binaries will be installed."
+  '';
   # Resolve privileged tools without consulting the calling user's PATH.
   DEXGRAM_TRUSTTUNNEL = "${client}/bin/trusttunnel_client";
   DEXGRAM_SECRET_TOOL = lib.optionalString withKeyring "${pkgs.libsecret}/bin/secret-tool";
