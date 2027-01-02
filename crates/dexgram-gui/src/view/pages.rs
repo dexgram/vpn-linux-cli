@@ -238,7 +238,8 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
     let (state, storage) = match &app.profile {
         None => (t.checking, t.reading),
         Some(Profile::Missing { .. }) => (t.no_account, t.add_hint),
-        Some(Profile::Unavailable) => (t.profile_unavailable, t.permissions),
+        Some(Profile::Unavailable { cause: None }) => (t.profile_unavailable, t.permissions),
+        Some(Profile::Unavailable { cause: Some(_) }) => (t.profile_unavailable, t.unknown),
         Some(Profile::Configured { storage, .. }) => (
             t.configured,
             match (app.scope, storage) {
@@ -300,7 +301,9 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
         body = body.push(notice(t.updating, colors.muted));
     } else if app.status(app.scope).active() {
         body = body.push(notice(t.disconnect_hint, colors.muted));
-    } else if app.scope == Scope::System && matches!(app.profile, Some(Profile::Unavailable)) {
+    } else if app.scope == Scope::System
+        && matches!(app.profile, Some(Profile::Unavailable { cause: None }))
+    {
         body = body.push(notice(t.group_hint, colors.warning));
     }
     body.into()
@@ -321,7 +324,7 @@ pub(super) fn protocols(
     let preference = if app.page == Page::Connection {
         app.current_preference()
     } else {
-        app.protocol.or_else(|| app.profile.as_ref()?.protocol())
+        app.next_preference()
     };
     let protocol = |value: Protocol| {
         choice(
@@ -386,7 +389,7 @@ pub fn settings(app: &App, colors: Palette) -> Content<'static> {
         label(t.appearance),
         themes,
         label(t.next_protocol),
-        protocols(app, colors, Ui::Protocol),
+        protocols(app, colors, Ui::NextProtocol),
         text(hint).size(13).color(colors.muted)
     ]
     .spacing(8);

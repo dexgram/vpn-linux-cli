@@ -217,7 +217,7 @@ fn events(icon: Icon, connected: Icon) -> impl Stream<Item = Event> {
             Language::English,
             Scope::System,
             Control::Wait,
-            &Status::Unavailable,
+            &Status::UNKNOWN,
         );
         let (updates, mut changes) = watch::channel(info);
         let item = Item {
@@ -364,7 +364,7 @@ mod tests {
             Language::French,
             Scope::System,
             Control::Wait,
-            &Status::Unavailable,
+            &Status::UNKNOWN,
         ));
         let _registered = panel.handle(Event::Ready(tx));
         let _close = panel.handle(Event::Close(initial));
@@ -409,7 +409,7 @@ mod tests {
             Language::French,
             Scope::Personal,
             Control::Refresh,
-            &Status::Unavailable,
+            &Status::UNKNOWN,
         );
         assert_eq!(item.icon_pixmap()[0].data, item.icon.data);
     }

@@ -96,7 +96,16 @@ fn decode_catalog(response: Option<&str>) -> Result<ServiceCatalog> {
 /// account lookup, engine path, proxy port, firewall and DNS settings.
 pub fn switch(selection: &Selection, tun: bool) -> Result<Option<String>> {
     if selection.is_empty() {
-        return status();
+        if !tun {
+            return status();
+        }
+        // Only an absent listener permits starting a new foreground tunnel.
+        let Some(reply) = exchange(JSON_STATUS, &[])? else {
+            return Ok(None);
+        };
+        let current = decode_status(Some(&reply))?;
+        current.require_connection(tun)?;
+        return Ok(Some(current.render()));
     }
     selection.validate()?;
     let payload = serde_json::to_vec(selection)?;
@@ -834,6 +843,10 @@ mod tests {
             json!({"version":1,"state":"connected","server":server,
             "connection":{"mode":"socks5","port":1080}})
         );
+        let current = Selection::default();
+        assert_eq!(switch(&current, false).unwrap(), status().unwrap());
+        let mismatch = switch(&current, true).unwrap_err();
+        assert!(mismatch.to_string().contains("SOCKS proxy"));
         let destination = Selection {
             country: Some("AT".into()),
             ..Default::default()
@@ -847,6 +860,9 @@ mod tests {
             query(),
             json!({"version":1,"state":"recovering","server":server})
         );
+        assert!(switch(&current, true).is_err());
+        control.update(&Event::Connected(Mode::Tun));
+        assert_eq!(switch(&current, true).unwrap(), status().unwrap());
         assert!(!stop.load(Ordering::Relaxed));
         assert_eq!(
             disconnect().unwrap().as_deref(),
@@ -871,6 +887,7 @@ mod tests {
         drop(socket);
         assert_eq!(status().unwrap(), None);
         assert_eq!(query(), json!({"version":1,"state":"disconnected"}));
+        assert_eq!(switch(&current, true).unwrap(), None);
         let _service = Control::start(
             SessionShutdown::default(),
             Arc::default(),

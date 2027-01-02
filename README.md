@@ -680,7 +680,9 @@ is allowed by default. A clean disconnect restores direct access unless
 never install firewall rules.
 
 To run TUN in the foreground with a personal account, stop the system
-service first. Use a local console. Add `--block-lan` to restrict LAN access.
+service first. Stop any foreground SOCKS5 proxy running as root before
+requesting `--tun`, even when you omit the destination.
+Use a local console. Add `--block-lan` to restrict LAN access.
 
 ```sh
 sudo dexgram-vpn firewall check &&

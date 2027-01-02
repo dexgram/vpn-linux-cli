@@ -27,7 +27,7 @@ pub fn window(app: &App, _: iced::window::Id) -> Element<'_, Message> {
         .width(Fill)
         .max_width(500)
         .padding([11, 17]);
-    if let Some(error) = app.failure {
+    if let Some(error) = app.problem() {
         content = content.push(problem(error, colors, app.language.text()));
     }
     let rail = scrollable::Scrollbar::new()

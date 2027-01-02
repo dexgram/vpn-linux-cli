@@ -184,6 +184,11 @@ starts the service with that profile. If it is already running, the command
 shows its status. Use `sudo dexgram-vpn connect --system` to get an error
 if the system profile is missing. This avoids falling back to a personal login.
 
+After systemd completes the job, `connect` asks the running VPN to confirm
+the connection. If that check fails, the command returns an error and
+leaves the completed job in place. Run `sudo dexgram-vpn status` before
+retrying.
+
 ```sh
 sudo dexgram-vpn list AT
 sudo dexgram-vpn connect AT

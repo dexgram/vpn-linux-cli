@@ -14,6 +14,7 @@ use dexgram_core::Selection;
 use dexgram_vpn::{Client, Mode, ProtocolChoice, ServiceConfig};
 
 use crate::control::ServiceCatalog;
+use crate::status::Status;
 
 const UNIT: &str = "dexgram-vpn.service";
 // Only the three requested state properties or a job acknowledgement.
@@ -174,13 +175,18 @@ pub fn connect(destination: &Selection, tun: bool, protocol: Option<ProtocolChoi
             run(program, &[action]).map(drop)
         },
     )?;
-    match crate::control::status() {
-        Ok(Some(status)) => crate::cli::output(status)?,
-        Ok(None) | Err(_) => crate::cli::diagnostic(
-            "systemctl completed, but the VPN status is unavailable. Check 'sudo dexgram-vpn status'.",
-        ),
-    }
-    Ok(())
+    // The job has committed. A failed status query must not roll it back.
+    report_connection(crate::control::structured_status(), tun)
+}
+
+fn report_connection(status: Result<Status>, tun: bool) -> Result<()> {
+    let status = status.context(
+        "systemctl completed, but the VPN status query failed. Check 'sudo dexgram-vpn status'.",
+    )?;
+    status.require_connection(tun).context(
+        "systemctl completed without a confirmed connection. Check 'sudo dexgram-vpn status'.",
+    )?;
+    crate::cli::output(status.render())
 }
 
 /// The service unit excludes configuration errors (EX_CONFIG) from restarts.
@@ -227,6 +233,25 @@ fn notify(socket: &OsStr) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completed_job_does_not_hide_a_missing_session_or_a_failed_query() {
+        let failure = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let error = report_connection(Err(failure.into()), true).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        for status in [
+            Status::disconnected(),
+            Status::default(),
+            Status::stopping(),
+            Status::unavailable(),
+            Status::legacy(),
+        ] {
+            assert!(report_connection(Ok(status), false).is_err());
+        }
+    }
 
     #[test]
     fn a_switch_is_checked_locally_even_when_the_api_is_unreachable() {

@@ -134,10 +134,23 @@ pub enum Status {
         server: Location,
     },
     Stopping,
-    Unavailable,
+    Unavailable {
+        // Only the local CLI adapter may attach a process failure.
+        #[serde(skip)]
+        cause: Option<Failure>,
+    },
 }
 
 impl Status {
+    pub const UNKNOWN: Self = Self::Unavailable { cause: None };
+
+    pub const fn failure(&self) -> Option<Failure> {
+        match self {
+            Self::Unavailable { cause } => *cause,
+            _ => None,
+        }
+    }
+
     pub fn label(&self, t: &crate::language::Text) -> &'static str {
         match self {
             Self::Connected { .. } => t.connected,
@@ -146,7 +159,7 @@ impl Status {
             Self::Recovering { .. } => t.recovering,
             Self::Stopping => t.disconnecting,
             Self::Disconnected => t.disconnected,
-            Self::Unavailable => t.unknown_status,
+            Self::Unavailable { .. } => t.unknown_status,
         }
     }
 
@@ -156,20 +169,21 @@ impl Status {
             | Self::Verifying { server, .. }
             | Self::Recovering { server } => Some(server),
             Self::Connecting { server } => server.as_ref(),
-            Self::Disconnected | Self::Stopping | Self::Unavailable => None,
+            Self::Disconnected | Self::Stopping | Self::Unavailable { .. } => None,
         }
     }
 
     pub fn active(&self) -> bool {
-        !matches!(self, Self::Disconnected | Self::Unavailable)
+        !matches!(self, Self::Disconnected | Self::Unavailable { .. })
     }
 
     pub fn decode(success: bool, output: &[u8]) -> Self {
         if !success {
-            return Self::Unavailable;
+            return Self::UNKNOWN;
         }
-        let Ok(status) = document::<Self>(2, output) else {
-            return Self::Unavailable;
+        let status = match document::<Self>(2, output) {
+            Ok(status) => status,
+            Err(error) => return Self::Unavailable { cause: Some(error) },
         };
         if !status.valid_shape(output)
             || status.location().is_some_and(|location| !location.valid())
@@ -188,7 +202,9 @@ impl Status {
                 }
             )
         {
-            return Self::Unavailable;
+            return Self::Unavailable {
+                cause: Some(Failure::InvalidResponse),
+            };
         }
         status
     }
@@ -251,7 +267,10 @@ pub enum Profile {
     Missing {
         protocol_preference: Option<Protocol>,
     },
-    Unavailable,
+    Unavailable {
+        #[serde(skip)]
+        cause: Option<Failure>,
+    },
 }
 
 impl Profile {
@@ -264,7 +283,7 @@ impl Profile {
             Self::Missing {
                 protocol_preference,
             } => *protocol_preference,
-            Self::Unavailable => None,
+            Self::Unavailable { .. } => None,
         }
     }
 
@@ -275,11 +294,14 @@ impl Profile {
             #[serde(flatten)]
             profile: Profile,
         }
+        let invalid = Self::Unavailable {
+            cause: Some(Failure::InvalidResponse),
+        };
         let Ok(data) = document::<Scoped>(1, output) else {
-            return Self::Unavailable;
+            return invalid;
         };
         match (scope, data.profile) {
-            (expected, _) if expected != data.scope => Self::Unavailable,
+            (expected, _) if expected != data.scope => invalid,
             (
                 Scope::System,
                 Self::Configured { mode: None, .. }
@@ -288,7 +310,7 @@ impl Profile {
                     ..
                 },
             )
-            | (Scope::Personal, Self::Configured { mode: Some(_), .. }) => Self::Unavailable,
+            | (Scope::Personal, Self::Configured { mode: Some(_), .. }) => invalid,
             (_, profile) => profile,
         }
     }
@@ -398,7 +420,10 @@ mod tests {
     fn only_a_complete_successful_snapshot_can_report_disconnected() {
         let valid = b"{\"version\":2,\"state\":\"disconnected\",\"future\":true}\n";
         assert!(matches!(Status::decode(true, valid), Status::Disconnected));
-        assert!(matches!(Status::decode(false, valid), Status::Unavailable));
+        assert!(matches!(
+            Status::decode(false, valid),
+            Status::Unavailable { .. }
+        ));
         for invalid in [
             &valid[..valid.len() - 1],
             b"{\"version\":3,\"state\":\"disconnected\"}\n",
@@ -410,7 +435,12 @@ mod tests {
             b"{\"version\":2,\"state\":\"disconnected\"}{}\n",
             b"Disconnected.\n",
         ] {
-            assert!(matches!(Status::decode(true, invalid), Status::Unavailable));
+            assert!(matches!(
+                Status::decode(true, invalid),
+                Status::Unavailable {
+                    cause: Some(Failure::InvalidResponse)
+                }
+            ));
         }
     }
 
@@ -429,7 +459,7 @@ mod tests {
         ] {
             assert!(matches!(
                 decode(&status.replace(from, to)),
-                Status::Unavailable
+                Status::Unavailable { .. }
             ));
         }
         for (from, to) in [
@@ -442,7 +472,10 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(decode(&status.replace(from, to)), Status::Unavailable),
+                matches!(
+                    decode(&status.replace(from, to)),
+                    Status::Unavailable { .. }
+                ),
                 "{from}"
             );
         }
@@ -453,7 +486,9 @@ mod tests {
         let data = b"{\"version\":1,\"scope\":\"personal\",\"account\":\"missing\",\"protocolPreference\":\"http2\"}\n";
         assert!(matches!(
             Profile::decode(Scope::System, data),
-            Profile::Unavailable
+            Profile::Unavailable {
+                cause: Some(Failure::InvalidResponse)
+            }
         ));
         assert!(Profile::decode(Scope::Personal, data).protocol() == Some(Protocol::Http2));
     }

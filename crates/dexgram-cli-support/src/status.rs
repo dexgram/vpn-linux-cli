@@ -214,6 +214,24 @@ impl Status {
         matches!(self.state, State::Connected { .. })
     }
 
+    /// Check whether this snapshot confirms the requested connection.
+    ///
+    /// # Errors
+    /// Rejects unavailable or unconfirmed sessions and a proxy when TUN is required.
+    pub fn require_connection(&self, require_tun: bool) -> Result<()> {
+        self.outcome()?;
+        let State::Connected { connection, .. } = &self.state else {
+            bail!("VPN connection unconfirmed. {}", self.render());
+        };
+        match connection {
+            Connection::Tun { .. } => Ok(()),
+            Connection::Socks5 { .. } if !require_tun => Ok(()),
+            Connection::Socks5 { .. } => {
+                bail!("The active connection is a SOCKS proxy. Disconnect it before starting TUN.")
+            }
+        }
+    }
+
     pub const fn is_disconnected(&self) -> bool {
         matches!(self.state, State::Disconnected)
     }

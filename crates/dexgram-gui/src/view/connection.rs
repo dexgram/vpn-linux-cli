@@ -50,9 +50,9 @@ pub fn page(app: &App, colors: Palette) -> Content<'_> {
     };
     let prompt = if app.status(other).active() {
         Some(format!("{} · {}", t.other_session, other.label(t)))
-    } else if app.ready && matches!(status, Status::Unavailable) {
+    } else if app.ready && matches!(status, Status::Unavailable { .. }) {
         Some(format!("{} · {}", t.view_profile, other.label(t)))
-    } else if other == Scope::System && matches!(app.status(other), Status::Unavailable) {
+    } else if other == Scope::System && matches!(app.status(other), Status::Unavailable { .. }) {
         Some(t.system_access.into())
     } else {
         None
@@ -130,7 +130,7 @@ fn heading(app: &App, colors: Palette) -> (&'static str, Icon, Color) {
         Status::Connecting { .. } | Status::Verifying { .. } => (Icon::Pending, colors.accent),
         Status::Recovering { .. } => (Icon::Pending, colors.warning),
         Status::Stopping => (Icon::Pending, colors.muted),
-        Status::Unavailable => (Icon::Question, colors.warning),
+        Status::Unavailable { .. } => (Icon::Question, colors.warning),
     };
     (status.label(t), icon, color)
 }
@@ -318,8 +318,9 @@ fn warning(app: &App) -> Option<&'static str> {
         return None;
     }
     match app.status(app.scope) {
-        Status::Unavailable if app.scope == Scope::System => Some(t.system_error),
-        Status::Unavailable => Some(t.personal_error),
+        Status::Unavailable { cause: Some(_) } => None,
+        Status::Unavailable { .. } if app.scope == Scope::System => Some(t.system_error),
+        Status::Unavailable { .. } => Some(t.personal_error),
         Status::Connected {
             connection: Connection::Tun {
                 lan_dns_only: true, ..
@@ -333,7 +334,7 @@ fn warning(app: &App) -> Option<&'static str> {
             ..
         } => Some(t.dns_warning),
         Status::Disconnected => match app.profile {
-            Some(Profile::Unavailable) => Some(t.profile_error),
+            Some(Profile::Unavailable { cause: None }) => Some(t.profile_error),
             Some(Profile::Configured {
                 mode: Some(Mode::Socks5),
                 ..

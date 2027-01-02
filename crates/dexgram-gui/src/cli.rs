@@ -1,6 +1,7 @@
 //! The UI only invokes named CLI operations. Never render diagnostics or pass
 //! an account, program path or shell fragment through a server selection.
 use std::io::Write;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -20,27 +21,35 @@ const LOCAL_TIMEOUT: Duration = Duration::from_secs(16);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(135);
 const SYSTEM_TIMEOUT: Duration = Duration::from_secs(13 * 60 + 5);
 
-fn installed() -> Result<PathBuf, Failure> {
-    [
-        "/run/current-system/sw/bin/dexgram-vpn",
-        "/usr/bin/dexgram-vpn",
-        "/usr/local/bin/dexgram-vpn",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|path| path.is_file())
-    .ok_or(Failure::NotInstalled)
+const INSTALLED_CLI: [&str; 3] = [
+    "/run/current-system/sw/bin/dexgram-vpn",
+    "/usr/bin/dexgram-vpn",
+    "/usr/local/bin/dexgram-vpn",
+];
+
+// Only a missing candidate permits trying another installation.
+fn find_program<P: AsRef<Path>>(
+    paths: impl IntoIterator<Item = P>,
+    missing: Failure,
+) -> Result<P, Failure> {
+    for path in paths {
+        match path.as_ref().metadata() {
+            Ok(metadata) if metadata.is_file() => return Ok(path),
+            Ok(_) => return Err(Failure::Launch(std::io::ErrorKind::InvalidInput)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failure::Launch(error.kind())),
+        }
+    }
+    Err(missing)
 }
 
 fn executable() -> Result<PathBuf, Failure> {
-    let sibling = std::env::current_exe()
-        .map_err(|_| Failure::NotInstalled)?
-        .with_file_name("dexgram-vpn");
-    if sibling.is_file() {
-        Ok(sibling)
-    } else {
-        installed()
-    }
+    let mut sibling = std::env::current_exe().map_err(|error| Failure::Launch(error.kind()))?;
+    sibling.set_file_name("dexgram-vpn");
+    find_program(
+        std::iter::once(sibling).chain(INSTALLED_CLI.into_iter().map(PathBuf::from)),
+        Failure::NotInstalled,
+    )
 }
 
 fn command(program: impl AsRef<Path>) -> Command {
@@ -111,9 +120,13 @@ pub async fn status(scope: Scope) -> Status {
     if scope == Scope::System {
         args.push("--system");
     }
-    match query(&args, SHORT_LIMIT, LOCAL_TIMEOUT).await {
+    status_reply(query(&args, SHORT_LIMIT, LOCAL_TIMEOUT).await)
+}
+
+fn status_reply(reply: Result<(bool, Vec<u8>), Failure>) -> Status {
+    match reply {
         Ok((success, bytes)) => Status::decode(success, &bytes),
-        Err(_) => Status::Unavailable,
+        Err(error) => Status::Unavailable { cause: Some(error) },
     }
 }
 
@@ -195,31 +208,27 @@ pub enum Action {
     Connect {
         target: Option<Target>,
         protocol: Option<Protocol>,
+        port: Option<NonZeroU16>,
     },
     Disconnect,
     Login(Account),
     ForgetPersonal,
 }
 
-fn connect(
-    scope: Scope,
-    target: Option<Target>,
-    protocol: Option<Protocol>,
-) -> Result<Command, Failure> {
+fn connect_program(scope: Scope) -> Result<Command, Failure> {
     let cli = executable()?;
-    let mut command = match scope {
-        Scope::System => command(cli),
+    match scope {
+        Scope::System => Ok(command(cli)),
         Scope::Personal => {
             // The user manager owns the proxy even after the window closes.
             // --wait observes failures. The proxy inherits only null streams.
-            let runner = [
-                "/run/current-system/sw/bin/systemd-run",
-                "/usr/bin/systemd-run",
-            ]
-            .into_iter()
-            .map(Path::new)
-            .find(|path| path.is_file())
-            .ok_or(Failure::NotInstalled)?;
+            let runner = find_program(
+                [
+                    "/run/current-system/sw/bin/systemd-run",
+                    "/usr/bin/systemd-run",
+                ],
+                Failure::NotInstalled,
+            )?;
             let mut runner = command(runner);
             runner
                 .args([
@@ -233,12 +242,28 @@ fn connect(
                     "--",
                 ])
                 .arg(cli);
-            runner
+            Ok(runner)
         }
-    };
+    }
+}
+
+fn connect(
+    mut command: Command,
+    scope: Scope,
+    target: Option<Target>,
+    protocol: Option<Protocol>,
+    port: Option<NonZeroU16>,
+) -> Result<Command, Failure> {
     command.args(["connect", scope.flag()]);
-    if scope == Scope::System {
-        command.arg("--tun");
+    match (scope, port) {
+        (Scope::System, Some(_)) => return Err(Failure::Authorization),
+        (Scope::System, None) => {
+            command.arg("--tun");
+        }
+        (Scope::Personal, Some(port)) => {
+            command.arg("--port").arg(port.to_string());
+        }
+        (Scope::Personal, None) => {}
     }
     if let Some(target) = target {
         match target {
@@ -257,13 +282,14 @@ fn login(scope: Scope, account: Account) -> Result<Command, Failure> {
         Scope::Personal => command(executable()?),
         Scope::System => {
             // Never elevate a sibling in a writable checkout or a PATH entry.
-            let agent = ["/run/wrappers/bin/pkexec", "/usr/bin/pkexec"]
-                .into_iter()
-                .map(Path::new)
-                .find(|path| path.is_file())
-                .ok_or(Failure::Authorization)?;
+            let agent = find_program(
+                ["/run/wrappers/bin/pkexec", "/usr/bin/pkexec"],
+                Failure::Authorization,
+            )?;
             let mut privileged = command(agent);
-            privileged.arg("--disable-internal-agent").arg(installed()?);
+            privileged
+                .arg("--disable-internal-agent")
+                .arg(find_program(INSTALLED_CLI, Failure::NotInstalled)?);
             privileged
         }
     };
@@ -290,7 +316,11 @@ pub async fn act(scope: Scope, action: Action) -> Result<(), Failure> {
         _ => Some(CATALOG_TIMEOUT),
     };
     let mut command = match action {
-        Action::Connect { target, protocol } => connect(scope, target, protocol)?,
+        Action::Connect {
+            target,
+            protocol,
+            port,
+        } => connect(connect_program(scope)?, scope, target, protocol, port)?,
         Action::Disconnect => {
             let mut command = command(executable()?);
             command.arg("disconnect");
@@ -336,10 +366,70 @@ fn outcome(status: ExitStatus) -> Result<(), Failure> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_status_poll_keeps_its_local_cause() {
+        for error in [
+            Failure::Launch(std::io::ErrorKind::PermissionDenied),
+            Failure::NotInstalled,
+            Failure::Timeout,
+            Failure::Cleanup,
+        ] {
+            let status = status_reply(Err(error));
+            assert!(!status.active());
+            assert_eq!(status.failure(), Some(error));
+        }
+    }
+
+    #[test]
+    fn an_inspection_error_does_not_select_another_program() -> std::io::Result<()> {
+        let program = std::env::current_exe()?;
+        let invalid = program.join("dexgram-vpn");
+        assert_eq!(
+            find_program([invalid, program], Failure::NotInstalled),
+            Err(Failure::Launch(std::io::ErrorKind::NotADirectory))
+        );
+        Ok(())
+    }
+
     fn fixture(script: &'static str) -> Command {
         let mut child = command("/bin/sh");
         child.args(["-c", script, "fixture"]);
         child
+    }
+
+    #[test]
+    fn a_proxy_restart_keeps_its_port_while_a_live_switch_only_sends_the_destination() {
+        let proxy = |protocol, port| {
+            let cmd = connect(
+                command("dexgram-vpn"),
+                Scope::Personal,
+                Some(Target::Server("ca.test".into())),
+                protocol,
+                port,
+            )
+            .unwrap();
+            cmd.as_std()
+                .get_args()
+                .map(std::ffi::OsStr::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            proxy(Some(Protocol::Http2), NonZeroU16::new(1081)),
+            [
+                "connect",
+                "--personal",
+                "--port",
+                "1081",
+                "--server",
+                "ca.test",
+                "--protocol",
+                "http2"
+            ]
+        );
+        assert_eq!(
+            proxy(None, None),
+            ["connect", "--personal", "--server", "ca.test"]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

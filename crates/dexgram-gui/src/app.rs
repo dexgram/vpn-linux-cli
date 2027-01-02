@@ -1,5 +1,6 @@
 //! Iced owns the presentation state. A command completion only schedules a
 //! refresh. It cannot turn a connection green or clear a firewall warning.
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 use dexgram_core::Account;
@@ -63,7 +64,7 @@ pub enum Ui {
     Scope(Scope),
     Appearance(Appearance),
     Language(Language),
-    Protocol(Protocol),
+    NextProtocol(Protocol),
     ToggleProtocol,
     ApplyProtocol(Protocol),
     Control(Control),
@@ -106,9 +107,16 @@ pub enum Catalog {
 }
 
 #[derive(PartialEq, Eq)]
+pub struct ProxyRestart {
+    domain: String,
+    port: NonZeroU16,
+    protocol: Protocol,
+}
+
+#[derive(PartialEq, Eq)]
 pub enum Pending {
-    StopForProtocol(String, Protocol),
-    AwaitStop(String, Protocol),
+    StopForProtocol(ProxyRestart),
+    AwaitStop(ProxyRestart),
     StartProxy,
     Connect,
     Disconnect,
@@ -185,12 +193,12 @@ pub struct App {
     pub catalog: Catalog,
     pub search: String,
     pub selection: Option<Location>,
-    pub protocol: Option<Protocol>,
+    next_protocol: Option<Protocol>,
     pub protocol_open: bool,
     pub number: Zeroizing<String>,
     pub confirm_forget: bool,
     pub pending: Option<Pending>,
-    pub failure: Option<Failure>,
+    failure: Option<Failure>,
     // Profile and catalog replies must belong to this login. A status taken
     // before an action completed cannot supersede the subsequent refresh.
     login_revision: u64,
@@ -209,8 +217,8 @@ impl App {
             language: Language::English,
             appearance: Appearance::System,
             system_theme: theme::Mode::None,
-            system: Status::Unavailable,
-            personal: Status::Unavailable,
+            system: Status::UNKNOWN,
+            personal: Status::UNKNOWN,
             ready: false,
             system_poll: Poll::Initial,
             personal_poll: Poll::Initial,
@@ -222,7 +230,7 @@ impl App {
             catalog: Catalog::Idle,
             search: String::new(),
             selection: None,
-            protocol: None,
+            next_protocol: None,
             protocol_open: false,
             number: Zeroizing::default(),
             confirm_forget: false,
@@ -268,13 +276,26 @@ impl App {
         }
     }
 
+    pub fn problem(&self) -> Option<Failure> {
+        // Poll failures belong to their snapshot. A successful refresh
+        // clears them without erasing the result of a user action.
+        let profile_error = match self.profile {
+            Some(Profile::Unavailable { cause }) => cause,
+            _ => None,
+        };
+        self.status(self.scope)
+            .failure()
+            .or(self.failure)
+            .or(profile_error)
+    }
+
     pub fn control(&self) -> Control {
         if !self.ready || self.pending.is_some() {
             return Control::Wait;
         }
         match self.status(self.scope) {
             Status::Stopping => Control::Wait,
-            Status::Unavailable => Control::Refresh,
+            Status::Unavailable { .. } => Control::Refresh,
             Status::Disconnected => match self.profile {
                 None => Control::Wait,
                 Some(Profile::Missing { .. }) => Control::AddAccount,
@@ -283,7 +304,7 @@ impl App {
                         mode: Some(Mode::Socks5),
                         ..
                     }
-                    | Profile::Unavailable,
+                    | Profile::Unavailable { .. },
                 ) => Control::Refresh,
                 Some(Profile::Configured { .. }) => Control::Connect,
             },
@@ -359,21 +380,9 @@ impl App {
                 if self.profile_probe.needs_refresh() {
                     return self.inspect_profile();
                 }
-                self.profile = Some(match result {
-                    Ok(profile) => profile,
-                    Err(error) => {
-                        if matches!(
-                            error,
-                            Failure::NotInstalled
-                                | Failure::Launch(_)
-                                | Failure::Cleanup
-                                | Failure::Timeout
-                        ) {
-                            self.failure = Some(error);
-                        }
-                        Profile::Unavailable
-                    }
-                });
+                self.profile = Some(result.unwrap_or_else(|error| Profile::Unavailable {
+                    cause: (error != Failure::Unavailable).then_some(error),
+                }));
             }
             Message::Servers(id, result) if id == self.login_revision => {
                 self.catalog = match result {
@@ -501,8 +510,8 @@ impl App {
             self.ready = true;
             if !self.system.active()
                 && (self.personal.active()
-                    || matches!(self.system, Status::Unavailable)
-                        && !matches!(self.personal, Status::Unavailable))
+                    || matches!(self.system, Status::Unavailable { .. })
+                        && !matches!(self.personal, Status::Unavailable { .. }))
             {
                 self.scope = Scope::Personal;
             }
@@ -520,22 +529,26 @@ impl App {
     }
 
     fn confirm_action(&mut self) -> Task<Message> {
-        if let Some(Pending::AwaitStop(domain, protocol)) = &self.pending
-            && !matches!(self.personal, Status::Stopping)
-        {
-            if matches!(self.personal, Status::Disconnected) {
-                self.protocol = Some(*protocol);
-                return self.connect(Some(Target::Server(domain.clone())));
+        match self.pending.take() {
+            Some(Pending::AwaitStop(restart)) if matches!(self.personal, Status::Disconnected) => {
+                self.next_protocol = Some(restart.protocol);
+                return self.start(
+                    Pending::StartProxy,
+                    Action::Connect {
+                        target: Some(Target::Server(restart.domain)),
+                        protocol: Some(restart.protocol),
+                        port: Some(restart.port),
+                    },
+                );
             }
-            self.pending = None;
-            self.failure = Some(Failure::Unavailable);
-        }
-        // systemd-run --wait may outlive this window. Once the personal
-        // control socket is up, the user can disconnect without waiting for exit.
-        if self.pending == Some(Pending::ConfirmStatus)
-            || self.pending == Some(Pending::StartProxy) && self.personal.active()
-        {
-            self.pending = None;
+            Some(Pending::AwaitStop(_)) if !matches!(self.personal, Status::Stopping) => {
+                self.failure = Some(Failure::Unavailable);
+            }
+            // The user can disconnect as soon as the proxy has a control socket,
+            // even though systemd-run --wait will stay alive until the proxy exits.
+            Some(Pending::StartProxy) if self.personal.active() => {}
+            Some(Pending::ConfirmStatus) => {}
+            pending => self.pending = pending,
         }
         Task::none()
     }
@@ -587,7 +600,7 @@ impl App {
         self.catalog = Catalog::Idle;
         self.selection = None;
         self.protocol_open = false;
-        self.protocol = None;
+        self.next_protocol = None;
         self.search.clear();
         self.number = Zeroizing::default();
         self.confirm_forget = false;
@@ -675,7 +688,7 @@ impl App {
                     return self.apply_protocol(value);
                 }
             }
-            Ui::Protocol(protocol) => self.protocol = Some(protocol),
+            Ui::NextProtocol(protocol) => self.next_protocol = Some(protocol),
             Ui::Control(control) if control == self.control() => return self.activate(control),
             Ui::Country(index) if self.can_select() => {
                 if let Catalog::Ready(directory) = &self.catalog
@@ -737,17 +750,26 @@ impl App {
         }
     }
 
+    pub fn next_preference(&self) -> Option<Protocol> {
+        self.next_protocol
+            .or_else(|| self.profile.as_ref()?.protocol())
+    }
+
     pub fn current_preference(&self) -> Option<Protocol> {
-        if self.scope == Scope::System && self.system.active() {
-            self.profile.as_ref()?.protocol()
-        } else {
-            self.protocol.or_else(|| self.profile.as_ref()?.protocol())
+        match self.status(self.scope) {
+            Status::Disconnected => self.next_preference(),
+            Status::Connected { .. } if self.scope == Scope::System => {
+                self.profile.as_ref()?.protocol()
+            }
+            // A foreground --protocol override is not saved in the profile.
+            // JSON v2 only confirms the transport, not whether Auto chose it.
+            _ => None,
         }
     }
 
     fn apply_protocol(&mut self, value: Protocol) -> Task<Message> {
         match (self.scope, self.status(self.scope)) {
-            (_, Status::Disconnected) => self.protocol = Some(value),
+            (_, Status::Disconnected) => self.next_protocol = Some(value),
             (
                 Scope::System,
                 Status::Connected {
@@ -756,12 +778,13 @@ impl App {
                 },
             ) if self.can_select() => {
                 // Leave the stored destination filter intact on a protocol-only restart.
-                self.protocol = None;
+                self.next_protocol = None;
                 return self.start(
                     Pending::Connect,
                     Action::Connect {
                         target: None,
                         protocol: Some(value),
+                        port: None,
                     },
                 );
             }
@@ -769,12 +792,16 @@ impl App {
                 Scope::Personal,
                 Status::Connected {
                     server,
-                    connection: crate::model::Connection::Socks5 { .. },
+                    connection: crate::model::Connection::Socks5 { port },
                     ..
                 },
             ) if self.can_select() => {
                 return self.start(
-                    Pending::StopForProtocol(server.domain.clone(), value),
+                    Pending::StopForProtocol(ProxyRestart {
+                        domain: server.domain.clone(),
+                        port: *port,
+                        protocol: value,
+                    }),
                     Action::Disconnect,
                 );
             }
@@ -794,7 +821,7 @@ impl App {
         let protocol = if self.status(self.scope).active() {
             None
         } else {
-            self.protocol
+            self.next_protocol
         };
         // Even a switch can launch a new foreground proxy if the old one
         // exits between reading its status and submitting the request.
@@ -802,7 +829,14 @@ impl App {
             Scope::Personal => Pending::StartProxy,
             Scope::System => Pending::Connect,
         };
-        self.start(pending, Action::Connect { target, protocol })
+        self.start(
+            pending,
+            Action::Connect {
+                target,
+                protocol,
+                port: None,
+            },
+        )
     }
 
     fn save(&mut self) -> Task<Message> {
@@ -832,8 +866,8 @@ impl App {
     fn finish(&mut self, result: Result<(), Failure>) -> Task<Message> {
         match self.pending.take() {
             Some(Pending::Save | Pending::Forget) => self.clear_login(),
-            Some(Pending::StopForProtocol(domain, protocol)) if result.is_ok() => {
-                self.pending = Some(Pending::AwaitStop(domain, protocol));
+            Some(Pending::StopForProtocol(restart)) if result.is_ok() => {
+                self.pending = Some(Pending::AwaitStop(restart));
             }
             _ => self.pending = Some(Pending::ConfirmStatus),
         }
@@ -902,6 +936,40 @@ mod tests {
     }
 
     #[test]
+    fn poll_errors_follow_the_selected_scope_and_clear_on_recovery() {
+        let mut app = test_app();
+        let failed = |revision| Message::Snapshot {
+            revision,
+            scope: Scope::Personal,
+            status: Status::Unavailable {
+                cause: Some(Failure::Timeout),
+            },
+        };
+        let _background = app.update(failed(0));
+        assert_eq!(app.problem(), None);
+        let _change = app.update(Message::Ui(Ui::Scope(Scope::Personal)));
+        assert_eq!(app.problem(), Some(Failure::Timeout));
+        assert!(app.control() == Control::Refresh);
+        let _profile = app.update(Message::Profile(1, Err(Failure::NotInstalled)));
+        assert_eq!(app.problem(), Some(Failure::Timeout));
+        let _recovered = app.update(Message::Snapshot {
+            revision: 1,
+            scope: Scope::Personal,
+            status: Status::Disconnected,
+        });
+        assert_eq!(app.problem(), Some(Failure::NotInstalled));
+        let _profile = app.update(Message::Profile(
+            1,
+            Ok(Profile::Missing {
+                protocol_preference: None,
+            }),
+        ));
+        let _stale = app.update(failed(0));
+        assert_eq!(app.problem(), None);
+        assert!(app.control() == Control::AddAccount);
+    }
+
+    #[test]
     fn a_successful_command_does_not_confirm_a_connection_or_a_firewall_state() {
         let mut app = test_app();
         let _connect = app.update(Message::Ui(Ui::Control(Control::Connect)));
@@ -924,7 +992,7 @@ mod tests {
         let _new_poll = app.update(Message::Snapshot {
             revision: 2,
             scope: Scope::System,
-            status: Status::Unavailable,
+            status: Status::UNKNOWN,
         });
         let _new_poll_personal = app.update(Message::Snapshot {
             revision: 2,
@@ -977,7 +1045,7 @@ mod tests {
         let _report = app.update(Message::Snapshot {
             revision: 1,
             scope: Scope::System,
-            status: Status::Unavailable,
+            status: Status::UNKNOWN,
         });
         let _report_personal = app.update(Message::Snapshot {
             revision: 1,
@@ -1142,19 +1210,33 @@ mod tests {
         app.personal = Status::Connected {
             server: location(),
             connection: Connection::Socks5 {
-                port: 1080.try_into().unwrap(),
+                port: 1081.try_into().unwrap(),
             },
             protocol: Some(Protocol::Http3),
         };
-        let _stop = app.apply_protocol(Protocol::Http2);
+        let _settings = app.update(Message::Ui(Ui::NextProtocol(Protocol::Http2)));
+        assert!(app.next_preference() == Some(Protocol::Http2));
+        assert!(app.current_preference().is_none());
+        assert!(matches!(
+            app.personal,
+            Status::Connected {
+                protocol: Some(Protocol::Http3),
+                ..
+            }
+        ));
+        let _settings = app.update(Message::Ui(Ui::NextProtocol(Protocol::Auto)));
+        let _open = app.update(Message::Ui(Ui::ToggleProtocol));
+        let _stop = app.update(Message::Ui(Ui::ApplyProtocol(Protocol::Http2)));
         let _finished = app.update(Message::Finished(1, Ok(())));
         let _wait = app.snapshot(Scope::Personal, Status::Stopping);
-        assert!(
-            matches!(&app.pending, Some(Pending::AwaitStop(domain,Protocol::Http2)) if domain=="ca.test")
-        );
+        assert!(matches!(
+            &app.pending,
+            Some(Pending::AwaitStop(ProxyRestart { domain, port, protocol: Protocol::Http2 }))
+                if domain == "ca.test" && port.get() == 1081
+        ));
         let _restart = app.snapshot(Scope::Personal, Status::Disconnected);
         assert!(app.pending == Some(Pending::StartProxy));
-        assert!(app.protocol == Some(Protocol::Http2));
+        assert!(app.next_preference() == Some(Protocol::Http2));
         assert!(matches!(app.exit_ip, ExitIp::Idle));
     }
 }

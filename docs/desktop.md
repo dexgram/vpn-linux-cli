@@ -142,8 +142,10 @@ VPN service and the [firewall](firewall.md) in place.
 - Click **Protocol** on the Connection page to choose Auto, HTTP/2 or HTTP/3.
   A change reconnects an active VPN. The system service saves the choice
   and retains its destination filters, which can select a different gateway.
-  A personal proxy stops before restarting on the same server. Only a
-  confirmed transport appears as active, including in Auto mode.
+  A personal proxy restarts on the same server and port once the CLI
+  confirms it has stopped. The connection page shows the transport in use
+  even in Auto mode. For a personal proxy, the CLI cannot confirm whether
+  Auto selected that transport, so all three choices remain available.
 - **Servers** shows total countries and servers above the search field.
   Totals cover the entire loaded catalog, including collapsed groups. Click the country to connect
   to the least loaded eligible server, or use **+** to choose an exact
@@ -152,8 +154,9 @@ VPN service and the [firewall](firewall.md) in place.
   Flags are bundled locally. Unknown names retain the catalog spelling.
 - **Settings** selects English (default), French, Spanish or German for the
   window and tray, profile, appearance and protocol for the next connection.
-  Window preferences last for this run. Firewall rules can remain after a
-  deliberate disconnect.
+  Choosing a protocol here leaves the active connection unchanged.
+  Window preferences last for this run. Firewall rules can remain after
+  a deliberate disconnect.
 - Launching the application again on the same display requests that the
   existing window reopen or gain focus. The compositor controls focus.
 - With a StatusNotifierItem host, the panel icon shows the selected scope
@@ -170,7 +173,9 @@ VPN service and the [firewall](firewall.md) in place.
   then exits the GUI.
   If the panel disappears while DexGram is hidden, the window reopens.
 
-An unknown state indicates an unreadable or inaccessible status. Check
+An unknown state indicates an unreadable or inaccessible status. The GUI
+reports local CLI errors for the selected profile and clears them when
+the corresponding query succeeds. For system access problems, check
 `systemctl status dexgram-vpn-desktop.socket`, group membership and the
 [JSON responses](cli-json.md). The CLI status command never sends
 a network probe. The GUI requests the exit address separately when the
