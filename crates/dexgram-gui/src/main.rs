@@ -16,6 +16,11 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod view;
 
+// A child inherits even CLOEXEC descriptors until exec. Allow concurrent child
+// launches, but keep them out of the socket test's bind/drop/rebind sequence.
+#[cfg(all(test, target_os = "linux"))]
+static TEST_PROCESS_SPAWNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use rustix::process::{Resource, Rlimit, geteuid, setrlimit};

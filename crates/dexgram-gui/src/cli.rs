@@ -344,6 +344,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn queries_check_the_exit_code_and_only_capture_bounded_stdout() {
+        let _spawns = crate::TEST_PROCESS_SPAWNS.read().await;
         let child = fixture("echo note >&2; echo '{}'; exit 1");
         let reply = read_output(child, 3, LOCAL_TIMEOUT).await.unwrap();
         assert_eq!(reply, (false, b"{}\n".to_vec()));
@@ -355,6 +356,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_child_waiting_for_more_input_cannot_stall_a_query() {
+        let _spawns = crate::TEST_PROCESS_SPAWNS.read().await;
         let mut child = fixture("read -r line");
         child.stdin(Stdio::piped());
         assert_eq!(
@@ -365,6 +367,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_account_is_one_line_on_stdin_and_never_an_argument() {
+        let _spawns = crate::TEST_PROCESS_SPAWNS.read().await;
         for scope in [Scope::System, Scope::Personal] {
             let child = fixture(
                 r#"

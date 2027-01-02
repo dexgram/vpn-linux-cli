@@ -81,8 +81,10 @@ pub fn activations(listener: Arc<UnixListener>) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn only_the_first_launch_owns_the_display_until_exit() -> io::Result<()> {
+        let _no_spawns = crate::TEST_PROCESS_SPAWNS.blocking_write();
         let name = format!("dexgram.test.{}", std::process::id());
         let first = bind_or_show(name.as_bytes())?.expect("first listener");
         assert!(bind_or_show(name.as_bytes())?.is_none());

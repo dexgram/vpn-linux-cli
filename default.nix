@@ -27,8 +27,8 @@ workspace.buildRustPackage {
   cargoBuildFlags = [ "-p" "dexgram-cli" ] ++ lib.optionals withGui [ "-p" "dexgram-gui" ];
   cargoTestFlags = [ "--workspace" ] ++ lib.optionals (!withGui) [ "--exclude" "dexgram-gui" ];
   preCheck = ''
-    echo "DexGram VPN — Running cross-platform compatibility tests on Linux."
-    echo "Cargo compiles the Windows and macOS clients to test their Linux-compatible code."
+    echo "DexGram VPN — Running Linux CLI${lib.optionalString withGui " and GUI"} tests."
+    echo "Compatibility tests also compile the Windows and macOS CLI crates for Linux."
     echo "Only Linux binaries will be installed."
   '';
   # Resolve privileged tools without consulting the calling user's PATH.
