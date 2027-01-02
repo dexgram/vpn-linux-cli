@@ -1,5 +1,7 @@
 # DexGram VPN
 
+[Roadmap](todo.md) · [Rust best practices](docs/rust-best-practices.md) · [Architecture](docs/architecture.md) · [Documentation](docs/) · [License](LICENSE)
+
 `dexgram-vpn` is a Rust command-line client for DexGram VPN. You need
 an active subscription and your 16-digit DexGram account number.
 

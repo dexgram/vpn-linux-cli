@@ -1,14 +1,17 @@
 # DexGram VPN roadmap
 
-**0.1.5 is in development.** The next Linux check is to verify
-[system VPN access on NixOS and Hyprland](#nixos-and-hyprland) after a
-fresh login. Native testing covers the [Windows service](docs/native-cli.md#windows-service),
-both native CLIs and [full removal](docs/native-cli.md#uninstall).
-Windows SOCKS5 has passed a live test. Wintun and utun still need live
-routing and DNS checks.
-Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
-[dexgram-core](crates/dexgram-core/) and work without a GUI. The first
-[Linux desktop](docs/desktop.md) is available for local testing.
+**Linux is feature complete for 0.1.5.** The [standalone CLI](crates/dexgram-cli/),
+systemd service, kill switch and [Iced desktop](docs/desktop.md) are in place.
+The desktop works on [NixOS with Hyprland](#nixos-and-hyprland).
+The remaining [Linux release checks](#linux-release-checks) cover packaging
+and regression testing.
+
+**0.1.5 is still in development.** The next priority is to validate both
+native CLIs, the [Windows service](docs/native-cli.md#windows-service)
+and [full removal](docs/native-cli.md#uninstall) on Windows and macOS.
+Windows SOCKS5 passed a live test.
+Wintun and utun still need live routing, DNS and recovery checks.
+All three CLIs use [dexgram-core](crates/dexgram-core/) and work without a GUI.
 
 | Step | Goal | Status |
 |---|---|---|
@@ -16,26 +19,27 @@ Keep the [Linux CLI](crates/dexgram-cli/) independent. All three CLIs use
 | 2 | Expose Linux server lists and connection status through [JSON v1](docs/cli-json.md). | Done |
 | 3 | Build and test separate Windows and macOS CLIs. | Native validation in progress |
 | 4 | Run Wintun in the Windows service and manage it from a regular PowerShell. | Implemented, live validation pending |
-| 5 | Build the first Linux GUI with Iced and identify shared components. | GUI launched on NixOS with Hyprland. Live system control pending. |
+| 5 | Build the Linux Iced desktop with CLI synchronization and a panel icon. | Done |
 | 6 | Develop the Windows system kill switch and Iced integration. | Planned |
 | 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
-| 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options, JSON v1 by default and opt-in v2 for status and lists. |
+| 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options, `exit-ip`, JSON v1 by default and opt-in v2 for status and lists. |
 
-## 0.1.5 validation (2027-01-01)
+## 0.1.5 validation (2027-01-02)
 
-The [completed work](#completed) covers all nine findings from the review
-against the project's [Rust best practices](docs/rust-best-practices.md).
+The [completed work](#completed) covers the nine original findings and the
+six follow-up fixes from the [Rust review](docs/rust-best-practices.md).
 
 | Target | Latest local results |
 | --- | --- |
-| Linux | 347 workspace tests passed in debug and 347 in release with Rust 1.88.0. Both runs included the seven optional engine and socket tests. The isolated Netfilter test also passed in a disposable VM. |
-| Windows x64 | 82 Rust tests passed under Wine. Local API and engine fixtures covered protocol overrides, fallback and terminal input. |
-| macOS Intel and Apple Silicon | Rust checks passed and the shared Rust crates compiled for both architectures. The Linux host lacked the Apple SDK needed to link the CLI. |
+| Linux | 363 workspace tests passed in debug and 363 in release with Rust 1.88.0, including seven optional engine and socket tests in each run. The isolated Netfilter test passed separately in an earlier disposable VM run. |
+| Windows x64 | Rust checks passed for the GNU target. An earlier Wine run passed 82 Rust tests. Local API and engine fixtures covered protocol overrides, fallback and terminal input. |
+| macOS Intel and Apple Silicon | Rust checks passed for the core, CLI support and macOS CLI on both targets. Linking the CLI still requires the Apple SDK. |
 
-Formatting and strict Clippy passed for the workspace. Strict Clippy also
-passed for Windows x64 and both macOS targets. On loopback, the stock
-Linux TrustTunnel 1.3.0 client sent QUIC first and retried over TCP after
-a failed probe, including when its internal TCP attempt was denied.
+The release build, formatting and strict Clippy passed for the workspace.
+Earlier strict Clippy checks passed for Windows x64 and both macOS targets.
+On loopback, the stock Linux TrustTunnel 1.3.0 client sent QUIC first and
+retried over TCP after a failed probe, including when its internal TCP
+attempt was denied.
 
 **Next native step** — build fresh [native bundles](.github/workflows/native-cli.yml)
 with [TrustTunnel 1.3.0-dexgram.3](packaging/trusttunnel/NOTICE.txt).
@@ -48,6 +52,23 @@ See the [remaining release checks](#remaining-release-checks).
 
 ### Completed
 
+- [x] Deliver the [Linux desktop](#gui-and-cli-synchronization) with
+      personal SOCKS5 and system TUN controls, a panel icon and one GUI
+      instance per user and display.
+- [x] Add [JSON v2](docs/cli-json.md) for confirmed transport and catalog
+      errors on all three CLIs. Keep v1 as the default.
+- [x] Add [`exit-ip --json`](docs/cli-json.md#exit-ip) on Linux, Windows
+      and macOS. Query the exit address only over a confirmed TUN and
+      discard the result if the gateway changes.
+- [x] Reject a running SOCKS5 proxy when `connect --personal --tun` has
+      no destination. Report an error if a completed systemd job leaves
+      the connection unconfirmed. Preserve the completed job for inspection.
+- [x] Preserve the personal proxy's server and port across protocol changes.
+      Keep the preference for the next connection separate from the
+      transport reported by the active session.
+- [x] Distinguish missing executables from access errors. Display local
+      CLI failures for the selected profile and clear each diagnostic
+      when its query succeeds.
 - [x] Add separate [Windows](crates/dexgram-cli-windows/) and
       [macOS](crates/dexgram-cli-macos/) executable packages.
 - [x] Reuse the core, HTTPS transport, hidden prompt, `--account-stdin`
@@ -125,9 +146,14 @@ See the [remaining release checks](#remaining-release-checks).
 
 ### Remaining release checks
 
+#### All platforms
+
 - [ ] On each platform, check the active protocol with UDP 443 available
       and blocked. Pin the same server for both runs. Check `auto`,
       `http3` and `http2` separately, then verify text status after recovery.
+
+#### Windows and macOS
+
 - [ ] Verify the [native workflow](.github/workflows/native-cli.yml) artifacts
       contain the matching CLI, TrustTunnel `1.3.0-dexgram.3`,
       `dexgram-bundle.json` and licenses. Confirm the Authenticode signature
@@ -149,11 +175,24 @@ See the [remaining release checks](#remaining-release-checks).
 - [ ] Complete the [live tunnel checklist](docs/native-cli.md#live-tunnel-checklist)
       for each supported target. Check IPv4, IPv6, DNS, recovery, Ctrl+C,
       device reuse, `status --json` and cleanup after failure.
+- [ ] Validate `exit-ip --json` over Wintun and utun on native machines.
+      Check recovery, service ownership and rejection of a SOCKS5 session.
+
+#### Linux release checks
+
 - [ ] Rebuild the Debian package with `./scripts/build-deb` before sharing it.
-      The copy in `target/dist/` predates the latest fixes.
 - [ ] Rebuild the [NixOS package](README.md#try-the-cli-from-a-local-checkout)
-      with `nix-build`. Run both [firewall VM tests](docs/firewall.md#verify-the-target-host)
+      from the release candidate. Run both [firewall VM tests](docs/firewall.md#verify-the-target-host)
       and repeat the isolated packet test on NixOS.
+- [ ] Verify [desktop access](README.md#check-desktop-access) without sudo
+      after a fresh login. With a live account, check the keyring, Polkit
+      login, systemd socket, TUN and personal SOCKS5. Reopen the GUI from
+      the panel and restart it during a session. Confirm that the GUI and
+      CLI show the same server and transport and there is only one tunnel.
+- [ ] Compare the GUI with `exit-ip --system --json` over a live TUN after
+      switching countries and forcing HTTP/2, then restore Auto.
+- [ ] Check tray placement and window focus on GNOME and KDE Plasma.
+      Verify fallback on a desktop without a notification area.
 
 ### Deferred Linux investigation
 
@@ -195,9 +234,9 @@ Direct traffic can resume if the engine exits. The native CLIs therefore report
 
 ## GUI and CLI synchronization
 
-**The CLI is the GUI's source of truth for connection state.** Bundle the
-platform CLI with the GUI and run it without opening a terminal. Keep a
-standalone CLI installation available on every platform.
+**Complete on Linux.** The desktop runs the CLI without opening a terminal.
+The CLI remains the source of truth for connection state. Windows and macOS
+will follow the same model and retain their standalone CLIs.
 
 - [x] On Linux, read personal and system status separately on startup.
       Keep the system profile and its credentials private to the service.
@@ -207,6 +246,16 @@ standalone CLI installation available on every platform.
       state only when the CLI reports `disconnected`.
 - [x] Refresh status after each action and periodically while the GUI is
       open so changes made from the terminal appear automatically.
+- [x] Show the confirmed HTTP/2 or HTTP/3 transport, including in Auto
+      mode. Allow protocol changes from the connection page and wait for
+      a confirmed stop before restarting a personal proxy.
+- [x] Show the system tunnel's exit IP below the connection state. Allow
+      manual refresh and discard stale replies after a switch or recovery.
+- [x] Group servers by country with flags, localized search and expandable
+      lists. Show totals for countries and servers. Select a country for
+      the least loaded eligible server or choose a specific gateway.
+- [x] Use English by default and offer French, Spanish and German for
+      the window, panel menu, countries and cities.
 - [x] Test opening and restarting the GUI with a simulated active connection.
       Exercise panel activation, hiding, reconnection, panel loss and exit.
 - [x] Run the Debian desktop build under X11 and Wayland. In a disposable
@@ -216,38 +265,30 @@ standalone CLI installation available on every platform.
 - [x] Start the personal proxy from Iced with a local API and SOCKS5
       fixture. Verify that the user manager keeps it running after GUI
       exit and that a new GUI instance can see and disconnect it.
-- [ ] On a Linux test machine, verify the keyring, Polkit login, the
-      systemd desktop socket, TUN and personal SOCKS5 with a live account.
-      Restart the GUI during a live session and confirm there is one tunnel.
-- [ ] Check tray placement and window focus on GNOME and KDE Plasma.
-      Verify fallback on a desktop without a notification area.
-
-- [ ] Validate `exit-ip --json` over Wintun and utun on native machines.
-      Check recovery, service ownership and rejection of a SOCKS5 session.
+- [x] Run Iced with WGPU and Tiny-Skia under Xvfb. Start the GUI twice
+      and verify one window remains. Use a simulated CLI to check country
+      selection, translated server groups, exit IP and a protocol change.
+- [x] Verify the release GUI under Xvfb with a simulated CLI. Selecting
+      HTTP/2 for the next connection left HTTP/3 visible on the active
+      proxy. After a confirmed stop, the restart command specified the
+      same server and port 1081. Restoring CLI permissions cleared the
+      error on retry.
 
 ### NixOS and Hyprland
 
 - [x] Build and open `dexgram-vpn-gui` on NixOS under Hyprland.
+- [x] Improve touchpad scrolling in the server list and confirm smoother
+      scrolling on Hyprland.
 - [x] Diagnose the initial `Permission denied` error. The desktop socket
       was active with owner `root`, group `dexgram-vpn` and mode `0660`.
       The account belonged to the group, but the running desktop session
-      still lacked it. Both system queries returned `unavailable`.
-- [ ] After a full sign-out and sign-in, run the
-      [desktop access checks](README.md#check-desktop-access) without sudo.
-      Confirm that the session includes `dexgram-vpn` and that both
-      `status --system` and `profile --system` return successfully.
-- [x] Run Iced with WGPU and Tiny-Skia under Xvfb. Start the GUI twice
-      and verify one window remains. Use a simulated CLI to check country
-      selection, translated server groups, exit IP and a protocol change.
-- [ ] Compare touchpad scrolling at the same tiled size under Hyprland
-      with [both renderers](docs/desktop.md#compare-rendering-on-linux).
-      Relaunch while hidden and check window focus and the panel icon.
-- [ ] Check `exit-ip --system --json` over a live TUN. Compare the GUI
-      after switching countries and forcing HTTP/2, then restore Auto.
-- [ ] Select **Settings → Profile → System VPN**. Compare the GUI with
-      the CLI for the current connection. If a tunnel is already running,
-      reopen the GUI from the panel and verify it still shows the same
-      server and confirmed protocol without starting a second tunnel.
+      still lacked it. Document the [desktop access checks](README.md#check-desktop-access)
+      to run without sudo after a full sign-out and sign-in.
+- [x] Explain the Windows and macOS compatibility checks in the Nix build
+      log. The package installs Linux binaries only.
+- [x] Fix the intermittent single-instance test failure during parallel
+      builds. Keep the socket check enabled.
 
-The window filled the workspace on Hyprland. Keep the current resizable
-420 × 620 window for now. The application ID is `com.dexgram.VPN`.
+Keep the resizable 420 × 620 window and application ID `com.dexgram.VPN`.
+If scrolling slows down again, [compare both renderers](docs/desktop.md#compare-rendering-on-linux)
+at the same tiled size under Hyprland.
