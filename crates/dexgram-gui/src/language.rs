@@ -27,6 +27,8 @@ pub struct Text {
     pub minimize: &'static str,
     pub connection: &'static str,
     pub servers: &'static str,
+    pub country: &'static str,
+    pub countries: &'static str,
     pub account: &'static str,
     pub invalid_number: &'static str,
     pub denied: &'static str,

@@ -86,9 +86,27 @@ pub fn servers(app: &App, colors: Palette) -> Content<'_> {
         .padding(12)
         .on_input(Ui::Search)
         .style(move |_, status| colors.field(status));
+    let mut summary = row![text(app.scope.label(t)).size(14).color(colors.muted)].align_y(Center);
+    if let Catalog::Ready(directory) = &app.catalog {
+        let countries = directory.countries.len();
+        let servers = directory.servers.len();
+        let country_label = if countries == 1 {
+            t.country
+        } else {
+            t.countries
+        };
+        let server_label = if servers == 1 { t.server } else { t.servers };
+        summary = summary.push(space().width(Fill)).push(
+            text(format!(
+                "{countries} {country_label} · {servers} {server_label}"
+            ))
+            .size(14)
+            .color(colors.accent),
+        );
+    }
     let mut body = column![
         row![title(t.servers), space().width(Fill), reload].align_y(Center),
-        text(app.scope.label(t)).size(14).color(colors.muted),
+        summary,
         search
     ]
     .spacing(10);

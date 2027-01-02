@@ -216,7 +216,7 @@ dexgram-vpn exit-ip --json           # Native CLI or Linux caller’s tunnel
 ```
 
 This separate command requires a confirmed TUN. It sends an anonymous
-HTTPS request to `https://checkip.dexgram.app/` with redirects and proxies
+HTTPS request to `https://checkip.dexgram.app/ip` with redirects and proxies
 disabled. The address is the one observed for this request. A single
 response cannot establish the exit country or prove all traffic uses the VPN.
 Linux binds to dexgram0. Windows and macOS bind to the native tunnel IPv4

@@ -136,7 +136,7 @@ VPN service and the [firewall](firewall.md) in place.
   An existing personal session is shown if the system session is inactive.
   Switching profiles in the GUI never starts a connection.
 - The **Exit IP** below Connected comes from a separate anonymous request
-  to `https://checkip.dexgram.app/` through a confirmed system tunnel.
+  to `https://checkip.dexgram.app/ip` through a confirmed system tunnel.
   Click the address to refresh it. The endpoint sees the VPN exit address.
   An unavailable result leaves the connection state unchanged.
 - Click **Protocol** on the Connection page to choose Auto, HTTP/2 or HTTP/3.
@@ -144,7 +144,8 @@ VPN service and the [firewall](firewall.md) in place.
   and retains its destination filters, which can select a different gateway.
   A personal proxy stops before restarting on the same server. Only a
   confirmed transport appears as active, including in Auto mode.
-- **Servers** groups the catalog by country. Click the country to connect
+- **Servers** shows total countries and servers above the search field.
+  Totals cover the entire loaded catalog, including collapsed groups. Click the country to connect
   to the least loaded eligible server, or use **+** to choose an exact
   server. Both actions start a connection or switch an active one.
   Search by localized country, code, original or translated city, or domain.

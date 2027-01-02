@@ -71,7 +71,7 @@ fn check(
     })
 }
 
-fn request(_status: &Status) -> Result<IpAddr> {
+fn address_request(_status: &Status) -> Result<reqwest::blocking::RequestBuilder> {
     let builder = http::http_builder().timeout(Duration::from_secs(8));
     #[cfg(target_os = "linux")]
     let builder = builder.interface("dexgram0");
@@ -85,9 +85,15 @@ fn request(_status: &Status) -> Result<IpAddr> {
             .filter(|name| is_utun(name))
             .context("No confirmed utun interface.")?,
     );
-    let response = builder
+    // The homepage can serve HTML depending on the user agent.
+    Ok(builder
         .build()?
-        .get("https://checkip.dexgram.app/")
+        .get("https://checkip.dexgram.app/ip")
+        .header(reqwest::header::ACCEPT, "text/plain"))
+}
+
+fn request(status: &Status) -> Result<IpAddr> {
+    let response = address_request(status)?
         .send()
         .context("Exit IP request failed.")?;
     ensure!(
@@ -111,6 +117,21 @@ fn parse(body: impl Read) -> Result<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_request_explicitly_requests_a_plain_ip() -> Result<()> {
+        let status = tunnel();
+        #[cfg(target_os = "macos")]
+        let status = {
+            let mut status = status;
+            status.utun = Some("utun2".into());
+            status
+        };
+        let request = address_request(&status)?.build()?;
+        assert_eq!(request.headers()[reqwest::header::ACCEPT], "text/plain");
+        assert_eq!(request.url().path(), "/ip");
+        Ok(())
+    }
+
     #[test]
     fn only_a_single_bounded_address_is_accepted() {
         for ip in ["192.0.2.3", "2001:db8::1"] {

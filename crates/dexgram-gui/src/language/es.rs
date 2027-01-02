@@ -4,6 +4,8 @@ pub static TEXT: Text = Text {
     hide: "Ocultar en la bandeja",
     minimize: "Minimizar ventana",
     connection: "Conexión",
+    country: "País",
+    countries: "Países",
     servers: "Servidores",
     account: "Cuenta",
     invalid_number: "El número de cuenta debe tener 16 dígitos.",
