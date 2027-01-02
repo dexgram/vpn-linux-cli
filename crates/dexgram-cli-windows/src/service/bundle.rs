@@ -1,4 +1,4 @@
-//! Install only the reviewed bundle files into a fresh machine directory.
+//! Verify desktop setup or stage a portable bundle in a fresh machine directory.
 //! Never register a service in Downloads or inherit a source file's ACL.
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -14,6 +14,7 @@ use winsafe::{HKEY, RegistryValue, co};
 use crate::wintun;
 
 pub(super) const EXE: &str = "dexgram-vpn.exe";
+pub(super) const PENDING: &str = "setup-pending";
 const REPARSE_POINT: u32 = 0x400;
 
 pub(super) fn directory() -> Result<PathBuf> {
@@ -42,6 +43,37 @@ pub(super) fn directory() -> Result<PathBuf> {
         Err(error) => return Err(error).context("Cannot inspect the Windows service directory."),
     }
     Ok(dir)
+}
+
+pub(super) fn verify_desktop(dir: &Path) -> Result<()> {
+    ensure!(
+        std::env::current_exe()?.canonicalize()? == dir.join(EXE).canonicalize()?,
+        "Use the installed desktop CLI in Program Files."
+    );
+    for name in ["dexgram-vpn-gui.exe", "unins000.dat"] {
+        let meta = dir
+            .join(name)
+            .symlink_metadata()
+            .context("Missing desktop installation.")?;
+        ensure!(
+            meta.is_file() && meta.file_attributes() & REPARSE_POINT == 0,
+            "Untrusted desktop installation."
+        );
+    }
+    Bundle::load(dir)?.verify()
+}
+
+pub(super) fn pending(dir: &Path) -> Result<bool> {
+    let meta = match dir.join(PENDING).symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("Cannot inspect the setup marker."),
+    };
+    ensure!(
+        meta.is_file() && meta.len() == 0 && meta.file_attributes() & REPARSE_POINT == 0,
+        "Unrecognized desktop setup marker."
+    );
+    Ok(true)
 }
 
 fn copy(source: &Path, target: &Path) -> Result<()> {

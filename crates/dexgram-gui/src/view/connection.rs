@@ -5,7 +5,7 @@ use super::icons::{self, Icon};
 use super::style::{BLUE, BOLD, DEEP_BLUE, MEDIUM, Palette, gradient};
 use super::{Content, divider, location, notice};
 use crate::app::{App, Control, ExitIp, Page, Pending, Ui};
-use crate::model::{Connection, Dns, Mode, Policy, Profile, Rules, Scope, Status};
+use crate::model::{Connection, Dns, Mode, NATIVE, Policy, Profile, Rules, Scope, Status};
 
 pub fn page(app: &App, colors: Palette) -> Content<'_> {
     let t = app.language.text();
@@ -43,6 +43,9 @@ pub fn page(app: &App, colors: Palette) -> Content<'_> {
         body = body
             .push(space().height(10))
             .push(notice(message, colors.warning));
+    }
+    if NATIVE {
+        return body.into();
     }
     let other = match app.scope {
         Scope::System => Scope::Personal,
@@ -88,7 +91,7 @@ fn selector(app: &App, colors: Palette) -> Content<'_> {
     };
     let fallback = if status.active() {
         t.finding
-    } else if app.scope == Scope::System {
+    } else if !NATIVE && app.scope == Scope::System {
         t.system_selection
     } else {
         t.automatic
@@ -145,7 +148,7 @@ fn power(app: &App, colors: Palette) -> Content<'static> {
         Control::Wait => Icon::Pending,
     };
     let label = match app.pending {
-        Some(Pending::StopForProtocol(..) | Pending::AwaitStop(..)) => t.recovering,
+        Some(Pending::StopForRestart(..) | Pending::AwaitStop(..)) => t.recovering,
         Some(Pending::Disconnect) => t.stopping,
         Some(Pending::Connect | Pending::StartProxy) => t.starting,
         _ => control.label(t),
@@ -195,6 +198,7 @@ fn mode(app: &App) -> String {
             ..
         } => "TUN".into(),
         _ if app.scope == Scope::Personal => "SOCKS5".into(),
+        _ if NATIVE => "TUN".into(),
         _ => match app.profile {
             Some(Profile::Configured {
                 mode: Some(Mode::Socks5),
@@ -271,6 +275,7 @@ fn details(app: &App, colors: Palette) -> Content<'static> {
             };
             item(Icon::Globe, "DNS", resolver.into(), color);
         }
+        _ if NATIVE && app.scope == Scope::System => {}
         _ if app.scope == Scope::System => {
             let (firewall, color) = match app.rules {
                 Rules::Installed {
@@ -319,7 +324,7 @@ fn warning(app: &App) -> Option<&'static str> {
     }
     match app.status(app.scope) {
         Status::Unavailable { cause: Some(_) } => None,
-        Status::Unavailable { .. } if app.scope == Scope::System => Some(t.system_error),
+        Status::Unavailable { .. } if NATIVE || app.scope == Scope::System => Some(t.system_error),
         Status::Unavailable { .. } => Some(t.personal_error),
         Status::Connected {
             connection: Connection::Tun {
@@ -339,6 +344,7 @@ fn warning(app: &App) -> Option<&'static str> {
                 mode: Some(Mode::Socks5),
                 ..
             }) => Some(t.tun_required),
+            _ if NATIVE && app.scope == Scope::System => Some(t.system_hint),
             _ => None,
         },
         _ => None,

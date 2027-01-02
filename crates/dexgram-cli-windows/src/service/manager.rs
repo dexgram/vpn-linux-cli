@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use dexgram_cli_support::foreground::uninstall::{self, Bundle};
-use dexgram_cli_support::output;
-use dexgram_cli_support::with_cleanup;
+use dexgram_cli_support::{json, output, with_cleanup};
+use serde::Serialize;
 use windows_service::service::{
     Service, ServiceAccess, ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceStartType,
     ServiceState, ServiceStatus, ServiceType,
@@ -21,7 +21,7 @@ const ADMIN: &str = "Service management requires PowerShell as administrator.";
 const DISPLAY_NAME: &str = "DexGram VPN";
 const START_LIMIT: Duration = Duration::from_secs(30);
 // A stop can race two outstanding API calls, logout, and engine cleanup.
-pub(super) const STOP_LIMIT: Duration = Duration::from_secs(90);
+pub(super) use dexgram_cli_support::foreground::service::client::STOP_LIMIT;
 
 fn open(access: ServiceAccess) -> Result<Option<Service>> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -95,7 +95,7 @@ fn start(service: &Service) -> Result<()> {
     }
     running(service)?;
     // SCM running confirms a listener. Also authenticate and exercise it.
-    pipe::connect(service)?.query(super::protocol::Request::Status)?;
+    pipe::connect(service)?.query(&super::protocol::Request::Status)?;
     Ok(())
 }
 
@@ -121,7 +121,12 @@ fn stop(service: &Service) -> Result<()> {
     Ok(())
 }
 
-fn install() -> Result<()> {
+enum Source {
+    Portable,
+    Desktop,
+}
+
+fn install(source: Source) -> Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -146,7 +151,19 @@ fn install() -> Result<()> {
         account_name: None,
         account_password: None,
     };
-    bundle::stage(&dir)?;
+    let rollback = || match source {
+        Source::Portable => bundle::remove(&dir),
+        // The desktop installer owns these files and handles its own rollback.
+        Source::Desktop => Ok(()),
+    };
+    match source {
+        Source::Portable => bundle::stage(&dir)?,
+        Source::Desktop => {
+            bundle::verify_desktop(&dir)?;
+            ensure!(bundle::pending(&dir)?, "No pending desktop setup.");
+            drop(crate::wintun::open_driver(&dir.join("wintun.dll"))?);
+        }
+    }
     let rights = ServiceAccess::START
         | ServiceAccess::STOP
         | ServiceAccess::QUERY_STATUS
@@ -156,7 +173,7 @@ fn install() -> Result<()> {
         Err(error) => {
             return with_cleanup(
                 Err(error).context("Cannot register the Windows service."),
-                bundle::remove(&dir),
+                rollback(),
             );
         }
     };
@@ -165,7 +182,7 @@ fn install() -> Result<()> {
             stop(&service)?;
             service.delete()?;
             drop(service);
-            bundle::remove(&dir)
+            rollback()
         })();
         return with_cleanup(Err(error), cleanup);
     }
@@ -178,7 +195,17 @@ fn install() -> Result<()> {
 #[derive(PartialEq, Eq)]
 enum Removal {
     ServiceOnly,
+    Registration,
     Full,
+}
+
+fn require_portable() -> Result<()> {
+    let dir = bundle::directory()?;
+    ensure!(
+        !dir.join("unins000.dat").try_exists()? && !dir.join("dexgram-vpn-gui.exe").try_exists()?,
+        "Use Settings in the desktop or Windows Installed apps to remove DexGram VPN."
+    );
+    Ok(())
 }
 
 fn uninstall(service: Service, removal: Removal) -> Result<()> {
@@ -187,7 +214,7 @@ fn uninstall(service: Service, removal: Removal) -> Result<()> {
     let running_copy = installed.try_exists()?
         && std::env::current_exe()?.canonicalize()? == installed.canonicalize()?;
     ensure!(
-        !running_copy || removal == Removal::Full,
+        !running_copy || removal != Removal::ServiceOnly,
         "Run 'service uninstall' from the extracted bundle so Windows can remove the installed executable."
     );
     // Validate the installed inventory before stopping the service, removing
@@ -209,6 +236,7 @@ fn uninstall(service: Service, removal: Removal) -> Result<()> {
         );
     }
     stop(&service)?;
+    super::firewall::release()?;
     if removal == Removal::Full {
         // A foreground session can also be using the installed executable.
         // Wait for it before removing its engine or deleting the service.
@@ -238,16 +266,100 @@ fn uninstall(service: Service, removal: Removal) -> Result<()> {
 }
 
 pub(crate) fn uninstall_and_clear_user() -> Result<()> {
+    require_portable()?;
     match open(ServiceAccess::STOP | ServiceAccess::DELETE).context(ADMIN)? {
-        Some(service) => uninstall(service, Removal::Full),
+        Some(service) => {
+            owner(&service)?;
+            uninstall(service, Removal::Full)
+        }
         None => uninstall::personal(&HOST),
     }
 }
 
+fn owner(service: &Service) -> Result<()> {
+    let config = service.query_config()?;
+    let sid = pipe::current_sid()?;
+    ensure!(
+        config
+            .executable_path
+            .to_str()
+            .and_then(|args| args.rsplit_once(' '))
+            .is_some_and(|(_, owner)| owner == sid),
+        "Use the Windows account that owns the VPN service."
+    );
+    Ok(())
+}
+
+fn report_json() -> Result<()> {
+    #[derive(Serialize)]
+    struct Snapshot {
+        version: u8,
+        state: &'static str,
+    }
+    let state = || -> Result<_> {
+        let Some(service) = installed()? else {
+            return Ok("absent");
+        };
+        Ok(match service.query_status()?.current_state {
+            ServiceState::Running => "running",
+            ServiceState::StartPending => "starting",
+            ServiceState::StopPending => "stopping",
+            ServiceState::Stopped => "stopped",
+            state => bail!("Unsupported VPN service state {state:?}."),
+        })
+    };
+    let (state, outcome) = match state() {
+        Ok(state) => (state, Ok(())),
+        Err(error) => ("unavailable", Err(error)),
+    };
+    json::reply(
+        outcome,
+        std::io::stdout().lock(),
+        &Snapshot {
+            version: json::VERSION,
+            state,
+        },
+    )
+}
+
 pub(super) fn manage(action: Management) -> Result<()> {
     let access = match action {
-        Management::Install => return install(),
-        Management::Status => {
+        Management::Install => return install(Source::Portable),
+        Management::Register => return install(Source::Desktop),
+        Management::Purge | Management::Unregister => {
+            let dir = bundle::directory()?;
+            bundle::verify_desktop(&dir)?;
+            let pending = bundle::pending(&dir)?;
+            let service = open(ServiceAccess::STOP | ServiceAccess::DELETE)?;
+            if matches!(action, Management::Purge) && pending {
+                // A failed first setup has no service owner. Only the
+                // installer may roll back its files, never a personal login.
+                ensure!(
+                    service.is_none(),
+                    "Cannot roll back a registered desktop installation."
+                );
+                std::fs::remove_file(dir.join(bundle::PENDING))?;
+                return output("Rolling back the incomplete desktop installation.");
+            }
+            let service = service.context("Missing desktop service.")?;
+            owner(&service)?;
+            let removal = if matches!(action, Management::Purge) {
+                Removal::Full
+            } else {
+                ensure!(pending, "No pending desktop setup.");
+                Removal::Registration
+            };
+            return uninstall(service, removal);
+        }
+        Management::VerifyOwner => {
+            owner(&installed()?.context("No installed service.")?)?;
+            let dir = bundle::directory()?;
+            bundle::verify_desktop(&dir)?;
+            drop(crate::wintun::open_driver(&dir.join("wintun.dll"))?);
+            return Ok(());
+        }
+        Management::Status { json: true } => return report_json(),
+        Management::Status { json: false } => {
             return match installed()? {
                 None => output(
                     "DexGram VPN service is not installed. System tunnels run in the foreground.",
@@ -278,10 +390,16 @@ pub(super) fn manage(action: Management) -> Result<()> {
             output("DexGram VPN service stopped.")
         }
         Management::Uninstall => {
+            require_portable()?;
             uninstall(service, Removal::ServiceOnly)?;
             output("DexGram VPN service removed. Your personal login and device ID are unchanged.")
         }
-        Management::Install | Management::Status => {
+        Management::Install
+        | Management::Register
+        | Management::Unregister
+        | Management::Purge
+        | Management::VerifyOwner
+        | Management::Status { .. } => {
             bail!("Unexpected service management operation.")
         }
     }

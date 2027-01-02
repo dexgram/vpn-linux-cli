@@ -8,11 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-from http.server import ThreadingHTTPServer
 
-from native import ACCOUNT, Api, DISCONNECTED, PRIVATE, free_port, server
+from native import ACCOUNT, DISCONNECTED, PRIVATE, free_port, local_api, server
 
 
 def exercise(source, fixture, temporary):
@@ -37,14 +35,18 @@ def exercise(source, fixture, temporary):
         return json.loads(run("status", "--json"))
 
     installed = False
+    assert not profile.exists()
+    rejected = subprocess.run([cli, "connect", "--tun", "--require-service", "FR", "--account-stdin"],
+                              env=env, input=b"", capture_output=True, timeout=10)
+    assert rejected.returncode == 1 and b"protected VPN service is missing" in rejected.stderr
+    assert not profile.exists(), "A missing service must not start a foreground VPN"
     if windows:
         service_dir = Path(os.environ["ProgramFiles"]) / "DexGram VPN"
         assert not service_dir.exists()
         assert b"not installed" in run("service", "status")
-    with ThreadingHTTPServer(("127.0.0.1", 0), Api) as api:
-        api.calls, api.devices, api.catalog = [], set(), [server("ca.test")]
-        thread = threading.Thread(target=api.serve_forever)
-        thread.start()
+        assert json.loads(run("service", "status", "--json")) == {"version": 1, "state": "absent"}
+    with local_api() as api:
+        api.catalog = [server("ca.test")]
         proxy = None
         try:
             if windows:
@@ -60,6 +62,7 @@ def exercise(source, fixture, temporary):
                 installed = True
                 assert (service_dir / cli.name).is_file()
                 assert b"Running" in run("service", "status")
+                assert json.loads(run("service", "status", "--json")) == {"version": 1, "state": "running"}
                 assert status() == DISCONNECTED
                 run("service", "install", expected=1)
                 run("disconnect")
@@ -75,6 +78,8 @@ def exercise(source, fixture, temporary):
                 run("service", "install")
                 installed = True
                 installed_cli = service_dir / cli.name
+                run("service", "purge", executable=installed_cli, expected=1)
+                assert b"Running" in run("service", "status")
                 run("service", "uninstall", executable=installed_cli, expected=1)
                 run("--uninstall", executable=installed_cli)
                 installed = False
@@ -122,8 +127,6 @@ def exercise(source, fixture, temporary):
             run("list", "--json", executable=source / cli.name, expected=1)
             assert not api.calls, "Uninstall must forget the login even after changing API origins"
         finally:
-            api.shutdown()
-            thread.join()
             if proxy is not None and proxy.poll() is None:
                 run("disconnect", executable=source / cli.name)
                 proxy.wait(timeout=15)

@@ -11,8 +11,10 @@ use crate::cli::{self, Action, Target};
 use crate::directory::Directory;
 use crate::language::Language;
 use crate::model::{
-    Failure, Location, Lockdown, Mode, Profile, Protocol, Rules, Scope, Server, Status,
+    Connection, Failure, Location, Lockdown, Mode, NATIVE, Profile, Protocol, Rules, Scope, Server,
+    Status,
 };
+use crate::preferences::{self, Preferences};
 use crate::tray::{self, Event, Panel};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -29,7 +31,8 @@ pub enum Page {
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Appearance {
     System,
     Light,
@@ -63,7 +66,7 @@ pub enum Ui {
     Open(Page),
     Scope(Scope),
     Appearance(Appearance),
-    Language(Language),
+    Language(Option<Language>),
     NextProtocol(Protocol),
     ToggleProtocol,
     ApplyProtocol(Protocol),
@@ -77,6 +80,12 @@ pub enum Ui {
     Select(Option<usize>),
     Number(Zeroizing<String>),
     Save,
+    #[cfg(not(target_os = "linux"))]
+    ConfirmRemoval(bool),
+    #[cfg(not(target_os = "linux"))]
+    Uninstall,
+    #[cfg(not(target_os = "linux"))]
+    Recover,
     ConfirmForget(bool),
     Forget,
 }
@@ -108,14 +117,14 @@ pub enum Catalog {
 
 #[derive(PartialEq, Eq)]
 pub struct ProxyRestart {
-    domain: String,
+    target: Target,
     port: NonZeroU16,
-    protocol: Protocol,
+    protocol: Option<Protocol>,
 }
 
 #[derive(PartialEq, Eq)]
 pub enum Pending {
-    StopForProtocol(ProxyRestart),
+    StopForRestart(ProxyRestart),
     AwaitStop(ProxyRestart),
     StartProxy,
     Connect,
@@ -178,7 +187,9 @@ pub struct App {
     pub page: Page,
     pub scope: Scope,
     pub language: Language,
-    pub appearance: Appearance,
+    pub preferences: Preferences,
+    // Retain the last disk value for a retry after a session-only change.
+    pub saved_before_error: Option<Preferences>,
     system_theme: theme::Mode,
     system: Status,
     personal: Status,
@@ -196,6 +207,8 @@ pub struct App {
     next_protocol: Option<Protocol>,
     pub protocol_open: bool,
     pub number: Zeroizing<String>,
+    #[cfg(not(target_os = "linux"))]
+    pub confirm_removal: bool,
     pub confirm_forget: bool,
     pub pending: Option<Pending>,
     failure: Option<Failure>,
@@ -208,14 +221,23 @@ pub struct App {
 impl App {
     pub fn new(icons: tray::Icons) -> (Self, Task<Message>) {
         let (panel, task) = Panel::new(icons);
+        let (preferences, saved_before_error) =
+            match preferences::directory().and_then(|dir| Preferences::read(&dir)) {
+                Ok(settings) => (settings, None),
+                Err(error) => {
+                    eprintln!("Cannot read desktop preferences: {error}");
+                    (Preferences::default(), Some(Preferences::default()))
+                }
+            };
         let mut app = Self {
             exit_ip: ExitIp::Idle,
             ip_revision: 0,
             panel,
             page: Page::Connection,
             scope: Scope::System,
-            language: Language::English,
-            appearance: Appearance::System,
+            language: preferences.language.unwrap_or_else(Language::system),
+            preferences,
+            saved_before_error,
             system_theme: theme::Mode::None,
             system: Status::UNKNOWN,
             personal: Status::UNKNOWN,
@@ -233,6 +255,8 @@ impl App {
             next_protocol: None,
             protocol_open: false,
             number: Zeroizing::default(),
+            #[cfg(not(target_os = "linux"))]
+            confirm_removal: false,
             confirm_forget: false,
             pending: None,
             failure: None,
@@ -262,7 +286,7 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
-        match self.appearance {
+        match self.preferences.appearance.unwrap_or(Appearance::System) {
             Appearance::Dark => Theme::Dark,
             Appearance::System if self.system_theme == theme::Mode::Dark => Theme::Dark,
             _ => Theme::Light,
@@ -270,6 +294,9 @@ impl App {
     }
 
     pub fn status(&self, scope: Scope) -> &Status {
+        if NATIVE {
+            return &self.system;
+        }
         match scope {
             Scope::System => &self.system,
             Scope::Personal => &self.personal,
@@ -323,6 +350,21 @@ impl App {
     }
 
     pub fn can_select(&self) -> bool {
+        if NATIVE
+            && matches!(
+                self.system,
+                Status::Connected {
+                    connection: Connection::Tun {
+                        kill_switch: false,
+                        ..
+                    },
+                    ..
+                }
+            )
+        {
+            // An externally launched foreground tunnel has no protected handoff.
+            return false;
+        }
         matches!(self.control(), Control::Connect)
             || (self.pending.is_none()
                 && matches!(self.status(self.scope), Status::Connected { .. })
@@ -337,13 +379,13 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        self.panel.refresh(
+        let info = tray::Info::new(
             self.language,
             self.scope,
             self.control(),
             self.status(self.scope),
         );
-        task
+        Task::batch([task, self.panel.refresh(info).map(Message::Tray)])
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -359,7 +401,7 @@ impl App {
             }
             Message::Tick => return self.poll(),
             Message::SettingsTick => {
-                if self.ready && self.pending.is_none() && !self.panel.hidden() {
+                if !NATIVE && self.ready && self.pending.is_none() && !self.panel.hidden() {
                     return self.refresh();
                 }
             }
@@ -482,6 +524,9 @@ impl App {
     }
 
     fn poll(&mut self) -> Task<Message> {
+        if NATIVE {
+            return self.poll_scope(Scope::System);
+        }
         Task::batch([
             self.poll_scope(Scope::System),
             self.poll_scope(Scope::Personal),
@@ -489,6 +534,9 @@ impl App {
     }
 
     fn snapshot(&mut self, scope: Scope, status: Status) -> Task<Message> {
+        if NATIVE {
+            return self.native_snapshot(status);
+        }
         let changed = scope == Scope::System
             && std::mem::discriminant(&status) != std::mem::discriminant(&self.system);
         match scope {
@@ -528,25 +576,45 @@ impl App {
         Task::batch([protection, self.confirm_action(), self.check_ip()])
     }
 
+    // Native status has one owner. Only a verified mode can override the
+    // selection for the next connection. Recovery retains the previous mode.
+    fn native_snapshot(&mut self, status: Status) -> Task<Message> {
+        if confirmed_tun(&self.system) != confirmed_tun(&status) {
+            self.clear_ip();
+        }
+        match &status {
+            Status::Connected {
+                connection: Connection::Tun { .. },
+                ..
+            } => self.scope = Scope::System,
+            Status::Connected {
+                connection: Connection::Socks5 { .. },
+                ..
+            }
+            | Status::Verifying { .. } => self.scope = Scope::Personal,
+            _ => {}
+        }
+        self.system = status;
+        if !self.ready {
+            self.ready = true;
+            return Task::batch([self.refresh(), self.check_ip()]);
+        }
+        Task::batch([self.confirm_action(), self.check_ip()])
+    }
+
     fn confirm_action(&mut self) -> Task<Message> {
         match self.pending.take() {
-            Some(Pending::AwaitStop(restart)) if matches!(self.personal, Status::Disconnected) => {
-                self.next_protocol = Some(restart.protocol);
-                return self.start(
-                    Pending::StartProxy,
-                    Action::Connect {
-                        target: Some(Target::Server(restart.domain)),
-                        protocol: Some(restart.protocol),
-                        port: Some(restart.port),
-                    },
-                );
+            Some(Pending::AwaitStop(restart))
+                if matches!(self.status(self.scope), Status::Disconnected) =>
+            {
+                self.next_protocol = restart.protocol;
+                return self.launch(Some(restart.target), restart.protocol, Some(restart.port));
             }
-            Some(Pending::AwaitStop(_)) if !matches!(self.personal, Status::Stopping) => {
+            Some(Pending::AwaitStop(_)) if !matches!(self.status(self.scope), Status::Stopping) => {
                 self.failure = Some(Failure::Unavailable);
             }
-            // The user can disconnect as soon as the proxy has a control socket,
-            // even though systemd-run --wait will stay alive until the proxy exits.
-            Some(Pending::StartProxy) if self.personal.active() => {}
+            // A foreground CLI stays alive until disconnect.
+            Some(Pending::StartProxy) if self.status(self.scope).active() => {}
             Some(Pending::ConfirmStatus) => {}
             pending => self.pending = pending,
         }
@@ -554,7 +622,7 @@ impl App {
     }
 
     fn protection(&mut self) -> Task<Message> {
-        if !self.protection_probe.start() {
+        if NATIVE || !self.protection_probe.start() {
             return Task::none();
         }
         Task::perform(join(cli::rules(), cli::lockdown()), |(rules, lockdown)| {
@@ -609,6 +677,10 @@ impl App {
     fn open(&mut self, page: Page) -> Task<Message> {
         self.protocol_open = false;
         self.page = page;
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.confirm_removal = false;
+        }
         self.number = Zeroizing::default();
         self.confirm_forget = false;
         self.failure = None;
@@ -628,6 +700,19 @@ impl App {
         }
     }
 
+    fn set_preferences(&mut self, next: Preferences) {
+        let saved = self.saved_before_error.unwrap_or(self.preferences);
+        self.saved_before_error =
+            match preferences::directory().and_then(|dir| saved.replace(&dir, next)) {
+                Ok(()) => None,
+                Err(error) => {
+                    eprintln!("Cannot save desktop preferences: {error}");
+                    Some(saved)
+                }
+            };
+        self.preferences = next;
+    }
+
     fn interact(&mut self, ui: Ui) -> Task<Message> {
         match ui {
             Ui::Minimize => {
@@ -635,6 +720,11 @@ impl App {
                 return self.panel.minimize().map(Message::Tray);
             }
             Ui::Language(language) => {
+                self.set_preferences(Preferences {
+                    language,
+                    ..self.preferences
+                });
+                let language = language.unwrap_or_else(Language::system);
                 self.language = language;
                 if let Catalog::Ready(directory) = &mut self.catalog {
                     *directory = Directory::new(
@@ -644,7 +734,10 @@ impl App {
                     );
                 }
             }
-            Ui::Appearance(appearance) => self.appearance = appearance,
+            Ui::Appearance(appearance) => self.set_preferences(Preferences {
+                appearance: (appearance != Appearance::System).then_some(appearance),
+                ..self.preferences
+            }),
             _ if !self.ready => {}
             Ui::Open(page) => return self.open(page),
             Ui::Search(query) => {
@@ -673,6 +766,37 @@ impl App {
             }
             Ui::ConfirmForget(confirm) => self.confirm_forget = confirm,
             _ if self.pending.is_some() => {}
+            #[cfg(not(target_os = "linux"))]
+            Ui::Recover => {
+                if self.page == Page::Settings && matches!(self.system, Status::Unavailable { .. })
+                {
+                    return self.start(Pending::Disconnect, Action::Disconnect);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            Ui::ConfirmRemoval(confirm) => {
+                self.confirm_removal = confirm && self.page == Page::Settings
+            }
+            #[cfg(not(target_os = "linux"))]
+            Ui::Uninstall => {
+                if self.confirm_removal && self.page == Page::Settings {
+                    self.confirm_removal = false;
+                    match crate::uninstall::launch() {
+                        Ok(()) => return iced::exit(),
+                        Err(error) => {
+                            eprintln!("Cannot start the uninstaller: {error}");
+                            self.failure = Some(Failure::Removal);
+                        }
+                    }
+                }
+            }
+            Ui::Scope(scope) if NATIVE => {
+                if matches!(self.system, Status::Disconnected) {
+                    self.scope = scope;
+                    self.protocol_open = false;
+                    self.failure = None;
+                }
+            }
             Ui::Scope(scope) => {
                 self.clear_ip();
                 self.scope = scope;
@@ -705,7 +829,7 @@ impl App {
             Ui::Forget
                 if self.confirm_forget
                     && self.can_edit_login()
-                    && self.scope == Scope::Personal =>
+                    && self.scope.account() == Scope::Personal =>
             {
                 self.confirm_forget = false;
                 return self.start(Pending::Forget, Action::ForgetPersonal);
@@ -758,7 +882,7 @@ impl App {
     pub fn current_preference(&self) -> Option<Protocol> {
         match self.status(self.scope) {
             Status::Disconnected => self.next_preference(),
-            Status::Connected { .. } if self.scope == Scope::System => {
+            Status::Connected { .. } if !NATIVE && self.scope == Scope::System => {
                 self.profile.as_ref()?.protocol()
             }
             // A foreground --protocol override is not saved in the profile.
@@ -768,6 +892,12 @@ impl App {
     }
 
     fn apply_protocol(&mut self, value: Protocol) -> Task<Message> {
+        if NATIVE
+            && self.can_select()
+            && let Status::Connected { server, .. } = &self.system
+        {
+            return self.restart(Target::Server(server.domain.clone()), Some(value));
+        }
         match (self.scope, self.status(self.scope)) {
             (_, Status::Disconnected) => self.next_protocol = Some(value),
             (
@@ -792,18 +922,11 @@ impl App {
                 Scope::Personal,
                 Status::Connected {
                     server,
-                    connection: crate::model::Connection::Socks5 { port },
+                    connection: crate::model::Connection::Socks5 { .. },
                     ..
                 },
             ) if self.can_select() => {
-                return self.start(
-                    Pending::StopForProtocol(ProxyRestart {
-                        domain: server.domain.clone(),
-                        port: *port,
-                        protocol: value,
-                    }),
-                    Action::Disconnect,
-                );
+                return self.restart(Target::Server(server.domain.clone()), Some(value));
             }
             _ => {}
         }
@@ -816,13 +939,60 @@ impl App {
             .map(|location| Target::Server(location.domain.clone()))
     }
 
+    fn restart(&mut self, target: Target, protocol: Option<Protocol>) -> Task<Message> {
+        match self.status(self.scope) {
+            Status::Connected {
+                connection: Connection::Socks5 { port },
+                ..
+            } => self.start(
+                Pending::StopForRestart(ProxyRestart {
+                    target,
+                    protocol,
+                    port: *port,
+                }),
+                Action::Disconnect,
+            ),
+            Status::Connected {
+                server,
+                connection:
+                    Connection::Tun {
+                        kill_switch: true, ..
+                    },
+                ..
+            } if NATIVE => self.start(
+                Pending::Connect,
+                Action::ReplaceTunnel {
+                    current: server.domain.clone(),
+                    target,
+                    protocol,
+                },
+            ),
+            _ => Task::none(),
+        }
+    }
+
     fn connect(&mut self, target: Option<Target>) -> Task<Message> {
+        if NATIVE && self.system.active() {
+            return match target {
+                Some(target) => self.restart(target, self.next_protocol),
+                None => Task::none(),
+            };
+        }
         // A running personal client accepts destination changes only.
         let protocol = if self.status(self.scope).active() {
             None
         } else {
             self.next_protocol
         };
+        self.launch(target, protocol, None)
+    }
+
+    fn launch(
+        &mut self,
+        target: Option<Target>,
+        protocol: Option<Protocol>,
+        port: Option<NonZeroU16>,
+    ) -> Task<Message> {
         // Even a switch can launch a new foreground proxy if the old one
         // exits between reading its status and submitting the request.
         let pending = match self.scope {
@@ -834,7 +1004,7 @@ impl App {
             Action::Connect {
                 target,
                 protocol,
-                port: None,
+                port,
             },
         )
     }
@@ -866,7 +1036,7 @@ impl App {
     fn finish(&mut self, result: Result<(), Failure>) -> Task<Message> {
         match self.pending.take() {
             Some(Pending::Save | Pending::Forget) => self.clear_login(),
-            Some(Pending::StopForProtocol(restart)) if result.is_ok() => {
+            Some(Pending::StopForRestart(restart)) if result.is_ok() => {
                 self.pending = Some(Pending::AwaitStop(restart));
             }
             _ => self.pending = Some(Pending::ConfirmStatus),
@@ -879,7 +1049,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::model::{Connection, Dns, Storage};
@@ -1231,12 +1401,79 @@ mod tests {
         let _wait = app.snapshot(Scope::Personal, Status::Stopping);
         assert!(matches!(
             &app.pending,
-            Some(Pending::AwaitStop(ProxyRestart { domain, port, protocol: Protocol::Http2 }))
+            Some(Pending::AwaitStop(ProxyRestart { target: Target::Server(domain), port, protocol: Some(Protocol::Http2) }))
                 if domain == "ca.test" && port.get() == 1081
         ));
         let _restart = app.snapshot(Scope::Personal, Status::Disconnected);
         assert!(app.pending == Some(Pending::StartProxy));
         assert!(app.next_preference() == Some(Protocol::Http2));
         assert!(matches!(app.exit_ip, ExitIp::Idle));
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod native_tests {
+    use super::*;
+    use crate::model::Storage;
+
+    #[test]
+    fn only_a_protected_tunnel_can_switch_without_a_disconnect() {
+        let (mut app, _) = App::new(tray::Icons::load().unwrap());
+        app.profile = Some(Profile::Configured {
+            mode: None,
+            storage: Storage::Keyring,
+            protocol_preference: Protocol::Auto,
+        });
+        for protected in [false, true] {
+            let document = format!(
+                r#"{{"version":2,"state":"connected","server":{{"country":"CA","city":null,"domain":"ca.test"}},"connection":{{"mode":"tun","killSwitch":{protected},"dns":"default","dnsWarning":false,"lanDnsOnly":false}}}}
+"#
+            );
+            let _poll = app.snapshot(Scope::System, Status::decode(true, document.as_bytes()));
+            assert!(app.scope == Scope::System);
+            assert_eq!(app.can_select(), protected);
+            let _change = app.apply_protocol(Protocol::Http2);
+            assert!(app.pending == protected.then_some(Pending::Connect));
+        }
+    }
+
+    #[test]
+    fn recovery_and_removal_require_current_settings_actions() {
+        let (mut app, _) = App::new(tray::Icons::load().unwrap());
+        let _initial = app.snapshot(Scope::System, Status::UNKNOWN);
+        let _stale = app.interact(Ui::Recover);
+        assert!(app.pending.is_none());
+        let _settings = app.open(Page::Settings);
+        let _confirm = app.interact(Ui::ConfirmRemoval(true));
+        assert!(app.confirm_removal);
+        let _cancel = app.open(Page::Connection);
+        assert!(!app.confirm_removal);
+        let _settings = app.open(Page::Settings);
+        let _idle = app.snapshot(Scope::System, Status::Disconnected);
+        let _stale = app.interact(Ui::Recover);
+        assert!(app.pending.is_none());
+        let _failure = app.snapshot(Scope::System, Status::UNKNOWN);
+        let _recover = app.interact(Ui::Recover);
+        assert!(app.pending == Some(Pending::Disconnect));
+    }
+
+    #[test]
+    fn external_proxy_locks_mode_and_an_unknown_stop_cancels_the_restart() {
+        let (mut app, _) = App::new(tray::Icons::load().unwrap());
+        let document = r#"{"version":2,"state":"connected","server":{"country":"CA","city":null,"domain":"ca.test"},"connection":{"mode":"socks5","port":1081}}"#;
+        let status = Status::decode(true, format!("{document}\n").as_bytes());
+        let _initial = app.snapshot(Scope::System, status);
+        assert!(app.scope == Scope::Personal);
+        let _switch = app.interact(Ui::Scope(Scope::System));
+        assert!(app.scope == Scope::Personal);
+        let _restart = app.restart(Target::Country("FR".into()), Some(Protocol::Http2));
+        let _stop = app.finish(Ok(()));
+        assert!(matches!(
+            app.pending,
+            Some(Pending::AwaitStop(ProxyRestart { port, .. })) if port.get() == 1081
+        ));
+        let _unknown = app.snapshot(Scope::System, Status::UNKNOWN);
+        assert!(app.pending.is_none());
+        assert!(app.failure == Some(Failure::Unavailable));
     }
 }

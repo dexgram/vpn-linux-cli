@@ -1,4 +1,26 @@
-# DexGram VPN on the Linux desktop
+# DexGram VPN desktop
+
+Linux, Windows and macOS share the Iced interface. See the
+[native desktop guide](native-desktop.md) for Windows and macOS installers,
+system tunnel requirements, service recovery and removal. The installation
+instructions below cover Linux.
+
+## Language and appearance
+
+The first launch uses **System** for both settings. On startup, the GUI
+selects the first supported language in the OS preference list. Regional
+variants such as `fr-CA` select French. English is the fallback. The window
+follows light and dark theme changes while open. Restart the interface
+after changing the system language.
+
+Only an explicit language or appearance is written to `gui.toml`. Select
+**System** again to remove that override. Resetting both removes the file.
+The Linux location is `$XDG_CONFIG_HOME/dexgram-vpn/gui.toml`, defaulting
+to `~/.config/dexgram-vpn/gui.toml`. Keep the directory private (0700) and
+the file owner-only (0600). No login or VPN configuration belongs here.
+If saving fails, the GUI warns that the choice applies to this run.
+
+## Linux desktop
 
 Run `dexgram-vpn-gui` as your ordinary desktop user. The optional Iced
 window controls the same VPN as the CLI. You can open the GUI during an
@@ -159,10 +181,10 @@ VPN service and the [firewall](firewall.md) in place.
   server. Both actions start a connection or switch an active one.
   Search by localized country, code, original or translated city, or domain.
   Flags are bundled locally. Unknown names retain the catalog spelling.
-- **Settings** selects English (default), French, Spanish or German for the
+- **Settings** selects the system language, English, French, Spanish or German for the
   window and tray, profile, appearance and protocol for the next connection.
   Choosing a protocol here leaves the active connection unchanged.
-  Window preferences last for this run. Firewall rules can remain after
+  The selected profile and next protocol are session choices. Firewall rules can remain after
   a deliberate disconnect.
 - Launching the application again on the same display requests that the
   existing window reopen or gain focus. The compositor controls focus.

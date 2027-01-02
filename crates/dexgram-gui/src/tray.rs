@@ -1,19 +1,23 @@
-//! An optional `StatusNotifierItem` on the user's session bus. Only discard
-//! the window once a panel has accepted the icon. Reopen it on panel loss.
+//! Only hide the window after the desktop accepts the icon. Reopen it on
+//! panel loss, including failures while updating the native menu.
 use crate::language::Language;
-use std::time::Duration;
-
-use iced::futures::{SinkExt, Stream};
-use iced::{Size, Task, stream, window};
-use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods, menu::StandardItem};
-use resvg::{tiny_skia, usvg};
-use tokio::sync::{mpsc, watch};
+use iced::{Size, Task, window};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use {ksni::Icon, linux::events, tokio::sync::watch};
+#[cfg(not(target_os = "linux"))]
+mod native;
+#[cfg(not(target_os = "linux"))]
+use native::{Icon, events};
+use resvg::tiny_skia;
 
 use crate::app::Control;
 use crate::model::{Scope, Status};
 
-pub const LOGO: &[u8] = include_bytes!("../assets/logo.svg");
+#[cfg(target_os = "linux")]
 const APP_ID: &str = "com.dexgram.VPN";
+#[cfg(target_os = "linux")]
 const NAME: &str = "DexGram VPN";
 
 #[derive(Clone)]
@@ -23,28 +27,27 @@ pub struct Icons {
     connected: Icon,
 }
 
+fn rgba(pixels: &tiny_skia::Pixmap) -> Vec<u8> {
+    pixels
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let color = pixel.demultiply();
+            [color.red(), color.green(), color.blue(), color.alpha()]
+        })
+        .collect()
+}
+
 impl Icons {
     pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
         const SIZE: u16 = 64;
         let side = u32::from(SIZE);
-        let tree = usvg::Tree::from_data(LOGO, &usvg::Options::default())?;
-        let mut pixels =
-            tiny_skia::Pixmap::new(side, side).ok_or("Cannot allocate the window icon.")?;
-        let scale = f32::from(SIZE) / tree.size().width();
-        let top = (f32::from(SIZE) - tree.size().height() * scale) / 2.0;
-        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(0.0, top);
-        resvg::render(&tree, transform, &mut pixels.as_mut());
-        let rgba = pixels
-            .pixels()
-            .iter()
-            .flat_map(|pixel| {
-                let c = pixel.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect();
-        let window = window::icon::from_rgba(rgba, side, side)?;
-        // The panel expects ARGB in network byte order. Prepare both variants
-        // once so a status update needs no rendering or image decoding.
+        let mut pixels = crate::logo::render(SIZE)?;
+        let window = window::icon::from_rgba(rgba(&pixels), side, side)?;
+        // Render both states once. The Linux panel expects network-order ARGB.
+        #[cfg(not(target_os = "linux"))]
+        let panel_icon = native::icon;
+        #[cfg(target_os = "linux")]
         let panel_icon = |pixels: &tiny_skia::Pixmap| {
             let data = pixels
                 .pixels()
@@ -83,6 +86,9 @@ impl Icons {
 }
 
 pub enum Event {
+    #[cfg(not(target_os = "linux"))]
+    Install(Icon, Icon),
+    #[cfg(target_os = "linux")]
     Ready(watch::Sender<Info>),
     Offline,
     Show,
@@ -101,7 +107,7 @@ pub struct Info {
 }
 
 impl Info {
-    fn new(language: Language, scope: Scope, control: Control, status: &Status) -> Self {
+    pub fn new(language: Language, scope: Scope, control: Control, status: &Status) -> Self {
         Self {
             scope,
             control,
@@ -120,143 +126,12 @@ impl Info {
     }
 }
 
-struct Item {
-    icon: Icon,
-    connected: Icon,
-    info: Info,
-    events: mpsc::Sender<Event>,
-}
-
-impl Item {
-    fn notify(&self, event: Event) {
-        // A D-Bus callback must never block. Coalesce excess clicks if Iced
-        // is already handling a burst, and stop sending once it has exited.
-        match self.events.try_send(event) {
-            Ok(())
-            | Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {}
-        }
-    }
-}
-
-impl Tray for Item {
-    fn id(&self) -> String {
-        APP_ID.into()
-    }
-    fn title(&self) -> String {
-        NAME.into()
-    }
-    fn icon_pixmap(&self) -> Vec<Icon> {
-        let icon = if self.info.connected {
-            &self.connected
-        } else {
-            &self.icon
-        };
-        vec![icon.clone()]
-    }
-
-    fn icon_accessible_desc(&self) -> String {
-        self.info.description()
-    }
-    fn tool_tip(&self) -> ToolTip {
-        ToolTip {
-            title: self.title(),
-            description: self.info.description(),
-            ..Default::default()
-        }
-    }
-
-    fn activate(&mut self, _: i32, _: i32) {
-        self.notify(Event::Show);
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        let info = self.info;
-        let t = info.language.text();
-        vec![
-            StandardItem {
-                label: info.description(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: t.open.into(),
-                activate: Box::new(|item: &mut Self| item.notify(Event::Show)),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: info.control.label(t).into(),
-                enabled: info.control != Control::Wait,
-                activate: Box::new(move |item: &mut Self| {
-                    item.notify(Event::Control(info.scope, info.control));
-                }),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: t.quit.into(),
-                activate: Box::new(|item: &mut Self| item.notify(Event::Quit)),
-                ..Default::default()
-            }
-            .into(),
-        ]
-    }
-
-    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
-        // Shut down the item. Dropping its sender wakes the window owner.
-        false
-    }
-}
-
-fn events(icon: Icon, connected: Icon) -> impl Stream<Item = Event> {
-    stream::channel(8, async move |mut output| {
-        let (sender, mut clicks) = mpsc::channel(8);
-        let info = Info::new(
-            Language::English,
-            Scope::System,
-            Control::Wait,
-            &Status::UNKNOWN,
-        );
-        let (updates, mut changes) = watch::channel(info);
-        let item = Item {
-            icon,
-            connected,
-            info,
-            events: sender,
-        };
-        let Ok(Ok(handle)) = tokio::time::timeout(Duration::from_secs(5), item.spawn()).await
-        else {
-            // The desktop has no compatible panel. Keep ordinary window behavior.
-            return;
-        };
-        if output.send(Event::Ready(updates)).await.is_err() {
-            handle.shutdown().await;
-            return;
-        }
-        loop {
-            tokio::select! {
-                click = clicks.recv() => {
-                    let Some(click) = click else { break };
-                    if output.send(click).await.is_err() { break; }
-                }
-                change = changes.changed() => {
-                    if change.is_err() { break; }
-                    let info = *changes.borrow_and_update();
-                    if handle.update(move |item| item.info = info).await.is_none() { break; }
-                }
-            }
-        }
-        if !handle.is_closed() {
-            handle.shutdown().await;
-        }
-    })
-}
-
 pub struct Panel {
     window: Option<window::Id>,
     icon: window::Icon,
+    #[cfg(not(target_os = "linux"))]
+    indicator: Option<native::Indicator>,
+    #[cfg(target_os = "linux")]
     updates: Option<watch::Sender<Info>>,
 }
 
@@ -265,6 +140,9 @@ impl Panel {
         let mut panel = Self {
             window: None,
             icon: icons.window,
+            #[cfg(not(target_os = "linux"))]
+            indicator: None,
+            #[cfg(target_os = "linux")]
             updates: None,
         };
         let tray = Task::run(events(icons.tray, icons.connected), std::convert::identity)
@@ -274,6 +152,11 @@ impl Panel {
     }
 
     pub fn available(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.indicator.is_some()
+        }
+        #[cfg(target_os = "linux")]
         self.updates
             .as_ref()
             .is_some_and(|updates| !updates.is_closed())
@@ -283,15 +166,23 @@ impl Panel {
         self.window.is_none()
     }
 
-    pub fn refresh(&self, language: Language, scope: Scope, control: Control, status: &Status) {
+    pub fn refresh(&mut self, next: Info) -> Task<Event> {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(indicator) = &mut self.indicator
+            && let Err(error) = indicator.refresh(next)
+        {
+            eprintln!("Cannot refresh the notification icon: {error}");
+            return self.handle(Event::Offline);
+        }
+        #[cfg(target_os = "linux")]
         if let Some(updates) = &self.updates {
-            let next = Info::new(language, scope, control, status);
             updates.send_if_modified(|current| {
                 let changed = *current != next;
                 *current = next;
                 changed
             });
         }
+        Task::none()
     }
 
     pub fn show(&mut self) -> Task<Event> {
@@ -304,6 +195,7 @@ impl Panel {
             position: window::Position::Centered,
             icon: Some(self.icon.clone()),
             exit_on_close_request: false,
+            #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific {
                 application_id: APP_ID.into(),
                 ..Default::default()
@@ -328,9 +220,22 @@ impl Panel {
 
     pub fn handle(&mut self, event: Event) -> Task<Event> {
         match event {
+            #[cfg(not(target_os = "linux"))]
+            Event::Install(icon, connected) => match native::Indicator::new(icon, connected) {
+                Ok(indicator) => self.indicator = Some(indicator),
+                Err(error) => eprintln!("Cannot install the notification icon: {error}"),
+            },
+            #[cfg(target_os = "linux")]
             Event::Ready(updates) => self.updates = Some(updates),
             Event::Offline => {
-                self.updates = None;
+                #[cfg(target_os = "linux")]
+                {
+                    self.updates = None;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.indicator = None;
+                }
                 if self.window.is_none() {
                     return self.show();
                 }
@@ -350,7 +255,7 @@ impl Panel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -376,41 +281,5 @@ mod tests {
         assert_ne!(panel.window, Some(initial));
         let _late_close = panel.handle(Event::Close(initial));
         assert!(!panel.hidden());
-    }
-
-    #[test]
-    fn only_a_confirmed_connection_gets_a_green_indicator() {
-        let icons = Icons::load().unwrap();
-        assert_ne!(icons.tray.data, icons.connected.data);
-        let (events, _) = mpsc::channel(1);
-        let mut item = Item {
-            icon: icons.tray,
-            connected: icons.connected,
-            events,
-            info: Info::new(
-                Language::French,
-                Scope::System,
-                Control::Disconnect,
-                &Status::Connecting { server: None },
-            ),
-        };
-        assert_eq!(item.icon_pixmap()[0].data, item.icon.data);
-        let connected = Status::decode(true, br#"{"version":2,"state":"connected","server":{"country":"CA","city":null,"domain":"ca.test"},"connection":{"mode":"socks5","port":1080}}
-"#);
-        item.info = Info::new(
-            Language::French,
-            Scope::Personal,
-            Control::Disconnect,
-            &connected,
-        );
-        assert_eq!(item.icon_pixmap()[0].data, item.connected.data);
-        assert_eq!(item.icon_accessible_desc(), "Proxy personnel · Connecté");
-        item.info = Info::new(
-            Language::French,
-            Scope::Personal,
-            Control::Refresh,
-            &Status::UNKNOWN,
-        );
-        assert_eq!(item.icon_pixmap()[0].data, item.icon.data);
     }
 }

@@ -19,11 +19,11 @@ use windows_service::service_control_handler::{
 };
 use windows_service::{define_windows_service, service_dispatcher};
 
-use super::NAME;
 use super::manager::STOP_LIMIT;
 use super::pipe::{self, Listener, Pipe};
 use super::protocol::Channel;
 use super::worker::Controller;
+use super::{NAME, firewall};
 use crate::HOST;
 
 // The dispatcher supplies a function pointer. Only the protected executable
@@ -70,7 +70,15 @@ fn serve(listener: Listener, stop: &AtomicBool, controller: &mut Controller) -> 
                 if let Err(error) = controller.handle(
                     request,
                     |selection, ipv4_only, protocol, account, control| {
-                        run_managed_tun(&HOST, selection, ipv4_only, protocol, account, control)
+                        run_managed_tun(
+                            &HOST,
+                            selection,
+                            ipv4_only,
+                            protocol,
+                            account,
+                            control,
+                            &mut firewall::Policy::default(),
+                        )
                     },
                 ) {
                     diagnostic(format_args!("VPN control request failed: {error:#}"));
@@ -94,12 +102,11 @@ fn run(handle: &ServiceStatusHandle, stop: &AtomicBool) -> Result<()> {
     let owner = OWNER.get().context("Missing Windows service owner.")?;
     let listener = pipe::listen(owner)?;
     report(handle, ServiceState::Running, ServiceExitCode::NO_ERROR)?;
-    let mut controller = Controller::default();
+    let mut controller = Controller::protected(firewall::retained(), firewall::release);
     let result = serve(listener, stop, &mut controller);
     let pending = report(handle, ServiceState::StopPending, ServiceExitCode::NO_ERROR)
         .context("Cannot report the pending service stop.");
-    let cleanup = controller.shutdown();
-    with_cleanup(with_cleanup(result, pending), cleanup)
+    controller.finish(with_cleanup(result, pending))
 }
 
 fn service_main(_: Vec<OsString>) {

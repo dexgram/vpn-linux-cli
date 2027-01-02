@@ -1,11 +1,11 @@
-name: Native CLI tests
-run-name: Native CLI tests ${{ github.ref_name }}
+name: Native clients and installers
+run-name: Native clients and installers ${{ github.ref_name }}
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     tags:
-      - 'v?[0-9]+.[0-9]+.[0-9]+'
       - 'v?[0-9]+.[0-9]+.[0-9]+--alpha'
       - 'v?[0-9]+.[0-9]+.[0-9]+--alpha.[0-9]+'
       - 'v?[0-9]+.[0-9]+.[0-9]+--beta'
@@ -77,7 +77,7 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Build and test the platform CLI on the workspace toolchain
+      - name: Build and test the desktop and CLI on the workspace toolchain
         shell: bash
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
@@ -85,9 +85,21 @@ jobs:
           if [[ $PLATFORM == windows ]]; then expected="${{ matrix.arch }}-pc-windows-msvc"; fi
           echo "Building with $(rustc --version) on $host"
           [[ "$host" == "$expected" ]]
-          cargo clippy --locked -p "dexgram-cli-$PLATFORM" -p dexgram-core -p dexgram-cli-support --all-targets --all-features -- -D warnings
-          cargo test --locked -p "dexgram-cli-$PLATFORM" -p dexgram-core -p dexgram-cli-support -- --include-ignored
-          cargo build --locked --release -p "dexgram-cli-$PLATFORM"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python -c '
+          import json, sys
+          (version,) = {p["version"] for p in json.load(sys.stdin)["packages"]}
+          print(version)' | tr -d '\r')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=${GITHUB_REF_NAME#v}
+            [[ "${tag%%--*}" == "$version" ]]
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          packages=(-p "dexgram-cli-$PLATFORM" -p dexgram-gui -p dexgram-core -p dexgram-cli-support)
+          cargo clippy --locked "${packages[@]}" --all-targets --all-features -- -D warnings
+          cargo test --locked "${packages[@]}" -- --include-ignored
+          cargo build --locked --release -p "dexgram-cli-$PLATFORM" -p dexgram-gui
+          cargo run --locked --release -p dexgram-gui --example export-icons -- "$PLATFORM"
           cargo build --locked -p dexgram-cli-support --features foreground --example trusttunnel-fixture
           python tests/native.py "target/release/dexgram-vpn-$PLATFORM$EXE" "target/debug/examples/trusttunnel-fixture$EXE" --credentials
 
@@ -137,7 +149,7 @@ jobs:
             -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx"
           cmake --build build --parallel 3 --target trusttunnel_client
 
-      - name: Assemble and verify the test bundle
+      - name: Assemble and verify the portable CLI bundle
         shell: bash
         run: |
           mkdir "$BUNDLE"
@@ -174,6 +186,42 @@ jobs:
           else
             python -m zipfile -c "$BUNDLE.zip" "$BUNDLE"
           fi
+
+      - name: Compile the Windows installer with a verified Inno Setup compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $compiler = Join-Path $env:RUNNER_TEMP 'Inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Unexpected Inno Setup installer hash.'
+          }
+          if ((Get-AuthenticodeSignature -FilePath $setup).Status -ne 'Valid') { throw 'Invalid Inno Setup signature.' }
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$compiler`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup failed ($($process.ExitCode))." }
+          & "$compiler\ISCC.exe" "/DVersion=$env:VERSION" packaging/windows/desktop.iss
+
+      - name: Build and verify the macOS application and installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: ./scripts/build-macos "${{ matrix.arch }}" "$VERSION"
+
+      - name: Check the installer lifecycle and record its checksum
+        shell: bash
+        run: |
+          python tests/desktop-install.py target/installers "$VERSION" "$PLATFORM" "${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: target/installers/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

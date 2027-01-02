@@ -15,6 +15,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  native:
+    if: github.event.created && !github.event.deleted
+    uses: ./.github/workflows/native-cli.yml
+
   build:
     if: github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
@@ -109,7 +113,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: build
+    needs: [build, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -120,6 +124,12 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           path: release
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          merge-multiple: false
+          path: release/desktop
+
       - name: Publish the verified release
         shell: bash
         working-directory: release
@@ -129,6 +139,20 @@ jobs:
           CLI_PACKAGE: ${{ needs.build.outputs.cli_package }}
         run: |
           tag=$GITHUB_REF_NAME
+          installers=()
+          for platform in windows-x86_64 macos-aarch64 macos-x86_64; do
+            suffix=.pkg
+            if [[ $platform == windows-* ]]; then suffix=-setup.exe; fi
+            folder="desktop/desktop-$platform"
+            file="dexgram-vpn-${tag#v}-$platform$suffix"
+            (
+              cd "$folder"
+              [[ -f $file && -s $file && ! -L $file ]]
+              [[ -f $file.sha256 && ! -L $file.sha256 ]]
+              sha256sum "$file" | cmp - "$file.sha256"
+            )
+            installers+=("$folder/$file" "$folder/$file.sha256")
+          done
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
           if [[ $commit != "$GITHUB_SHA" ]]; then
             echo "::error::The tag $tag moved during the build. Refusing to publish."
@@ -142,4 +166,5 @@ jobs:
             --title "DexGram VPN $tag" "${notes[@]}" \
             "$PACKAGE" "$PACKAGE.sha256" \
             "$CLI_PACKAGE" "$CLI_PACKAGE.sha256" \
-            dexgram-vpn-nixos.tar.gz dexgram-vpn-nixos.tar.gz.sha256
+            dexgram-vpn-nixos.tar.gz dexgram-vpn-nixos.tar.gz.sha256 \
+            "${installers[@]}"

@@ -3,32 +3,14 @@ use std::io;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use dexgram_cli_support::{http::HttpTransport, json, output};
-use dexgram_vpn::{
-    Client, Mode, PersonalProfile, ProtocolChoice, ServiceConfig, Storage, firewall,
+use dexgram_cli_support::{
+    http::HttpTransport,
+    json::{self, Login},
+    output,
 };
+use dexgram_vpn::{Client, Mode, PersonalProfile, ServiceConfig, Storage, firewall};
 use rustix::process::geteuid;
 use serde::Serialize;
-
-#[derive(Serialize)]
-#[serde(
-    tag = "account",
-    rename_all = "lowercase",
-    rename_all_fields = "camelCase"
-)]
-enum Login {
-    Missing {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        protocol_preference: Option<ProtocolChoice>,
-    },
-    Configured {
-        storage: Storage,
-        protocol_preference: ProtocolChoice,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mode: Option<&'static str>,
-    },
-    Unavailable,
-}
 
 fn system_login(path: &Path) -> Result<Login> {
     let Some(profile) = ServiceConfig::inspect(path)? else {
@@ -84,34 +66,11 @@ pub fn profile(system: bool, as_json: bool) -> Result<()> {
         };
         return output(format_args!("{scope} profile · account {account}"));
     }
-    profile_json(scope, result, io::stdout().lock())
+    json::profile(scope, result, io::stdout().lock())
 }
 
 pub fn profile_unavailable(error: anyhow::Error) -> Result<()> {
-    profile_json("system", Err(error), io::stdout().lock())
-}
-
-fn profile_json(scope: &str, result: Result<Login>, out: impl io::Write) -> Result<()> {
-    #[derive(Serialize)]
-    struct Profile<'a> {
-        version: u8,
-        scope: &'a str,
-        #[serde(flatten)]
-        login: &'a Login,
-    }
-    let (login, outcome) = match result {
-        Ok(login) => (login, Ok(())),
-        Err(error) => (Login::Unavailable, Err(error)),
-    };
-    json::reply(
-        outcome,
-        out,
-        &Profile {
-            version: json::VERSION,
-            scope,
-            login: &login,
-        },
-    )
+    json::profile("system", Err(error), io::stdout().lock())
 }
 
 pub fn firewall_status() -> Result<()> {
@@ -175,7 +134,7 @@ mod tests {
         let inspect = |success| -> Result<Value> {
             let mut out = Vec::new();
             assert_eq!(
-                profile_json("system", system_login(&path), &mut out).is_ok(),
+                json::profile("system", system_login(&path), &mut out).is_ok(),
                 success
             );
             Ok(serde_json::from_slice(&out)?)

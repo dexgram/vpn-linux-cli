@@ -6,9 +6,9 @@ The desktop works on [NixOS with Hyprland](#nixos-and-hyprland).
 The remaining [Linux release checks](#linux-release-checks) cover packaging
 and regression testing.
 
-**0.1.5 is still in development.** The next priority is to validate both
-native CLIs, the [Windows service](docs/native-cli.md#windows-service)
-and [full removal](docs/native-cli.md#uninstall) on Windows and macOS.
+**0.1.5 is still in development.** The next priority is to validate the
+[desktop installers, services, filters and removal](docs/native-desktop.md)
+on Windows and macOS alongside the standalone CLIs.
 Windows SOCKS5 passed a live test.
 Wintun and utun still need live routing, DNS and recovery checks.
 All three CLIs use [dexgram-core](crates/dexgram-core/) and work without a GUI.
@@ -20,8 +20,8 @@ All three CLIs use [dexgram-core](crates/dexgram-core/) and work without a GUI.
 | 3 | Build and test separate Windows and macOS CLIs. | Native validation in progress |
 | 4 | Run Wintun in the Windows service and manage it from a regular PowerShell. | Implemented, live validation pending |
 | 5 | Build the Linux Iced desktop with CLI synchronization and a panel icon. | Done |
-| 6 | Develop the Windows system kill switch and Iced integration. | Planned |
-| 7 | Develop the macOS system kill switch and integrate the VPN with Iced. | Planned |
+| 6 | Integrate Iced, WFP and Windows setup. | Alpha implemented, native validation pending |
+| 7 | Integrate Iced, launchd, PF and macOS packaging. | Alpha implemented, requires a delegated PF anchor and native validation |
 | 8 | Align commands, JSON responses and user experience across all three platforms. | In progress. The CLIs share protocol options, `exit-ip`, JSON v1 by default and opt-in v2 for status and lists. |
 
 ## 0.1.5 validation (2027-01-02)
@@ -31,9 +31,15 @@ six follow-up fixes from the [Rust review](docs/rust-best-practices.md).
 
 | Target | Latest local results |
 | --- | --- |
-| Linux | 363 workspace tests passed in debug and 363 in release with Rust 1.88.0, including seven optional engine and socket tests in each run. The isolated Netfilter test passed separately in an earlier disposable VM run. |
-| Windows x64 | Rust checks passed for the GNU target. An earlier Wine run passed 82 Rust tests. Local API and engine fixtures covered protocol overrides, fallback and terminal input. |
-| macOS Intel and Apple Silicon | Rust checks passed for the core, CLI support and macOS CLI on both targets. Linking the CLI still requires the Apple SDK. |
+| Linux | 382 workspace tests passed in debug and 382 in release with Rust 1.88.0, including seven optional engine and socket tests in each run. Xvfb covered preference changes, relaunch and single-instance activation with a simulated CLI. The isolated Netfilter test passed separately in an earlier disposable VM run. |
+| Windows x64 | MinGW release builds passed for the CLI and GUI. The GUI passed MSVC Clippy. The local MSVC CLI build lacks the Windows SDK headers. Wine passed 112 Rust tests, a loopback proxy and credential scenario and portable removal. The WFP test failed under Wine with OS error 1764. |
+| macOS Intel and Apple Silicon | Rust checks passed for the core, CLI support, CLI and GUI on both targets. The installer inventory was exercised with fixture files. Linking, packaging and native tests require an Apple SDK and Mac. |
+
+Under Wine, Inno Setup built a test installer with a fixture engine.
+Setup registered and started the service. An invalid driver caused
+rollback. With WFP unavailable, upgrade and removal stopped on cleanup
+errors and preserved the installation. These simulations cannot validate
+the native firewall, service permissions or a successful desktop upgrade.
 
 The release build, formatting and strict Clippy passed for the workspace.
 Earlier strict Clippy checks passed for Windows x64 and both macOS targets.
@@ -41,11 +47,11 @@ On loopback, the stock Linux TrustTunnel 1.3.0 client sent QUIC first and
 retried over TCP after a failed probe, including when its internal TCP
 attempt was denied.
 
-**Next native step** — build fresh [native bundles](.github/workflows/native-cli.yml)
+**Next native step** — build fresh [native bundles and installers](.github/workflows/native-cli.yml)
 with [TrustTunnel 1.3.0-dexgram.3](packaging/trusttunnel/NOTICE.txt).
 A branch push alone leaves the workflow idle. Run it manually or use a
 [new alpha or beta tag](docs/releasing.md#publish-from-a-tag) for test
-artifacts. Extract the full Windows ZIP before testing the service.
+artifacts. Test the portable bundles and desktop installers separately.
 See the [remaining release checks](#remaining-release-checks).
 
 ## 0.1.5 checklist
@@ -85,6 +91,10 @@ See the [remaining release checks](#remaining-release-checks).
       including HTTP/2 traffic, rejected credentials and parent shutdown.
 - [x] Prepare [GitHub Actions](.github/workflows/native-cli.yml) to build
       Windows x64, macOS Apple Silicon and macOS Intel test bundles.
+- [x] Share Iced views, translations, profile JSON and tray commands.
+      Use the Windows notification area and the macOS menu bar.
+- [x] Prepare Windows setup and macOS packages with upgrade and removal
+      checks. Include installer checksums in the stable release workflow.
 - [x] Confirm a live foreground SOCKS5 connection on Windows.
 - [x] Add masked `login`, local `logout`, OS credential storage and grouped
       help to both native CLIs. Keep `--account-stdin` for private pipes.
@@ -157,6 +167,11 @@ See the [remaining release checks](#remaining-release-checks).
 
 #### Windows and macOS
 
+- [ ] Run the [desktop validation checklist](docs/native-desktop.md#validation-before-distribution)
+      on disposable hosts. Exercise fresh install, upgrade, GUI startup,
+      panel interaction, preferences, cleanup failures and removal.
+- [ ] Verify Windows publisher signing and Apple Developer ID signing,
+      notarization and stapling before public distribution.
 - [ ] Verify the [native workflow](.github/workflows/native-cli.yml) artifacts
       contain the matching CLI, TrustTunnel `1.3.0-dexgram.3`,
       `dexgram-bundle.json` and licenses. Confirm the Authenticode signature
@@ -222,15 +237,18 @@ The December 31 local Intel build needed `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`
 ## System kill switches
 
 Linux has a [system kill switch and optional lockdown](docs/firewall.md).
-Windows and macOS enable [TrustTunnel's internal protection](crates/dexgram-cli-support/src/trusttunnel.rs).
-Direct traffic can resume if the engine exits. The native CLIs therefore report
-`"killSwitch": false` in [TUN status](docs/cli-json.md#platform-differences).
+Managed [Windows and macOS tunnels](docs/native-desktop.md#system-tunnels)
+use service-owned filters in addition to TrustTunnel's internal protection.
+Foreground TUN retains `"killSwitch": false` in
+[TUN status](docs/cli-json.md#platform-differences).
 
-- [ ] On Windows, implement system traffic blocking in the privileged service.
+- [x] Implement WFP transactions in the Windows service and a dedicated
+      PF anchor in the macOS daemon. Require an administrator to prepare
+      the anchor. Keep blocking during managed gateway changes.
 - [ ] On macOS, evaluate [Network Extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment)
       and [VPN routing rules](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic),
       including `includeAllNetworks`, system exceptions and signing requirements.
-      Implement and verify protection that survives a TrustTunnel crash.
+      Compare against the limitations of the experimental PF implementation.
 - [ ] Test both platforms for IPv4, IPv6 and DNS leaks during startup,
       connection loss, engine or CLI failure, network changes and sleep/wake.
       Keep the block during recovery and restore direct access on deliberate
@@ -238,9 +256,9 @@ Direct traffic can resume if the engine exits. The native CLIs therefore report
 
 ## GUI and CLI synchronization
 
-**Complete on Linux.** The desktop runs the CLI without opening a terminal.
-The CLI remains the source of truth for connection state. Windows and macOS
-will follow the same model and retain their standalone CLIs.
+The shared desktop runs the CLI without opening a terminal. Each platform
+retains its standalone CLI as the source of truth for connection state.
+Windows and macOS still need native end-to-end validation.
 
 - [x] On Linux, read personal and system status separately on startup.
       Keep the system profile and its credentials private to the service.
@@ -258,8 +276,9 @@ will follow the same model and retain their standalone CLIs.
 - [x] Group servers by country with flags, localized search and expandable
       lists. Show totals for countries and servers. Select a country for
       the least loaded eligible server or choose a specific gateway.
-- [x] Use English by default and offer French, Spanish and German for
-      the window, panel menu, countries and cities.
+- [x] Follow the system language and theme by default. Offer English,
+      French, Spanish and German with an English fallback. Save only
+      manual overrides and remove preferences on return to system defaults.
 - [x] Test opening and restarting the GUI with a simulated active connection.
       Exercise panel activation, hiding, reconnection, panel loss and exit.
 - [x] Run the Debian desktop build under X11 and Wayland. In a disposable

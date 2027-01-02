@@ -1,10 +1,10 @@
 # DexGram CLI JSON contract
 
 Run `dexgram-vpn json` for a short text guide with examples. All three CLIs
-support `--json` on `list`, its alias `servers` and `status`, plus `exit-ip` for an explicit network check. Place the flag
-after the command. Without it, the CLI prints the usual table or status
-message. Linux also exposes profile metadata, installed firewall rules
-and the effective lockdown preference.
+support `--json` on `list`, its alias `servers`, `profile` and `status`, plus
+`exit-ip` for an explicit network check. Place the flag after the command.
+Linux also exposes installed firewall rules and the effective lockdown
+preference. Windows can report its service lifecycle separately.
 
 ## Reading a response
 
@@ -20,7 +20,8 @@ valid JSON.
 | `status --json` | 0 | A connection snapshot, including `disconnected` |
 | `status --json` | 1 | An `unavailable` snapshot if the status query failed |
 | `list --json --json-version 2` | 1 | A public error code for a failed lookup |
-| Linux `profile --json` | 0 / 1 | Configured or missing / unavailable |
+| `profile --json` | 0 / 1 | Configured or missing / unavailable |
+| Windows `service status --json` | 0 / 1 | Windows service state / unavailable |
 | Linux `firewall status --json`, `lockdown-mode get --json` | 0 / 1 | Current snapshot / unavailable |
 | `exit-ip --json` | 0 / 1 | Observed exit address / unavailable |
 | Any command | 2 | Empty on argument parsing errors, including an unsupported flag |
@@ -41,23 +42,30 @@ out of these documents.
 ## Platform differences
 
 Windows and macOS use the same schema for [SOCKS5 and TUN](native-cli.md),
-including connections managed by the [Windows service](native-cli.md#windows-service).
+including connections managed by the [native services](native-desktop.md#system-tunnels).
 Run `login` once, then use `list --json` or `servers --json` under the same
 OS account. Alternatively, supply one number through a private pipe with
 `list --account-stdin --json`. This bypasses the [saved login](native-cli.md#save-or-forget-an-account)
 for one request. The native clients have no `--personal` or `--system` flags.
-`status --json` reads a live foreground session first. Otherwise, on Windows,
+`status --json` reads a live foreground session first. Otherwise, on either OS,
 it queries the installed service. The command needs no login. An installed
 but unreachable service returns `unavailable` and exit code 1. The GUI
 should query this command when it opens, even if it did not launch the
-connection. The Windows `service status` command only reports service
-lifecycle information.
+connection. On Windows, `service status --json` returns a v1 object such as
+`{"version":1,"state":"running"}`. Other values are `absent`, `starting`,
+`stopping`, `stopped` and `unavailable`. Only the last one indicates a
+failed inspection. A running service can have no active tunnel.
 
 In the default TUN mode the state stays `connecting` or `recovering` until
 the gateway, local interface and tunnel-bound health request are confirmed.
 The `verifying` state and `port` field apply only to SOCKS5. The native
-preview uses TrustTunnel's default DNS and has no persistent system kill
-switch. Unconfirmed engine DNS setup prevents a connected reply.
+preview uses TrustTunnel's default DNS. Unconfirmed engine DNS setup
+prevents a connected reply. A foreground TUN reports `killSwitch: false`.
+For a managed TUN the service verifies its WFP filters or delegated PF
+rules before reporting `killSwitch: true`. This field describes the
+connected session. It cannot establish leak freedom, persistence across a
+reboot or whether filters remain after an error. See the
+[alpha limitations](native-desktop.md#system-tunnels).
 
 ```json
 {"version":1,"state":"connected","server":{"country":"FR","city":"Paris","domain":"fr.test"},"connection":{"mode":"tun","killSwitch":false,"dns":"default","dnsWarning":false,"lanDnsOnly":false}}
@@ -233,7 +241,16 @@ gateway returns `{"version":1,"state":"unavailable"}` and exit code 1.
 Discard the address when the tunnel changes. Neither version of `status`
 performs this check or includes the address.
 
-## Linux profile metadata
+## Profile metadata
+
+Use `dexgram-vpn profile --json` on all three platforms. Windows and macOS
+always report `scope` as `personal`. Their CLI checks the current origin's
+credential in Credential Manager or Keychain. The OS may ask for access.
+Poll `status` for connection changes and query the profile at startup or
+after an explicit action. A configured native account uses `keyring` and
+omits `mode`. The lookup makes no network request.
+
+### Linux profile metadata
 
 ```sh
 dexgram-vpn profile --personal --json

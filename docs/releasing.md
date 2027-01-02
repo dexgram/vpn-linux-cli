@@ -1,7 +1,8 @@
 # Build and release DexGram VPN
 
 **Pushing a new stable version tag publishes a GitHub Release automatically.**
-Use an alpha or beta tag for [test bundles](native-cli.md#try-a-test-bundle).
+Use an alpha or beta tag for [test bundles](native-cli.md#try-a-test-bundle)
+and [desktop installers](native-desktop.md#install).
 Branch pushes and pull requests do not start builds.
 
 ## Test a local Debian build
@@ -92,8 +93,8 @@ before connecting. Both release packages always include the engine.
 
 ## Publish from a tag
 
-The [Native CLI tests workflow](../.github/workflows/native-cli.yml)
-runs Linux checks and builds Windows and macOS test bundles when you push
+The [native workflow](../.github/workflows/native-cli.yml)
+runs Linux checks and builds Windows and macOS test bundles and installers when you push
 a new version tag. The `v` prefix is optional. Moving or deleting a tag
 skips the build jobs.
 
@@ -102,7 +103,13 @@ skips the build jobs.
   stable tag per version.
 - **Preview** tags append `--alpha` or `--beta` to the version, optionally
   followed by a number such as `.2`. For example, `1.0.5--alpha` and
-  `v1.0.5--beta.2` produce test bundles without publishing a release.
+  `v1.0.5--beta.2` produce test artifacts without publishing a release.
+
+For the current workspace, `v0.1.5--alpha.1` selects the first numbered
+alpha. The numeric component must match Cargo. Preview installers retain
+the numeric product version. Identify the build by its workflow run, tag
+and digest. Each successful native job uploads the CLI archive and an
+installer artifact with its SHA-256 file for 14 days.
 
 Once the native workflow is on the default branch, you can also
 [run it manually](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
@@ -138,14 +145,26 @@ The workflow verifies all three SHA-256 files and checks that the archive
 contains the Nix expressions, workspace manifest, lockfile, toolchain,
 all workspace crates, the test fixture, GUI assets and desktop socket.
 
+The stable workflow also calls the native workflow on the same revision.
+Each matrix job builds the matching desktop and patched TrustTunnel
+engine, exercises the portable CLI and checks installation, upgrade and
+removal of the desktop on a hosted runner. A failed job blocks publication.
+Review [signing and native validation](native-desktop.md#build-the-installers)
+before selecting a stable tag. The current jobs do not provide publisher
+signing or notarization.
+
 Only the publish job has [`contents: write`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions).
-It downloads the artifact from that build and checks that the tag still
-points to the tested commit. It uses the built-in `GITHUB_TOKEN` to
-publish six files without a manual approval step.
+It downloads the Linux build and the three installer artifacts, checks
+their digests and verifies that the tag still points to the tested commit.
+It uses the built-in `GITHUB_TOKEN` to publish twelve files without a
+manual approval step.
 
 - `dexgram-vpn_X.Y.Z-REVISION_amd64.deb` (desktop and CLI) and its `.sha256` file
 - `dexgram-vpn-cli_X.Y.Z-REVISION_amd64.deb` (CLI only) and its `.sha256` file
 - `dexgram-vpn-nixos.tar.gz` and its `.sha256` file
+- `dexgram-vpn-X.Y.Z-windows-x86_64-setup.exe` and its `.sha256` file
+- `dexgram-vpn-X.Y.Z-macos-aarch64.pkg` and its `.sha256` file
+- `dexgram-vpn-X.Y.Z-macos-x86_64.pkg` and its `.sha256` file
 
 For a transient failure, inspect the run and any partial draft before
 rerunning the failed job. The workflow never overwrites release assets.

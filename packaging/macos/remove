@@ -1,0 +1,72 @@
+#!/bin/sh
+# Root-only, fixed package inventory. Do not recurse into the user's home.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ "$(id -u)" -eq 0 ]
+cd /
+helper=Library/PrivilegedHelperTools/com.dexgram.VPN
+app="Applications/DexGram VPN.app"
+plist=Library/LaunchDaemons/com.dexgram.VPN.plist
+inventory="$helper/inventory.sha256"
+socket=var/run/com.dexgram.VPN.sock
+[ ! -L "$helper" ] && [ ! -L "$app" ] && [ ! -L "$inventory" ] && [ ! -L "$helper/owner" ] || exit 1
+[ "$(stat -f '%u:%Lp' "$helper")" = "0:755" ]
+[ "$(stat -f '%u:%Lp' "$inventory")" = "0:644" ]
+[ "$(stat -f '%u:%Lp' "$helper/owner")" = "0:644" ]
+links=$(find "$app" "$helper" -type l -print)
+[ -z "$links" ] || { echo "Refusing links in the installed application." >&2; exit 1; }
+while read -r digest path; do
+    case "$path" in
+        "$app"/*|"$helper"/*|"$plist") ;;
+        *) echo "Unexpected inventory path." >&2; exit 1 ;;
+    esac
+    case "$path" in *'/../'*) exit 1 ;; esac
+    [ ! -L "$path" ] && [ -f "$path" ] || exit 1
+    [ "${#digest}" -eq 64 ]
+done < "$inventory"
+shasum -a 256 -c "$inventory" >/dev/null
+case "$1" in
+    check) exit 0 ;;
+    stop|uninstall) ;;
+    *) exit 1 ;;
+esac
+if launchctl print system/com.dexgram.VPN >/dev/null; then
+    launchctl bootout system "/$plist"
+else
+    # launchd returns 113 when the service is already absent. An access
+    # error or an unavailable manager cannot establish that it stopped.
+    result=$?
+    [ "$result" -eq 113 ] || exit "$result"
+fi
+# launchd may return before the worker has finished its last API request.
+# Wait no longer than the job's ExitTimeOut.
+deadline=$(($(date +%s) + 100))
+while [ -S "$socket" ]; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "VPN shutdown is unconfirmed. Check launchd and retry." >&2
+        exit 1
+    fi
+    sleep 1
+done
+if ! "/$helper/dexgram-vpn" --release-filters; then
+    echo "Retained filters could not be removed. Restoring the service." >&2
+    launchctl bootstrap system "/$plist"
+    exit 1
+fi
+[ "$1" = uninstall ] || exit 0
+while read -r digest path; do
+    rm -- "$path"
+done < "$inventory"
+rm -- "$helper/owner" "$inventory"
+for path in "$app/Contents/_CodeSignature" "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents" "$app" "$helper"; do
+    if [ -d "$path" ]; then
+        contents=$(ls -A "$path")
+        if [ -z "$contents" ]; then rmdir "$path"; fi
+    fi
+done
+pkgutil --forget com.dexgram.VPN >/dev/null
+if [ -d "$app" ] || [ -d "$helper" ]; then
+    echo "Unrecognized files were preserved in the application or helper directory." >&2
+    exit 1
+fi

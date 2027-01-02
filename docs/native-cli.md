@@ -1,19 +1,22 @@
 # Windows and macOS CLI preview
 
-Version 0.1.5 is in development. The optional [Windows service](#windows-service)
-keeps a verified Wintun connection running after PowerShell closes. macOS
-and portable Windows sessions run in the foreground. Stop the active
-session before switching modes.
+Version 0.1.5 is in development. The [Windows service](#windows-service)
+and installed [macOS helper](#macos-on-apple-silicon-or-intel) keep a verified
+system connection running after the CLI exits. Portable sessions without
+a service run in the foreground. Stop the active session before switching
+modes. See the [desktop alpha guide](native-desktop.md) for installers.
 
 | Command | Traffic | Privileges |
 |---|---|---|
-| `connect FR` | System traffic matching the VPN routes, using Wintun or utun | Windows service owner, Windows administrator without the service, or `sudo -v` on macOS |
+| `connect FR` | System traffic matching the VPN routes, using Wintun or utun | Service owner or, without a service, Windows administrator or `sudo -v` on macOS |
+| `connect FR --require-service` | Managed TUN only, with experimental system filters | Service owner |
 | `connect FR --foreground` | Wintun directly in PowerShell, even with the service installed | Windows administrator |
 | `connect FR --socks5` | Applications configured for `socks5h://127.0.0.1:1080` | Normal user |
 | `check FR` | One anonymous health request through a temporary SOCKS5 proxy | Normal user |
 
 The [system tunnel](#system-tunnel) is experimental and needs live testing
-on each platform. Neither native client has a persistent system kill switch.
+on each platform. Only managed sessions have an experimental system kill
+switch. Neither implementation provides boot-time lockdown.
 
 **Change from the first preview** — `connect FR` now starts the system
 tunnel. `connect FR --tun` explicitly requests the same mode. Scripts and
@@ -23,7 +26,7 @@ stop the command without starting a proxy.
 ## Choose the VPN protocol
 
 `check` and `connect` default to `--protocol auto` for SOCKS5, the system
-tunnel and the Windows service. The CLI starts with HTTP/3 over QUIC. If
+tunnel and both services. The CLI starts with HTTP/3 over QUIC. If
 the initial gateway probe fails or times out, it stops the engine and tries
 HTTP/2 over TCP on the same server. An authentication or certificate error
 ends the attempt.
@@ -50,12 +53,12 @@ protocol = "http3"
 
 Use `"http2"` for TCP or `"auto"` for automatic selection. An explicit
 `--protocol` takes precedence for one session and leaves the file unchanged.
-Stop the active session before changing protocols. A manually created
+Stop a foreground session before changing protocols. A manually created
 `config.toml` stays in place during removal.
 
 ## Try a test bundle
 
-Download the artifact for your machine from a successful **Native CLI tests**
+Download the artifact for your machine from a successful **Native clients and installers**
 run in GitHub Actions. Windows x64 uses a ZIP file. macOS uses a tar archive
 for Apple Silicon (`aarch64`) or Intel (`x86_64`). These are development
 builds without publisher signing or Apple notarization. Verify the source
@@ -178,9 +181,12 @@ To forget the number, run `./dexgram-vpn logout` as your regular user.
 Use a local console. Stop other VPNs and disconnect the SOCKS5 proxy first.
 The tunnel changes routes and DNS for the whole machine, including other
 users. A remote administration session could lose connectivity. Check the
-current network settings before connecting. Normal traffic can resume
-outside the VPN after a failure or disconnect. Avoid sensitive traffic
-during these tests.
+current network settings before connecting. Avoid sensitive traffic during
+these tests. Foreground tunnels can lose protection when the engine fails.
+Managed sessions can leave traffic blocked after a failure. Check routes
+and DNS before using `disconnect` to release filters and allow direct access.
+The first disconnect can report the previous error. Verify `status --json`
+afterwards and retry recovery if it still reports `unavailable`.
 
 Use the complete bundle with TrustTunnel `1.3.0-dexgram.3`. The CLI
 requires the built-in API for this mode. Unset `DEXGRAM_BACKEND_URL`
@@ -188,7 +194,17 @@ if you customized it. With `connect`, `--client` and `--port` require `--socks5`
 `--ipv4-only` limits the gateway connection and leaves the system routes
 unchanged from the normal TUN configuration.
 
+Use `connect FR --require-service` to reject a missing service or an
+unprotected response. For a protected switch, add `--replace-server` with
+the current `server.domain` from a connected TUN snapshot. Select the
+replacement destination with the usual country or server options.
+The service checks the current gateway again before retiring the old
+engine. See [protection and recovery](native-desktop.md#system-tunnels).
+
 ### Windows service
+
+The desktop installer already registers this service. The following
+installation procedure is for a portable bundle on a clean machine.
 
 On Windows x64, use a trusted, complete ZIP. Open PowerShell **as
 administrator** under the same account that will use the CLI. Change to
@@ -267,7 +283,14 @@ Get-DnsClientServerAddress -InterfaceAlias 'DexGram VPN'
 
 ### macOS on Apple Silicon or Intel
 
-Run these commands as the regular user in one Terminal window. The first
+With the desktop package, use
+`"/Applications/DexGram VPN.app/Contents/MacOS/dexgram-vpn" connect FR --require-service`
+as the installing user. This requires the [delegated PF anchor](native-desktop.md#macos).
+The CLI authenticates the local launch daemon before sending the account.
+The helper starts idle and owns the tunnel until disconnect.
+
+Without the installed helper, run these commands as the regular user in
+one Terminal window. The first
 authorizes `sudo` in that terminal. Only the bundled engine runs as root.
 The CLI never reads the administrator password. Running the whole CLI as
 root would select a different profile and is rejected for system tunnels.
@@ -328,10 +351,10 @@ private pipe. Close the input and drain stdout and stderr separately. After
 success, `list --json`, `servers --json`, `check` and `connect` can reuse the
 saved number. Each also accepts `--account-stdin` for one operation.
 JSON listings never prompt for a number. The OS may require authorization
-to access a saved credential. With the Windows service, wait for the CLI
-to exit and refresh `status --json`. Keep a foreground process alive for
-the session. A GUI should remain unprivileged. macOS still needs a
-privileged helper for unattended system tunnels.
+to access a saved credential. Use `profile --json` for the personal login
+and transport preference. With either service, wait for the CLI to exit
+and refresh `status --json --json-version 2`. Keep a foreground process
+alive for the session. A GUI should remain unprivileged.
 Never parse engine logs or read the state files as a GUI API.
 
 ## Engine and local state
@@ -371,9 +394,13 @@ use this mode.
 - A second system tunnel is rejected across users. The engine holds a
   Windows global mutex or a macOS file lock until network teardown.
   `status` and `disconnect` check a live personal session first and otherwise
-  contact the installed Windows service.
+  contact the installed service.
 
 ## Uninstall
+
+For desktop installations, use [Settings → Uninstall DexGram VPN](native-desktop.md#removal).
+The Windows desktop uninstaller owns the service and its installed files.
+The following commands apply to standalone CLI bundles.
 
 For an **update**, keep your personal login and device ID. On Windows,
 disconnect any foreground session first. Run
@@ -492,4 +519,6 @@ Windows service, checks rollback of a modified package and tests full
 removal on both platforms with a running proxy. It uses synthetic accounts
 and checks that personal files and edited bundle files survive. Keep this
 test off personal machines. The workflow uploads the original test bundles
-with their notices and licenses. It never publishes a release.
+with their notices and licenses. It separately tests the desktop installers.
+Only the [stable release workflow](releasing.md#publish-from-a-tag)
+publishes the installers.

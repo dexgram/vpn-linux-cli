@@ -66,7 +66,20 @@ enum Management {
     /// Copy the complete bundle to Program Files and start the service (administrator).
     Install,
     /// Check the Windows service, independently of VPN connection status.
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register the verified desktop installation in Program Files.
+    #[command(hide = true)]
+    Register,
+    #[command(hide = true)]
+    Unregister,
+    #[command(hide = true)]
+    Purge,
+    /// Verify that the invoking account owns the installed service.
+    #[command(hide = true)]
+    VerifyOwner,
     /// Start the service without connecting to a VPN (administrator).
     Start,
     /// Disconnect the VPN and stop the service (administrator).

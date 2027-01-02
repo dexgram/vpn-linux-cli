@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+[ "$3" = / ] || { echo "Install on the current startup disk." >&2; exit 1; }
+owner=$(stat -f %u /dev/console)
+[ "$owner" -ge 501 ] || { echo "Install from a local user session." >&2; exit 1; }
+helper=/Library/PrivilegedHelperTools/com.dexgram.VPN
+app="/Applications/DexGram VPN.app"
+plist=/Library/LaunchDaemons/com.dexgram.VPN.plist
+for entry in "$helper" "$app" "$plist"; do
+    [ ! -L "$entry" ] || { echo "Refusing a linked installation." >&2; exit 1; }
+done
+if [ -e "$helper" ]; then
+    [ "$(stat -f '%u:%Lp' "$helper")" = "0:755" ]
+    [ ! -L "$helper/owner" ] && [ "$(stat -f '%u:%Lp' "$helper/owner")" = "0:644" ] || exit 1
+    [ "$(cat "$helper/owner")" = "$owner" ]
+    [ ! -L "$helper/remove" ] && [ "$(stat -f '%u:%Lp' "$helper/remove")" = "0:755" ] || exit 1
+    "$helper/remove" stop
+elif [ -e "$app" ] || [ -e "$plist" ]; then
+    echo "Existing files conflict with this installation." >&2
+    exit 1
+fi

@@ -4,7 +4,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{App, Appearance, Catalog, Page, Pending, Ui};
 use crate::directory::Directory;
-use crate::model::{Policy, Profile, Protocol, Rules, Scope, Server, Storage};
+use crate::model::{NATIVE, Policy, Profile, Protocol, Rules, Scope, Server, Status, Storage};
 
 use super::icons::Icon;
 use super::style::{self, BOLD, MEDIUM, Palette};
@@ -66,7 +66,9 @@ fn profiles(app: &App, colors: Palette) -> Content<'static> {
         choice(
             scope.label(t),
             app.scope == scope,
-            app.pending.is_none().then_some(Ui::Scope(scope)),
+            (app.pending.is_none()
+                && (!NATIVE || matches!(app.status(app.scope), Status::Disconnected)))
+            .then_some(Ui::Scope(scope)),
             colors,
         )
     };
@@ -117,13 +119,16 @@ pub fn servers(app: &App, colors: Palette) -> Content<'_> {
             body = body.push(action(t.view_account, Some(Ui::Open(Page::Account))));
         }
         Catalog::Ready(directory) => {
-            if app.status(app.scope).active() {
-                body = body.push(notice(t.switch_hint, colors.muted));
-            } else {
-                body = body.push(notice(t.connect_hint, colors.muted));
+            if app.can_select() {
+                let hint = if app.status(app.scope).active() {
+                    t.switch_hint
+                } else {
+                    t.connect_hint
+                };
+                body = body.push(notice(hint, colors.muted));
             }
             if !app.status(app.scope).active() && app.selection.is_some() {
-                let name = match app.scope {
+                let name = match app.scope.account() {
                     Scope::Personal => t.automatic,
                     Scope::System => t.reset_selection,
                 };
@@ -242,7 +247,7 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
         Some(Profile::Unavailable { cause: Some(_) }) => (t.profile_unavailable, t.unknown),
         Some(Profile::Configured { storage, .. }) => (
             t.configured,
-            match (app.scope, storage) {
+            match (app.scope.account(), storage) {
                 (Scope::System, _) => t.root_file,
                 (Scope::Personal, Storage::Keyring) => t.keyring,
                 (Scope::Personal, Storage::File) => t.plain_file,
@@ -255,14 +260,13 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
     ]
     .spacing(12)
     .align_y(Center);
-    let mut body = column![
-        title(t.account),
-        profiles(app, colors),
-        card(summary, colors)
-    ]
-    .spacing(13);
+    let mut body = column![title(t.account)].spacing(13);
+    if !NATIVE {
+        body = body.push(profiles(app, colors));
+    }
+    body = body.push(card(summary, colors));
     if app.can_edit_login() {
-        let prompt = match app.scope {
+        let prompt = match app.scope.account() {
             Scope::System => t.root_warning,
             Scope::Personal => t.keyring_hint,
         };
@@ -284,7 +288,9 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
             .push(input)
             .push(text(prompt).size(13).color(colors.muted))
             .push(action(button, save));
-        if app.scope == Scope::Personal && matches!(app.profile, Some(Profile::Configured { .. })) {
+        if app.scope.account() == Scope::Personal
+            && matches!(app.profile, Some(Profile::Configured { .. }))
+        {
             if app.confirm_forget {
                 body = body.push(label(t.forget_prompt)).push(
                     row![
@@ -301,7 +307,8 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
         body = body.push(notice(t.updating, colors.muted));
     } else if app.status(app.scope).active() {
         body = body.push(notice(t.disconnect_hint, colors.muted));
-    } else if app.scope == Scope::System
+    } else if !NATIVE
+        && app.scope == Scope::System
         && matches!(app.profile, Some(Profile::Unavailable { cause: None }))
     {
         body = body.push(notice(t.group_hint, colors.warning));
@@ -348,7 +355,7 @@ pub fn settings(app: &App, colors: Palette) -> Content<'static> {
     let theme = |name, value| {
         choice(
             name,
-            app.appearance == value,
+            app.preferences.appearance.unwrap_or(Appearance::System) == value,
             Some(Ui::Appearance(value)),
             colors,
         )
@@ -367,21 +374,22 @@ pub fn settings(app: &App, colors: Palette) -> Content<'static> {
     let language = |name, value| {
         choice(
             name,
-            app.language == value,
+            app.preferences.language == value,
             Some(Ui::Language(value)),
             colors,
         )
     };
     let options = column![
         label(t.language),
+        language(t.system, None),
         row![
-            language("English", Language::English),
-            language("Français", Language::French)
+            language("English", Some(Language::English)),
+            language("Français", Some(Language::French))
         ]
         .spacing(6),
         row![
-            language("Español", Language::Spanish),
-            language("Deutsch", Language::German)
+            language("Español", Some(Language::Spanish)),
+            language("Deutsch", Some(Language::German))
         ]
         .spacing(6),
         label(t.profile),
@@ -393,13 +401,42 @@ pub fn settings(app: &App, colors: Palette) -> Content<'static> {
         text(hint).size(13).color(colors.muted)
     ]
     .spacing(8);
-    column![
-        title(t.settings),
-        card(options, colors),
-        protection(app, colors)
-    ]
-    .spacing(11)
-    .into()
+    let mut body = column![title(t.settings), card(options, colors)].spacing(11);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let available = app.pending.is_none();
+        if matches!(app.status(app.scope), Status::Unavailable { .. }) {
+            body = body.push(card(
+                column![
+                    notice(t.system_error, colors.warning),
+                    action(t.recover, available.then_some(Ui::Recover))
+                ]
+                .spacing(8),
+                colors,
+            ));
+        }
+        let remove = if app.confirm_removal {
+            column![
+                notice(t.removal_warning, colors.warning),
+                row![
+                    action(t.cancel, Some(Ui::ConfirmRemoval(false))),
+                    action(t.uninstall, available.then_some(Ui::Uninstall))
+                ]
+                .spacing(6)
+            ]
+            .spacing(8)
+        } else {
+            column![action(
+                t.uninstall,
+                available.then_some(Ui::ConfirmRemoval(true))
+            )]
+        };
+        body = body.push(card(remove, colors));
+    }
+    if !NATIVE {
+        body = body.push(protection(app, colors));
+    }
+    body.into()
 }
 
 fn protection(app: &App, colors: Palette) -> Content<'static> {

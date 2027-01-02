@@ -1,0 +1,100 @@
+#!/bin/bash
+# Assemble from the same verified CLI and engine used in the portable bundle.
+set -euo pipefail
+[[ $(uname -s) == Darwin ]]
+# Installer-owned application directories must be traversable by the login user.
+umask 022
+arch=$1
+version=$2
+case "$arch:$(uname -m)" in
+    aarch64:arm64|x86_64:x86_64) ;;
+    *) echo "Build on the matching Mac architecture." >&2; exit 1 ;;
+esac
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+if [[ -n ${APPLE_NOTARY_PROFILE:-} && ( -z ${APPLE_APPLICATION_IDENTITY:-} || -z ${APPLE_INSTALLER_IDENTITY:-} ) ]]; then
+    echo "Notarization requires Developer ID Application and Installer identities." >&2
+    exit 1
+fi
+bundle="dexgram-vpn-macos-$arch"
+out=target/installers
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+root="$work/root"
+app="$root/Applications/DexGram VPN.app"
+bin="$app/Contents/MacOS"
+resources="$app/Contents/Resources"
+helper="$root/Library/PrivilegedHelperTools/com.dexgram.VPN"
+mkdir -p "$bin" "$resources" "$helper" "$root/Library/LaunchDaemons" "$out"
+chmod 755 "$helper"
+install -m 755 target/release/dexgram-vpn-gui "$bin/"
+for binary in dexgram-vpn trusttunnel_client; do
+    install -m 755 "$bundle/$binary" "$bin/"
+    install -m 755 "$bundle/$binary" "$helper/"
+done
+install -m 644 "$bundle"/{LICENSE,TrustTunnel-LICENSE,NOTICE}.txt \
+    docs/native-desktop.md crates/dexgram-gui/assets/*-LICENSE "$resources/"
+iconutil -c icns -o "$resources/DexGram.icns" target/desktop-icons/DexGram.iconset
+install -m 644 packaging/macos/com.dexgram.VPN.plist "$root/Library/LaunchDaemons/"
+install -m 755 packaging/macos/remove "$helper/"
+install -m 644 packaging/macos/uninstall.applescript "$helper/"
+osacompile -o "$work/uninstall.scpt" "$helper/uninstall.applescript"
+python3 - "$app" "$version" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+info = dict(CFBundleIdentifier="com.dexgram.VPN", CFBundleName="DexGram VPN",
+            CFBundlePackageType="APPL", CFBundleExecutable="dexgram-vpn-gui",
+            CFBundleIconFile="DexGram.icns",
+            CFBundleShortVersionString=sys.argv[2], CFBundleVersion=sys.argv[2],
+            CFBundleDevelopmentRegion="en", CFBundleLocalizations=["en", "fr", "de", "es"],
+            LSMinimumSystemVersion="12.0", NSHighResolutionCapable=True)
+(Path(sys.argv[1]) / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+PY
+sign=(--force --sign "${APPLE_APPLICATION_IDENTITY:--}")
+if [[ -n ${APPLE_APPLICATION_IDENTITY:-} ]]; then sign+=(--options runtime --timestamp); fi
+for binary in "$bin"/* "$helper/dexgram-vpn" "$helper/trusttunnel_client"; do
+    lipo "$binary" -verify_arch "$(uname -m)"
+    otool -L "$binary" | awk 'NR > 1 && $1 !~ "^/(usr/lib|System/Library)/" {
+        print "Unexpected runtime dependency", $1
+        exit 1
+    }'
+    codesign "${sign[@]}" "$binary"
+    codesign --verify --strict "$binary"
+done
+codesign "${sign[@]}" "$app"
+codesign --verify --deep --strict "$app"
+plutil -lint "$root/Library/LaunchDaemons/com.dexgram.VPN.plist"
+python3 - "$root" <<'PY'
+import hashlib
+import plistlib
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+files = []
+for path in sorted(root.rglob("*")):
+    if path.is_symlink():
+        raise SystemExit("Unexpected symlink in package")
+    if path.is_file():
+        with path.open("rb") as stream:
+            files.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {path.relative_to(root)}\n")
+inventory = root / "Library/PrivilegedHelperTools/com.dexgram.VPN/inventory.sha256"
+inventory.write_text("".join(files))
+inventory.chmod(0o644)
+component = dict(BundleIsRelocatable=False, BundleIsVersionChecked=True, BundleOverwriteAction="update",
+                 BundleHasStrictIdentifier=True, RootRelativeBundlePath="Applications/DexGram VPN.app")
+(root.parent / "components.plist").write_bytes(plistlib.dumps([component]))
+PY
+pkg="$out/dexgram-vpn-$version-macos-$arch.pkg"
+args=(--root "$root" --install-location / --ownership recommended
+      --scripts packaging/macos/scripts --identifier com.dexgram.VPN --version "$version"
+      --component-plist "$work/components.plist")
+if [[ -n ${APPLE_INSTALLER_IDENTITY:-} ]]; then args+=(--sign "$APPLE_INSTALLER_IDENTITY"); fi
+pkgbuild "${args[@]}" "$pkg"
+pkgutil --expand-full "$pkg" "$work/expanded"
+codesign --verify --deep --strict "$work/expanded/Payload/Applications/DexGram VPN.app"
+if [[ -n ${APPLE_INSTALLER_IDENTITY:-} ]]; then pkgutil --check-signature "$pkg"; fi
+if [[ -n ${APPLE_NOTARY_PROFILE:-} ]]; then
+    xcrun notarytool submit "$pkg" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$pkg"
+    xcrun stapler validate "$pkg"
+fi

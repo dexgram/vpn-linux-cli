@@ -5,7 +5,7 @@ use std::sync::{LazyLock, OnceLock};
 
 pub fn logo() -> Svg<'static> {
     static LOGO: LazyLock<svg::Handle> =
-        LazyLock::new(|| svg::Handle::from_memory(crate::tray::LOGO));
+        LazyLock::new(|| svg::Handle::from_memory(crate::logo::SVG));
     svg(LOGO.clone()).width(38).height(32)
 }
 

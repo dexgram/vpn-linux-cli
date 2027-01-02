@@ -12,7 +12,15 @@ pub enum Scope {
     Personal,
 }
 
+// Linux has independent accounts and simultaneous status sources. Both
+// native modes share one personal login and one exclusive session.
+pub const NATIVE: bool = cfg!(any(windows, target_os = "macos"));
+
 impl Scope {
+    pub fn account(self) -> Self {
+        if NATIVE { Self::Personal } else { self }
+    }
+
     pub fn flag(self) -> &'static str {
         match self {
             Self::System => "--system",
@@ -328,6 +336,9 @@ pub struct Server {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Failure {
+    #[cfg(not(target_os = "linux"))]
+    #[serde(skip)]
+    Removal,
     AccountMissing,
     AccountRejected,
     NoMatchingServers,

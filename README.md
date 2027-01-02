@@ -2,7 +2,7 @@
 
 [Roadmap](todo.md) · [Rust best practices](docs/rust-best-practices.md) · [Architecture](docs/architecture.md) · [Documentation](docs/) · [License](LICENSE)
 
-`dexgram-vpn` is a Rust command-line client for DexGram VPN. You need
+DexGram VPN includes a Rust CLI and an optional Iced desktop. You need
 an active subscription and your 16-digit DexGram account number.
 
 > [!NOTE]
@@ -11,11 +11,19 @@ an active subscription and your 16-digit DexGram account number.
 > HTTP/2 if the initial gateway probe fails or times out. Use `--protocol`
 > to force a transport or [save a preference](#save-a-protocol-preference).
 >
-> On [Windows and macOS](docs/native-cli.md), `connect FR` starts an
+> The [Windows and macOS desktop alpha](docs/native-desktop.md) shares
+> the Linux interface. It includes a Windows x64 setup program and separate
+> macOS packages for Apple Silicon and Intel. System tunnels use experimental
+> service-managed filters. **On macOS, managed TUN requires a dedicated PF anchor
+> provisioned by an administrator.** Test on an isolated machine with local
+> console access. Publisher signing and Apple notarization are pending.
+>
+> On the [native CLIs](docs/native-cli.md), `connect FR` starts an
 > experimental [system tunnel](docs/native-cli.md#system-tunnel) using
 > Wintun or utun. Use `connect FR --socks5` for a local proxy without
-> administrator rights. The optional [Windows service](docs/native-cli.md#windows-service)
-> lets you connect and disconnect from a regular PowerShell.
+> administrator rights. The desktop installers include the Windows service
+> or macOS launch daemon. Use **Settings → Uninstall DexGram VPN** for
+> desktop removal, including this user's saved logins.
 >
 > Try a [test bundle](docs/native-cli.md#try-a-test-bundle), save your
 > account with [`login`](docs/native-cli.md#save-or-forget-an-account) or
@@ -284,7 +292,9 @@ and sign back in** to pick up the new group. Open **DexGram VPN** from the
 application menu or run `dexgram-vpn-gui` as your regular user. Select
 **Settings → Profile → System VPN** to see the machine-wide connection.
 
-Choose English, French, Spanish or German in Settings. On the Connection
+The desktop follows the system language and theme by default. Settings
+remembers explicit overrides for English, French, Spanish or German and
+light or dark appearance. On the Connection
 page, click the protocol to change it and reconnect. A connected system
 tunnel displays its exit IP using [a separate HTTPS check](docs/cli-json.md#exit-ip).
 
@@ -752,7 +762,7 @@ validation, API sessions, server selection and VPN credentials. The
 - [`dexgram-cli`](crates/dexgram-cli) builds the Linux commands
   `dexgram-vpn` and `dexgram-vpn-exclude`. It owns Linux profiles, systemd,
   DNS, the firewall and its original TrustTunnel supervisor.
-- [`dexgram-gui`](crates/dexgram-gui) builds the optional Linux desktop
+- [`dexgram-gui`](crates/dexgram-gui) builds the shared Iced desktop
   `dexgram-vpn-gui`. A plain `cargo build` keeps the CLI independent of Iced.
 - [`dexgram-cli-windows`](crates/dexgram-cli-windows) and
   [`dexgram-cli-macos`](crates/dexgram-cli-macos) each build a standalone
@@ -770,7 +780,8 @@ and Iced integration. Each CLI works without a GUI.
 
 Use the [native build instructions](docs/native-cli.md#build-and-test-from-source)
 for Windows and macOS. The [native workflow](.github/workflows/native-cli.yml)
-builds test bundles with the matching TrustTunnel engine on manual runs
+builds CLI bundles and [desktop installers](docs/native-desktop.md#build-the-installers)
+with the matching TrustTunnel engine on manual runs
 and new [stable, alpha or beta tags](docs/releasing.md#publish-from-a-tag).
 
 Run the following workspace checks on Linux. See [Rust best practices](docs/rust-best-practices.md)

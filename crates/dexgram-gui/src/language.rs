@@ -3,15 +3,40 @@ mod en;
 mod es;
 mod fr;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum Language {
+    #[serde(rename = "en")]
     English,
+    #[serde(rename = "fr")]
     French,
+    #[serde(rename = "es")]
     Spanish,
+    #[serde(rename = "de")]
     German,
 }
 
 impl Language {
+    pub fn system() -> Self {
+        Self::preferred(sys_locale::get_locales())
+    }
+
+    fn preferred(locales: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        for locale in locales {
+            let tag = locale.as_ref().split(['-', '_', '.']).next();
+            for (code, language) in [
+                ("en", Self::English),
+                ("fr", Self::French),
+                ("es", Self::Spanish),
+                ("de", Self::German),
+            ] {
+                if tag.is_some_and(|value| value.eq_ignore_ascii_case(code)) {
+                    return language;
+                }
+            }
+        }
+        Self::English
+    }
+
     pub fn text(self) -> &'static Text {
         match self {
             Self::English => &en::TEXT,
@@ -23,6 +48,15 @@ impl Language {
 }
 
 pub struct Text {
+    #[cfg(not(target_os = "linux"))]
+    pub uninstall: &'static str,
+    #[cfg(not(target_os = "linux"))]
+    pub recover: &'static str,
+    #[cfg(not(target_os = "linux"))]
+    pub removal_warning: &'static str,
+    #[cfg(not(target_os = "linux"))]
+    pub removal_error: &'static str,
+    pub settings_error: &'static str,
     pub hide: &'static str,
     pub minimize: &'static str,
     pub connection: &'static str,
@@ -253,4 +287,12 @@ impl Language {
             Self::German => names.3,
         }
     }
+}
+
+#[test]
+fn first_supported_language_wins_across_regions() {
+    assert!(Language::preferred(["ja", "fr-CA", "en"]) == Language::French);
+    assert!(Language::preferred(["DE_at.UTF-8"]) == Language::German);
+    assert!(Language::preferred(["es-MX"]) == Language::Spanish);
+    assert!(Language::preferred(["francais", "ja"]) == Language::English);
 }

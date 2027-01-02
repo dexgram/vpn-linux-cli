@@ -3,7 +3,7 @@ name = "dexgram-gui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Linux desktop client for DexGram VPN"
+description = "Iced desktop client for DexGram VPN"
 license.workspace = true
 publish.workspace = true
 
@@ -11,16 +11,32 @@ publish.workspace = true
 name = "dexgram-vpn-gui"
 path = "src/main.rs"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 dexgram-core.workspace = true
-iced = { version = "0.14", default-features = false, features = ["crisp", "linux-theme-detection", "svg", "tiny-skia", "tokio", "wayland", "wgpu", "x11"] }
-ksni = { version = "0.3.9", features = ["ayatana"] }
+iced = { version = "0.14", default-features = false, features = ["crisp", "svg", "tiny-skia", "tokio", "wgpu"] }
+sys-locale = "0.3.2"
+tempfile = "3.13"
+toml.workspace = true
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
-rustix = { version = "0.38.37", features = ["process", "net"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["io-util", "net", "macros", "process", "sync", "time"] }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38.37", features = ["process", "fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["linux-theme-detection", "wayland", "x11"] }
+ksni = { version = "0.3.9", features = ["ayatana"] }
+rustix = { version = "0.38.37", features = ["net"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.24.2", default-features = false }
+fs2 = "0.4.3"
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["advapi", "shell"] }
 
 [lints]
 workspace = true

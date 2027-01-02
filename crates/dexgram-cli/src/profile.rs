@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use dexgram_cli_support::http::api_id;
+pub use dexgram_cli_support::json::Storage;
 use dexgram_core::Transport;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -20,13 +21,6 @@ const CONFIG: &str = "config.toml";
 const INVALID: &str = "Invalid config.toml. Check the private dexgram-vpn configuration.";
 const TOOL_ERROR: &str =
     "Linux keyring unavailable. Check secret-tool and the Secret Service in your session.";
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Storage {
-    Keyring,
-    File,
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "storage", rename_all = "lowercase", deny_unknown_fields)]

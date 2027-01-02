@@ -27,6 +27,9 @@ pub fn window(app: &App, _: iced::window::Id) -> Element<'_, Message> {
         .width(Fill)
         .max_width(500)
         .padding([11, 17]);
+    if app.saved_before_error.is_some() {
+        content = content.push(notice(app.language.text().settings_error, colors.warning));
+    }
     if let Some(error) = app.problem() {
         content = content.push(problem(error, colors, app.language.text()));
     }
@@ -156,6 +159,8 @@ fn notice<'a>(label: &'a str, color: Color) -> Content<'a> {
 
 fn problem(error: Failure, colors: Palette, t: &crate::language::Text) -> Content<'static> {
     let label = match error {
+        #[cfg(not(target_os = "linux"))]
+        Failure::Removal => t.removal_error,
         Failure::InvalidNumber => t.invalid_number,
         Failure::Launch(std::io::ErrorKind::PermissionDenied) => t.denied,
         Failure::Launch(_) => t.launch,

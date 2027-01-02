@@ -3,6 +3,7 @@
 mod account;
 mod engine;
 mod engine_io;
+pub mod service;
 mod state;
 mod tunnel;
 pub mod uninstall;
@@ -23,7 +24,7 @@ use crate::trusttunnel::ProtocolChoice;
 use crate::{diagnostic, json, output, server_list_hint, status};
 
 pub use crate::parse_cli;
-pub use tunnel::{TunnelControl, run_managed_tun};
+pub use tunnel::{Phase, Protection, TunnelControl, run_managed_tun};
 
 /// The host chooses the per-user stores and how to launch the engine.
 pub struct Platform {
@@ -133,8 +134,9 @@ fn warn(message: &str) {
 }
 
 const JSON_HELP: &str = "\
-Use --json after status, exit-ip, list or its alias servers.
+Use --json after profile, status, exit-ip, list or its alias servers.
 
+  dexgram-vpn profile --json
   dexgram-vpn status --json
   dexgram-vpn exit-ip --json
   dexgram-vpn list --json
@@ -162,6 +164,11 @@ pub enum Action {
     ///
     /// This leaves any active tunnel running. Use 'dexgram-vpn disconnect' to stop it.
     Logout,
+    /// Read personal profile metadata from the local credential store.
+    Profile {
+        #[arg(long, required = true, conflicts_with = "account_stdin")]
+        json: bool,
+    },
     /// Show the current connection status.
     Status(Status),
     /// Check the public IP through the connected system tunnel.
@@ -189,6 +196,12 @@ pub enum Action {
             after_help = "With the Windows service installed, connect waits for verified traffic and returns to PowerShell. Use disconnect in the same terminal. Without the service, run PowerShell as administrator and keep it open."
         )
     )]
+    #[cfg_attr(
+        target_os = "macos",
+        command(
+            after_help = "The installed helper requires enabled PF and a dedicated first quick DexGram anchor. Without the helper, run sudo -v in this terminal first and keep it open. Foreground TUN has no system kill switch."
+        )
+    )]
     Connect(Connect),
     /// Stop the current connection.
     Disconnect,
@@ -213,6 +226,7 @@ impl Action {
                 account::logout(host)
             }
             Self::ExitIp { json } => crate::exit_ip::run(json, || host.foreground_status()),
+            Self::Profile { .. } => account::profile(host),
             Self::Status(args) => args.run(host),
             Self::List(args) => args.run(host, account_stdin),
             Self::Check(args) => args.run(host, account_stdin),
@@ -317,7 +331,7 @@ pub struct Connect {
     #[cfg_attr(
         target_os = "macos",
         arg(
-            help = "Change system routes and DNS (default). Run sudo -v first, then connect as your regular user."
+            help = "Use the installed system service (default). Portable builds require sudo -v for utun."
         )
     )]
     #[arg(long, help_heading = "Connection mode", conflicts_with_all = ["socks5", "port", "client"])]
@@ -325,6 +339,20 @@ pub struct Connect {
     /// Run only a SOCKS5 proxy on 127.0.0.1. No administrator privileges required.
     #[arg(long, help_heading = "Connection mode")]
     socks5: bool,
+    /// Require a protected service tunnel. Fail if the service is missing.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[arg(long, conflicts_with = "socks5", help_heading = "Connection mode")]
+    #[cfg_attr(windows, arg(conflicts_with = "foreground"))]
+    require_service: bool,
+    /// Replace this confirmed gateway while keeping the service filters installed.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[arg(
+        long,
+        requires = "require_service",
+        value_name = "CURRENT_DOMAIN",
+        help_heading = "Connection mode"
+    )]
+    replace_server: Option<String>,
     /// Bypass the Windows service and keep this terminal open. Wintun requires administrator rights.
     #[cfg(windows)]
     #[arg(long, help_heading = "Connection mode")]
@@ -334,18 +362,25 @@ pub struct Connect {
 }
 
 impl Connect {
-    /// Only system tunnels can use the installed Windows service.
-    #[cfg(windows)]
+    /// Only system tunnels can use the installed VPN service.
+    #[cfg(any(windows, target_os = "macos"))]
     #[must_use]
     pub const fn prefers_service(&self) -> bool {
-        !self.socks5 && !self.foreground
+        #[cfg(windows)]
+        {
+            !self.socks5 && !self.foreground
+        }
+        #[cfg(target_os = "macos")]
+        {
+            !self.socks5
+        }
     }
 
     /// Validate the selection and API origin before reading a personal account.
     ///
     /// # Errors
     /// Refuses proxy settings, custom origins and unreadable personal logins.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn for_service(
         self,
         host: &Platform,
@@ -358,7 +393,7 @@ impl Connect {
     )> {
         ensure!(
             self.prefers_service() && self.tunnel.client.is_none() && self.tunnel.port.is_none(),
-            "The Windows service only supports system tunnels."
+            "The VPN service only supports system tunnels."
         );
         let selection = self.selection.resolve()?;
         let api = api()?;

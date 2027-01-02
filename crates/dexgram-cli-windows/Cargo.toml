@@ -16,26 +16,26 @@ anyhow.workspace = true
 clap.workspace = true
 ctrlc = { version = "3.4", features = ["termination"] }
 dexgram-cli-support = { workspace = true, features = ["foreground"] }
-dexgram-core.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"
 keyring-core.workspace = true
 recvmsg = "1.0"
 ring = "0.17"
+serde.workspace = true
 widestring = "1.2"
 windows-native-keyring-store = { version = "1.1", default-features = false }
+wfp = "0.3.0"
 windows-service = "0.8.1"
 winsafe = { version = "0.0.29", features = ["advapi"] }
+zeroize.workspace = true
 
 [[test]]
 name = "native_cli"
 path = "../dexgram-cli-support/tests/native/cli.rs"
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3.13"
 
 [lints]

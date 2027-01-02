@@ -11,7 +11,9 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::model::{self, Failure, Lockdown, Profile, Protocol, Rules, Scope, Server, Status};
+use crate::model::{
+    self, Failure, Lockdown, NATIVE, Profile, Protocol, Rules, Scope, Server, Status,
+};
 
 // Match the desktop control budgets. A catalog login may include a keyring
 // prompt (60s) and three HTTPS requests (up to 20s each).
@@ -36,7 +38,21 @@ fn find_program<P: AsRef<Path>>(
         match path.as_ref().metadata() {
             Ok(metadata) if metadata.is_file() => return Ok(path),
             Ok(_) => return Err(Failure::Launch(std::io::ErrorKind::InvalidInput)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Windows reports ERROR_PATH_NOT_FOUND even when a regular
+                // file occupies the parent directory. Do not try a fallback.
+                #[cfg(windows)]
+                if let Some(parent) = path.as_ref().parent() {
+                    match parent.metadata() {
+                        Ok(meta) if !meta.is_dir() => {
+                            return Err(Failure::Launch(std::io::ErrorKind::NotADirectory));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(Failure::Launch(error.kind())),
+                    }
+                }
+            }
             Err(error) => return Err(Failure::Launch(error.kind())),
         }
     }
@@ -46,6 +62,10 @@ fn find_program<P: AsRef<Path>>(
 fn executable() -> Result<PathBuf, Failure> {
     let mut sibling = std::env::current_exe().map_err(|error| Failure::Launch(error.kind()))?;
     sibling.set_file_name("dexgram-vpn");
+    if NATIVE {
+        sibling.set_extension(std::env::consts::EXE_EXTENSION);
+        return find_program([sibling], Failure::NotInstalled);
+    }
     find_program(
         std::iter::once(sibling).chain(INSTALLED_CLI.into_iter().map(PathBuf::from)),
         Failure::NotInstalled,
@@ -54,6 +74,11 @@ fn executable() -> Result<PathBuf, Failure> {
 
 fn command(program: impl AsRef<Path>) -> Command {
     let mut command = Command::new(program.as_ref());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -117,7 +142,7 @@ async fn read_output(
 
 pub async fn status(scope: Scope) -> Status {
     let mut args = vec!["status", "--json", "--json-version", "2"];
-    if scope == Scope::System {
+    if !NATIVE && scope == Scope::System {
         args.push("--system");
     }
     status_reply(query(&args, SHORT_LIMIT, LOCAL_TIMEOUT).await)
@@ -138,7 +163,16 @@ pub async fn exit_ip(domain: String) -> Result<std::net::IpAddr, Failure> {
     }
     // Two desktop status reads bracket the eight-second HTTPS request.
     let budget = LOCAL_TIMEOUT * 2 + Duration::from_secs(8);
-    let (success, bytes) = query(&["exit-ip", "--system", "--json"], SHORT_LIMIT, budget).await?;
+    let (success, bytes) = query(
+        if NATIVE {
+            &["exit-ip", "--json"]
+        } else {
+            &["exit-ip", "--system", "--json"]
+        },
+        SHORT_LIMIT,
+        budget,
+    )
+    .await?;
     if !success {
         return Err(Failure::Unavailable);
     }
@@ -150,22 +184,32 @@ pub async fn exit_ip(domain: String) -> Result<std::net::IpAddr, Failure> {
 }
 
 pub async fn profile(scope: Scope) -> Result<Profile, Failure> {
+    let linux_args = ["profile", scope.flag(), "--json"];
     let (success, bytes) = query(
-        &["profile", scope.flag(), "--json"],
+        if NATIVE {
+            &["profile", "--json"]
+        } else {
+            &linux_args
+        },
         SHORT_LIMIT,
         LOCAL_TIMEOUT,
     )
     .await?;
     if success {
-        Ok(Profile::decode(scope, &bytes))
+        Ok(Profile::decode(scope.account(), &bytes))
     } else {
         Err(Failure::Unavailable)
     }
 }
 
 pub async fn servers(scope: Scope) -> Result<Vec<Server>, Failure> {
+    let linux_args = ["list", scope.flag(), "--json", "--json-version", "2"];
     let (success, bytes) = query(
-        &["list", scope.flag(), "--json", "--json-version", "2"],
+        if NATIVE {
+            &["list", "--json", "--json-version", "2"]
+        } else {
+            &linux_args
+        },
         CATALOG_LIMIT,
         CATALOG_TIMEOUT,
     )
@@ -199,6 +243,7 @@ pub async fn lockdown() -> Result<Lockdown, Failure> {
     model::document(1, &bytes)
 }
 
+#[derive(PartialEq, Eq)]
 pub enum Target {
     Country(String),
     Server(String),
@@ -210,6 +255,11 @@ pub enum Action {
         protocol: Option<Protocol>,
         port: Option<NonZeroU16>,
     },
+    ReplaceTunnel {
+        current: String,
+        target: Target,
+        protocol: Option<Protocol>,
+    },
     Disconnect,
     Login(Account),
     ForgetPersonal,
@@ -217,6 +267,15 @@ pub enum Action {
 
 fn connect_program(scope: Scope) -> Result<Command, Failure> {
     let cli = executable()?;
+    if NATIVE {
+        let mut child = command(cli);
+        // The native foreground CLI owns its lease until an explicit disconnect.
+        // Its null streams and lifetime must be independent of the window.
+        if scope == Scope::Personal {
+            child.kill_on_drop(false);
+        }
+        return Ok(child);
+    }
     match scope {
         Scope::System => Ok(command(cli)),
         Scope::Personal => {
@@ -254,7 +313,15 @@ fn connect(
     protocol: Option<Protocol>,
     port: Option<NonZeroU16>,
 ) -> Result<Command, Failure> {
-    command.args(["connect", scope.flag()]);
+    command.arg("connect");
+    if NATIVE {
+        command.arg(match scope {
+            Scope::Personal => "--socks5",
+            Scope::System => "--require-service",
+        });
+    } else {
+        command.arg(scope.flag());
+    }
     match (scope, port) {
         (Scope::System, Some(_)) => return Err(Failure::Authorization),
         (Scope::System, None) => {
@@ -303,7 +370,7 @@ fn pipe_account(mut command: Command, scope: Scope, account: Account) -> Result<
     command
         .args(["login", "--account-stdin"])
         .stdin(Stdio::from(read));
-    if scope == Scope::System {
+    if !NATIVE && scope == Scope::System {
         command.arg("--system");
     }
     Ok(command)
@@ -312,7 +379,10 @@ fn pipe_account(mut command: Command, scope: Scope, account: Account) -> Result<
 pub async fn act(scope: Scope, action: Action) -> Result<(), Failure> {
     let budget = match (scope, &action) {
         (Scope::Personal, Action::Connect { .. }) => None,
-        (Scope::System, Action::Connect { .. } | Action::Disconnect) => Some(SYSTEM_TIMEOUT),
+        (
+            Scope::System,
+            Action::Connect { .. } | Action::ReplaceTunnel { .. } | Action::Disconnect,
+        ) => Some(SYSTEM_TIMEOUT),
         _ => Some(CATALOG_TIMEOUT),
     };
     let mut command = match action {
@@ -321,17 +391,30 @@ pub async fn act(scope: Scope, action: Action) -> Result<(), Failure> {
             protocol,
             port,
         } => connect(connect_program(scope)?, scope, target, protocol, port)?,
+        Action::ReplaceTunnel {
+            current,
+            target,
+            protocol,
+        } => {
+            if !NATIVE || scope != Scope::System {
+                return Err(Failure::Authorization);
+            }
+            let mut command =
+                connect(connect_program(scope)?, scope, Some(target), protocol, None)?;
+            command.arg("--replace-server").arg(current);
+            command
+        }
         Action::Disconnect => {
             let mut command = command(executable()?);
             command.arg("disconnect");
-            if scope == Scope::System {
+            if !NATIVE && scope == Scope::System {
                 command.arg("--system");
             }
             command
         }
-        Action::Login(account) => login(scope, account)?,
+        Action::Login(account) => login(scope.account(), account)?,
         Action::ForgetPersonal => {
-            if scope != Scope::Personal {
+            if scope.account() != Scope::Personal {
                 return Err(Failure::Authorization);
             }
             let mut command = command(executable()?);
@@ -357,7 +440,7 @@ pub async fn act(scope: Scope, action: Action) -> Result<(), Failure> {
 fn outcome(status: ExitStatus) -> Result<(), Failure> {
     match status.code() {
         Some(0) => Ok(()),
-        Some(126 | 127) => Err(Failure::Authorization),
+        Some(126 | 127) if !NATIVE => Err(Failure::Authorization),
         _ => Err(Failure::Unavailable),
     }
 }
@@ -391,12 +474,54 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn fixture(script: &'static str) -> Command {
         let mut child = command("/bin/sh");
         child.args(["-c", script, "fixture"]);
         child
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn native_modes_are_explicit_and_never_use_linux_profiles() {
+        for (scope, expected) in [
+            (
+                Scope::System,
+                &[
+                    "connect",
+                    "--require-service",
+                    "--tun",
+                    "--country",
+                    "FR",
+                    "--protocol",
+                    "auto",
+                ][..],
+            ),
+            (
+                Scope::Personal,
+                &[
+                    "connect",
+                    "--socks5",
+                    "--country",
+                    "FR",
+                    "--protocol",
+                    "auto",
+                ][..],
+            ),
+        ] {
+            let cmd = connect(
+                command("dexgram-vpn"),
+                scope,
+                Some(Target::Country("FR".into())),
+                Some(Protocol::Auto),
+                None,
+            )
+            .unwrap();
+            assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_proxy_restart_keeps_its_port_while_a_live_switch_only_sends_the_destination() {
         let proxy = |protocol, port| {
@@ -432,6 +557,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn queries_check_the_exit_code_and_only_capture_bounded_stdout() {
         let _spawns = crate::TEST_PROCESS_SPAWNS.read().await;
@@ -444,6 +570,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_child_waiting_for_more_input_cannot_stall_a_query() {
         let _spawns = crate::TEST_PROCESS_SPAWNS.read().await;
@@ -455,6 +582,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn the_account_is_one_line_on_stdin_and_never_an_argument() {
         let _spawns = crate::TEST_PROCESS_SPAWNS.read().await;
@@ -472,7 +600,7 @@ mod tests {
             let mut args = child.as_std().get_args().skip(3);
             assert_eq!(args.next(), Some("login".as_ref()));
             assert_eq!(args.next(), Some("--account-stdin".as_ref()));
-            if scope == Scope::System {
+            if !NATIVE && scope == Scope::System {
                 assert_eq!(args.next(), Some("--system".as_ref()));
             }
             assert!(args.next().is_none());

@@ -12,7 +12,7 @@ use crate::{http, json, output, status::Status};
 pub(crate) const NATIVE_SOURCE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(172, 16, 219, 2);
 
 #[cfg(feature = "foreground")]
-pub(crate) fn is_utun(name: &str) -> bool {
+pub fn is_utun(name: &str) -> bool {
     name.strip_prefix("utun").is_some_and(|suffix| {
         suffix
             .parse::<u32>()

@@ -79,6 +79,19 @@ class Api(BaseHTTPRequestHandler):
         self.wfile.write(response)
 
 
+@contextmanager
+def local_api():
+    with ThreadingHTTPServer(("127.0.0.1", 0), Api) as api:
+        api.calls, api.devices, api.catalog = [], set(), []
+        thread = threading.Thread(target=api.serve_forever)
+        thread.start()
+        try:
+            yield api
+        finally:
+            api.shutdown()
+            thread.join()
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -337,6 +350,10 @@ def exercise(cli, fixture, api, home, engine=None, credentials=False):
         assert not run("list", "--json", expected=1, diagnostic=b"No personal account saved")
         try:
             run("login", "--account-stdin", account=b"0123-4567 8901-2345\r\n")
+            assert json.loads(run("profile", "--json")) == {
+                "version": 1, "scope": "personal", "account": "configured",
+                "protocolPreference": "auto", "storage": "keyring",
+            }
             assert api.calls == ["/v1/auth/account-id", "/v1/auth/logout"]
             api.calls.clear()
             run("login", "--account-stdin", account=REJECTED, expected=1, diagnostic=b"401")
@@ -355,6 +372,9 @@ def exercise(cli, fixture, api, home, engine=None, credentials=False):
         finally:
             run("logout")
         assert b"No saved account" in run("logout")
+        assert json.loads(run("profile", "--json")) == {
+            "version": 1, "scope": "personal", "account": "missing", "protocolPreference": "auto",
+        }
         assert not run("list", "--json", expected=1, diagnostic=b"No personal account saved")
         assert not api.calls
     catalog = json.loads(run("servers", "ca", "--city", "Québec", "--account-stdin", "--json"))
@@ -562,17 +582,9 @@ def main():
     engine = args.engine.resolve() if args.engine else None
     if engine:
         validate_engine(args.cli.resolve(), engine)
-    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(("127.0.0.1", 0), Api) as api:
-        api.calls = []
-        api.devices = set()
-        thread = threading.Thread(target=api.serve_forever)
-        thread.start()
-        try:
-            exercise(args.cli.resolve(), args.fixture.resolve(), api, Path(home).resolve(), engine,
-                     args.credentials)
-        finally:
-            api.shutdown()
-            thread.join()
+    with tempfile.TemporaryDirectory() as home, local_api() as api:
+        exercise(args.cli.resolve(), args.fixture.resolve(), api, Path(home).resolve(), engine,
+                 args.credentials)
 
 
 if __name__ == "__main__":

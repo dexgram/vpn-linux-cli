@@ -17,6 +17,9 @@ const INSTANCE: &str = "session.lock";
 const SNAPSHOT: &str = "status.json";
 const DEVICE: &str = "device-id";
 const LOGINS: &str = "accounts.lock";
+const DESKTOP: &str = "desktop.lock";
+const ACTIVATION: &str = "desktop.show";
+const APPEARANCE: &str = "gui.toml";
 const CONFIG: &str = "config.toml";
 const MAX_CONFIG_BYTES: u64 = 8192;
 
@@ -27,7 +30,7 @@ struct Preferences {
     protocol: ProtocolChoice,
 }
 
-// Only the personal CLI reads this file. The Windows service receives a
+// Only the personal CLI reads this file. The system service receives a
 // validated choice, never the path or contents of the user's profile.
 pub(super) fn protocol(dir: &Path, requested: Option<ProtocolChoice>) -> Result<ProtocolChoice> {
     if let Some(choice) = requested {
@@ -101,9 +104,9 @@ fn open(path: &Path, create: bool) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())?);
+        options.mode(0o600).custom_flags(i32::try_from(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits(),
+        )?);
     }
     #[cfg(windows)]
     {
@@ -261,12 +264,68 @@ pub(super) fn remove_origins(dir: &Path, forget: impl Fn(&str) -> Result<()>) ->
     Ok(())
 }
 
+// Remove only the small, canonical file emitted by the desktop. Comments,
+// unknown keys and manual edits cannot be reconstructed after an uninstall.
+fn generated_settings(file: File) -> Result<bool> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Overrides {
+        language: Option<String>,
+        appearance: Option<String>,
+    }
+    const MAX_BYTES: u64 = 1024;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
+        return Ok(false);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(false);
+    };
+    let Ok(settings) = toml::from_str::<Overrides>(text) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        settings.language.as_deref(),
+        None | Some("fr" | "en" | "es" | "de")
+    ) && matches!(
+        settings.appearance.as_deref(),
+        None | Some("dark" | "light")
+    ) && toml::to_string(&settings)? == text)
+}
+
+fn remove_desktop_files(dir: &Path) -> Result<()> {
+    for name in [ACTIVATION, APPEARANCE, DESKTOP] {
+        let path = dir.join(name);
+        if !inspect(&path, false)? {
+            continue;
+        }
+        let generated = if name == APPEARANCE {
+            generated_settings(open(&path, false)?)?
+        } else {
+            path.symlink_metadata()?.len() == 0
+        };
+        if generated {
+            fs::remove_file(&path).with_context(|| format!("Cannot remove {name}."))?;
+        } else {
+            crate::diagnostic(format_args!("Kept an edited {name}."));
+        }
+    }
+    Ok(())
+}
+
 /// Ask the live owner to stop before removing any state. Only the known
 /// private files are ours. Never recurse into an application data directory.
 pub(super) fn uninstall(dir: &Path, forget: impl FnOnce() -> Result<()>) -> Result<()> {
     prepare_dir(dir)?;
     let logins = open(&dir.join(LOGINS), true)?;
     ensure!(try_lock(&logins)?, "Another account change is in progress.");
+    // Keep the desktop from starting while its account and files disappear.
+    let desktop = open(&dir.join(DESKTOP), true)?;
+    ensure!(
+        try_lock(&desktop)?,
+        "Quit the desktop before removing DexGram VPN."
+    );
     let device = dir.join(DEVICE);
     inspect(&device, false)?;
     // Login, catalog, token, logout and the bounded engine shutdown can all
@@ -293,7 +352,8 @@ pub(super) fn uninstall(dir: &Path, forget: impl FnOnce() -> Result<()>) -> Resu
             fs::remove_file(path).with_context(|| format!("Cannot remove {name}."))?;
         }
     }
-    drop((snapshot, instance, logins));
+    remove_desktop_files(dir)?;
+    drop((snapshot, instance, logins, desktop));
     super::uninstall::remove_empty_dir(dir)
 }
 
@@ -454,6 +514,35 @@ mod tests {
         assert_eq!(removed.get(), 1);
         assert_eq!(fs::read(dir.join("login-not-an-id"))?, b"user");
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_requires_an_idle_desktop_and_keeps_edited_preferences() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("DexGram VPN");
+        prepare_dir(&dir)?;
+        let lease = open(&dir.join(DESKTOP), true)?;
+        assert!(try_lock(&lease)?);
+        assert!(
+            uninstall(&dir, || panic!("unexpected vault change"))
+                .unwrap_err()
+                .to_string()
+                .contains("Quit the desktop")
+        );
+        drop(lease);
+        let settings = dir.join(APPEARANCE);
+        let activation = dir.join(ACTIVATION);
+        let edited = b"language = \"fr\"\n# keep this comment\n";
+        open(&settings, true)?.write_all(edited)?;
+        open(&activation, true)?.write_all(b"mine")?;
+        uninstall(&dir, || Ok(()))?;
+        assert_eq!(fs::read(&settings)?, edited);
+        assert_eq!(fs::read(&activation)?, b"mine");
+        fs::write(&settings, b"language = \"fr\"\nappearance = \"dark\"\n")?;
+        fs::write(&activation, [])?;
+        uninstall(&dir, || Ok(()))?;
+        assert!(!dir.try_exists()?);
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 //! Supervise one TrustTunnel session and its anonymous health checks.
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use dexgram_core::{Access, Account, DeviceFingerprint, Selection, ServerFilter, 
 
 use super::account::{self, Prompt};
 use super::engine::{Attempt, Engine, Event, NO_GATEWAY, Protocol, TunInterface, stopped};
+use super::service::{protocol::Messages, worker::Control};
 use super::state::{self, SessionLock};
 use super::{Platform, TunDevice, Tunnel, api, warn};
 use crate::http::HttpTransport;
@@ -155,6 +156,7 @@ impl Tunnel {
             link,
             api,
             control: &mut foreground,
+            protection: None,
             ipv4_only: self.ipv4_only,
             choice,
             transport: choice.first(),
@@ -222,40 +224,119 @@ impl TunnelControl for Foreground {
     }
 }
 
+/// Privileged policy phases. Only the built-in API may be reached directly
+/// before provisioning. The engine subsequently needs only its pinned gateway.
+#[derive(Clone, Copy)]
+pub enum Phase<'a> {
+    Blocked,
+    Authenticate,
+    Gateway,
+    Tunnel(&'a str),
+}
+
+impl Phase<'_> {
+    fn install(self, protection: &mut dyn Protection, peers: &[SocketAddr]) -> Result<()> {
+        protection.replace(peers, self)?;
+        protection.verify()
+    }
+
+    /// Only a closed policy may omit its exact HTTPS destinations.
+    ///
+    /// # Errors
+    /// Rejects wildcard, multicast, loopback and unexpected peer ports.
+    pub fn validate(self, peers: &[SocketAddr]) -> Result<()> {
+        ensure!(
+            peers.is_empty() == matches!(self, Self::Blocked),
+            "Missing or unexpected VPN peers."
+        );
+        for peer in peers {
+            let ip = peer.ip().to_canonical();
+            ensure!(
+                peer.port() == 443
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_loopback(),
+                "Invalid VPN peer."
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The worker retains the identity of the installed rules. The service
+/// controller alone may release them after a clean stop.
+pub trait Protection {
+    /// Commit one complete policy. The caller must confirm it with `verify`.
+    ///
+    /// # Errors
+    /// Reports invalid peers or a rejected OS transaction. Existing
+    /// blocking filters can still be active after an error.
+    fn replace(&mut self, peers: &[SocketAddr], phase: Phase<'_>) -> Result<()>;
+
+    /// # Errors
+    /// Fails when the OS cannot confirm the last installed policy.
+    fn verify(&self) -> Result<()>;
+}
+
+fn protected_session(
+    protection: &mut dyn Protection,
+    peers: &[SocketAddr],
+    run: impl FnOnce(&mut dyn Protection) -> Result<()>,
+) -> Result<()> {
+    // A rejected preflight must not install a new block. Once the OS
+    // accepts the exceptions, retire them even if the first readback fails.
+    protection.replace(peers, Phase::Authenticate)?;
+    let result = protection.verify().and_then(|()| run(protection));
+    with_cleanup(result, Phase::Blocked.install(protection, &[]))
+        .context("Tunnel failed. Filters may remain active. Run disconnect to release them.")
+}
+
 /// Run a system tunnel using only the service's own engine and the built-in
 /// API. No caller-supplied paths, environment or engine configuration cross
 /// the privilege boundary.
 ///
 /// # Errors
 /// Reports validation, authentication, connection, control and cleanup failures.
-pub fn run_managed_tun(
+pub fn run_managed_tun<S: Messages>(
     host: &Platform,
     selection: &Selection,
     ipv4_only: bool,
     choice: ProtocolChoice,
     account: Account,
-    control: &mut dyn TunnelControl,
+    control: &mut Control<S>,
+    protection: &mut dyn Protection,
 ) -> Result<()> {
     let filter = selection.filter()?;
     let api = HttpTransport::built_in()?;
+    let peers = api
+        .url()
+        .socket_addrs(|| Some(443))
+        .context("Cannot resolve the built-in VPN API.")?;
+    let api = api.pinned(&peers)?;
     let client = host.engine(None, Mode::Tun)?;
+    control.retire_previous()?;
     let (command, device) = (host.tun)(&client)?;
-    let engine = Engine::start(command, Protocol::Tun)?;
-    let mut supervisor = Supervisor {
-        link: Link::Tun(device),
-        api,
-        control,
-        ipv4_only,
-        choice,
-        transport: choice.first(),
-    };
-    supervisor.start(engine, None, account, &filter, host, &client)
+    ensure!(!control.stopping()?, "Connection cancelled.");
+    protected_session(protection, &peers, |protection| {
+        let engine = Engine::start(command, Protocol::Tun)?;
+        let mut supervisor = Supervisor {
+            link: Link::Tun(device),
+            api,
+            control,
+            protection: Some(protection),
+            ipv4_only,
+            choice,
+            transport: choice.first(),
+        };
+        supervisor.start(engine, None, account, &filter, host, &client)
+    })
 }
 
 struct Supervisor<'a> {
     link: Link,
     api: HttpTransport,
     control: &'a mut dyn TunnelControl,
+    protection: Option<&'a mut dyn Protection>,
     ipv4_only: bool,
     choice: ProtocolChoice,
     transport: Transport,
@@ -349,6 +430,13 @@ impl Supervisor<'_> {
             LogLevel::Info,
             self.transport,
         )?;
+        let gateways = if let Some(protection) = &mut self.protection {
+            let peers: Vec<_> = access.server().sockets(self.ipv4_only).collect();
+            Phase::Gateway.install(*protection, &peers)?;
+            peers
+        } else {
+            Vec::new()
+        };
         drop(guard);
         engine.configure(config)?;
         let start = Instant::now();
@@ -373,6 +461,9 @@ impl Supervisor<'_> {
             }
         };
         drop(access);
+        if let (Some(protection), Probe::Tun(interface)) = (&mut self.protection, &probe) {
+            Phase::Tunnel(&interface.name).install(*protection, &gateways)?;
+        }
         self.verify(engine, &mut status, &probe)?;
         if !matches!(self.link, Link::Check(_)) {
             self.supervise(engine, &mut status, &probe)?;
@@ -423,6 +514,9 @@ impl Supervisor<'_> {
             }
         }
         ensure!(!self.control.stopping()?, "Verification cancelled.");
+        if let Some(protection) = &self.protection {
+            protection.verify()?;
+        }
         engine.ensure_running()?;
         // Never confirm a previous connection if recovery began during /health.
         match engine.next(Duration::ZERO)? {
@@ -433,7 +527,9 @@ impl Supervisor<'_> {
         if !matches!(self.link, Link::Check(_)) {
             match probe {
                 Probe::Proxy(port) => status.connected_socks(*port),
-                Probe::Tun(_) => status.connected_tun(false, Dns::Default, false),
+                Probe::Tun(_) => {
+                    status.connected_tun(self.protection.is_some(), Dns::Default, false);
+                }
             }
             #[cfg(target_os = "macos")]
             if let Probe::Tun(interface) = probe {
@@ -446,7 +542,17 @@ impl Supervisor<'_> {
     }
 
     fn supervise(&mut self, engine: &mut Engine, status: &mut Status, probe: &Probe) -> Result<()> {
+        // Match the visible status polling period without putting privileged
+        // firewall inspection on the socket listener's critical path.
+        const AUDIT_INTERVAL: Duration = Duration::from_secs(2);
+        let mut audit = Instant::now();
         while !self.control.stopping()? {
+            if let Some(protection) = &self.protection
+                && audit.elapsed() >= AUDIT_INTERVAL
+            {
+                protection.verify()?;
+                audit = Instant::now();
+            }
             match engine.next(POLL)? {
                 None => engine.ensure_running()?,
                 Some(Event::Waiting) if status.connected() => {
@@ -470,6 +576,62 @@ impl Supervisor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_initial_readback_retires_api_access_and_reports_cleanup_failure() -> Result<()> {
+        #[derive(Default)]
+        struct Unreadable {
+            blocked: bool,
+        }
+
+        impl Protection for Unreadable {
+            fn replace(&mut self, peers: &[SocketAddr], phase: Phase<'_>) -> Result<()> {
+                phase.validate(peers)?;
+                self.blocked = matches!(phase, Phase::Blocked);
+                Ok(())
+            }
+
+            fn verify(&self) -> Result<()> {
+                if self.blocked {
+                    bail!("Cannot confirm block.");
+                }
+                bail!("Cannot confirm API policy.");
+            }
+        }
+
+        let mut policy = Unreadable::default();
+        let peers = ["192.0.2.1:443".parse()?];
+        let failure = protected_session(&mut policy, &peers, |_| {
+            panic!("The engine must not start without a verified policy.")
+        })
+        .unwrap_err();
+        assert!(policy.blocked);
+        let message = format!("{failure:#}");
+        assert!(message.contains("Cannot confirm API policy."));
+        assert!(message.contains("Cannot confirm block."));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_blocked_policy_accepts_no_peers() -> Result<()> {
+        let peers = ["192.0.2.1:443".parse()?, "[2001:db8::1]:443".parse()?];
+        Phase::Blocked.validate(&[])?;
+        assert!(Phase::Blocked.validate(&peers).is_err());
+        for phase in [Phase::Authenticate, Phase::Gateway, Phase::Tunnel("utun1")] {
+            phase.validate(&peers)?;
+            assert!(phase.validate(&[]).is_err());
+            for invalid in [
+                "0.0.0.0:443",
+                "[::]:443",
+                "[::ffff:127.0.0.1]:443",
+                "192.0.2.1:80",
+                "[ff02::1]:443",
+            ] {
+                assert!(phase.validate(&[invalid.parse()?]).is_err());
+            }
+        }
+        Ok(())
+    }
 
     fn interface(name: &str) -> Event {
         Event::Interface(TunInterface {

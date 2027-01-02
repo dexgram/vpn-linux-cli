@@ -251,7 +251,7 @@ mod tests {
             assert!(matches!(server.receive_request()?, Request::Status));
             server.reply(Status::disconnected())
         });
-        let status = client.query(Request::Status);
+        let status = client.query(&Request::Status);
         drop(client);
         let result = worker.join().unwrap();
         assert!(

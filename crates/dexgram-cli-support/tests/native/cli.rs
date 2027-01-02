@@ -45,6 +45,7 @@ fn command_contract_and_json_guide() {
         &["--version"],
         &["login", "--help"],
         &["logout", "--help"],
+        &["profile", "--help"],
         &["list", "--help"],
         &["servers", "--help"],
         &["connect", "--help"],
@@ -93,6 +94,7 @@ fn help_matches_the_linux_command_order_and_explains_the_native_workflow() {
         commands.eq([
             "login",
             "logout",
+            "profile",
             "status",
             "exit-ip",
             "list",
@@ -139,6 +141,10 @@ fn help_matches_the_linux_command_order_and_explains_the_native_workflow() {
         assert!(String::from_utf8_lossy(&invalid.stderr).contains("--protocol"));
     }
     assert_eq!(connect.contains("--foreground"), windows && cfg!(windows));
+    #[cfg(any(windows, target_os = "macos"))]
+    for flag in ["--require-service", "--replace-server"] {
+        assert!(connect.contains(flag), "Missing {flag} from connect help");
+    }
     if windows && cfg!(windows) {
         assert!(connect.contains("returns to PowerShell"));
         assert!(help(&["connect", "--foreground", "--help"]).contains("--foreground"));
@@ -146,6 +152,24 @@ fn help_matches_the_linux_command_order_and_explains_the_native_workflow() {
     for hint in ["login", "Paris", "Connection mode", "SOCKS5 options"] {
         assert!(connect.contains(hint), "Missing {hint} from connect help");
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn protected_connections_reject_conflicting_modes_before_opening_a_profile() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["connect", "--socks5", "--require-service"][..],
+        &["connect", "--replace-server", "current.test"],
+        #[cfg(windows)]
+        &["connect", "--foreground", "--require-service"],
+    ] {
+        let reply = run(home.path(), args, &[]);
+        assert_eq!(reply.status.code(), Some(2), "{args:?}");
+        assert!(reply.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("--require-service"));
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -294,4 +318,31 @@ fn exit_ip_without_a_tunnel_returns_an_unavailable_document() {
         serde_json::from_slice::<serde_json::Value>(&reply.stdout).unwrap(),
         serde_json::json!({"version":1,"state":"unavailable"})
     );
+}
+
+#[test]
+fn profile_rejects_account_input_without_creating_state() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = run(
+        home.path(),
+        &["profile", "--json", "--account-stdin"],
+        b"0123456789012345\n",
+    );
+    assert_eq!(reply.status.code(), Some(2));
+    assert!(reply.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&reply.stderr).contains("0123456789012345"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_native_store_is_unavailable_not_an_empty_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = run(home.path(), &["profile", "--json"], b"");
+    assert_eq!(reply.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
+        json!({"version":1,"scope":"personal","account":"unavailable"})
+    );
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }

@@ -1,6 +1,13 @@
 use super::Text;
 
 pub static TEXT: Text = Text {
+    #[cfg(not(target_os = "linux"))]
+    removal_error: "Impossible de lancer la désinstallation. Vérifiez l’installation et les droits.",
+    #[cfg(not(target_os = "linux"))]
+    removal_warning: "Le programme de désinstallation déconnectera le VPN et supprimera vos comptes enregistrés, votre identifiant d’appareil et les réglages. Votre abonnement restera actif.",
+    #[cfg(not(target_os = "linux"))]
+    uninstall: "Désinstaller DexGram VPN",
+    settings_error: "Lecture ou écriture de gui.toml impossible. Modifications limitées à cette session.",
     hide: "Réduire dans le panneau",
     minimize: "Réduire la fenêtre",
     connection: "Connexion",
@@ -12,12 +19,18 @@ pub static TEXT: Text = Text {
     denied: "Permission refusée au lancement de la commande.",
     launch: "Impossible de lancer la commande.",
     cleanup: "La commande a échoué et son arrêt est incertain. Vérifiez l’état du VPN.",
+    #[cfg(not(target_os = "linux"))]
+    install: "Vérifiez l’installation de DexGram VPN.",
+    #[cfg(target_os = "linux")]
     install: "Installez dexgram-vpn et vérifiez la disponibilité de systemd.",
     missing: "Ajoutez un compte dans l’onglet Compte.",
     rejected: "Compte refusé. Vérifiez le numéro et l’abonnement.",
     no_match: "Aucun serveur ne correspond à la sélection.",
     unavailable: "Opération impossible. Vérifiez la session locale, le service, le compte et le réseau.",
     invalid_reply: "Réponse incompatible. Vérifiez la version de dexgram-vpn.",
+    #[cfg(not(target_os = "linux"))]
+    authorization: "Autorisation indisponible ou refusée.",
+    #[cfg(target_os = "linux")]
     authorization: "Autorisation refusée ou indisponible. Vérifiez l’agent Polkit.",
     timeout: "Délai dépassé. Vérifiez l’état avant de réessayer.",
     finding: "Recherche du serveur…",
@@ -45,6 +58,11 @@ pub static TEXT: Text = Text {
     scope: "Portée",
     apps: "Applis configurées",
     protocol: "Protocole",
+    #[cfg(not(target_os = "linux"))]
+    recover: "Déconnecter et lever le blocage",
+    #[cfg(not(target_os = "linux"))]
+    system_error: "État du VPN inconnu. Vérifiez le service. Déconnectez le VPN dans les réglages pour retirer les filtres restants et autoriser le trafic direct.",
+    #[cfg(target_os = "linux")]
     system_error: "Accès système indisponible. Vérifiez le groupe dexgram-vpn et le socket dans les réglages.",
     personal_error: "Impossible de lire la session personnelle.",
     lan_warning: "Le kill switch bloque les DNS du réseau local. Vérifiez systemd-resolved.",
@@ -67,9 +85,15 @@ pub static TEXT: Text = Text {
     permissions: "Vérifiez les droits d’accès au profil.",
     configured: "Compte configuré",
     root_file: "Fichier système réservé à root",
+    #[cfg(not(target_os = "linux"))]
+    keyring: "Coffre-fort du système",
+    #[cfg(target_os = "linux")]
     keyring: "Trousseau de la session Linux",
     plain_file: "Fichier personnel en clair",
     root_warning: "L’administrateur doit autoriser l’enregistrement en clair dans le fichier réservé à root. Ce compte est partagé par le service.",
+    #[cfg(not(target_os = "linux"))]
+    keyring_hint: "Votre numéro est enregistré dans le coffre-fort de votre session.",
+    #[cfg(target_os = "linux")]
     keyring_hint: "Le numéro sera enregistré dans le trousseau Linux de votre session.",
     replace: "Remplacer le compte",
     save: "Enregistrer",
@@ -84,8 +108,16 @@ pub static TEXT: Text = Text {
     system: "Système",
     light: "Clair",
     dark: "Sombre",
+    #[cfg(windows)]
+    system_hint: "Le VPN système utilise le kill switch expérimental de Windows. Déconnectez le VPN avant de changer de mode.",
+    #[cfg(target_os = "macos")]
+    system_hint: "Pour le VPN système, un administrateur doit activer PF et déléguer l’ancre DexGram. Ce kill switch est expérimental. SOCKS5 fonctionne sans PF.",
+    #[cfg(target_os = "linux")]
     system_hint: "Le service enregistre le choix à la prochaine connexion. Accès via le groupe dexgram-vpn et dexgram-vpn-desktop.socket.",
     personal_hint: "SOCKS5 protège uniquement les applications configurées. Le choix du protocole vaut pour cette fenêtre.",
+    #[cfg(not(target_os = "linux"))]
+    profile: "Mode de connexion",
+    #[cfg(target_os = "linux")]
     profile: "Profil",
     appearance: "Apparence",
     next_protocol: "Protocole à la prochaine connexion",

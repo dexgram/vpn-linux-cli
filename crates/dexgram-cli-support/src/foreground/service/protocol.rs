@@ -2,17 +2,17 @@
 //! frame, so neither the request parser nor its diagnostics ever see it.
 use std::time::Duration;
 
+use crate::server_list_hint;
+use crate::status::{MAX_REPLY_BYTES, Status};
+use crate::trusttunnel::ProtocolChoice;
 use anyhow::{Context, Result, anyhow, ensure};
-use dexgram_cli_support::server_list_hint;
-use dexgram_cli_support::status::{MAX_REPLY_BYTES, Status};
-use dexgram_cli_support::trusttunnel::ProtocolChoice;
-use dexgram_core::{Account, DeviceFingerprint, Selection};
+use dexgram_core::{Account, DeviceFingerprint, Selection, valid_domain};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 // Allow a selection twice the size of a status, including JSON escaping.
 const MAX_REQUEST: usize = 2 * MAX_REPLY_BYTES;
-pub(super) const LOCAL_TIMEOUT: Duration = Duration::from_secs(3);
+pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(3);
 // The personal CLI may need to create and sync the ID on a slow volume.
 // Only the startup worker waits on this step. Status and stop stay responsive.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,9 +24,38 @@ const INVALID: &str = "Invalid DexGram service message.";
 const ACK: &[u8] = b"OK";
 const DEVICE: &[u8] = b"DEVICE";
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Intent {
+    #[default]
+    Connect,
+    Protected,
+    Replace(String),
+}
+
+impl Intent {
+    pub(super) fn check(&self, current: &Status) -> Result<()> {
+        ensure!(!current.is_unavailable(), "{}", super::PREVIOUS_FAILURE);
+        match self {
+            Self::Replace(domain) => ensure!(
+                valid_domain(domain)
+                    && current
+                        .protected_domain()
+                        .is_some_and(|active| active.eq_ignore_ascii_case(domain)),
+                "The protected VPN gateway changed or is unavailable. Refresh status."
+            ),
+            Self::Connect | Self::Protected => ensure!(
+                current.is_disconnected(),
+                "A service tunnel is already active. Run 'dexgram-vpn disconnect' first."
+            ),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "lowercase")]
-pub(super) enum Request {
+pub enum Request {
     Status,
     Disconnect,
     Connect {
@@ -34,20 +63,28 @@ pub(super) enum Request {
         ipv4_only: bool,
         #[serde(default)]
         protocol: ProtocolChoice,
+        #[serde(default)]
+        intent: Intent,
     },
 }
 
-pub(super) struct Channel<S>(pub(super) S);
+pub struct Channel<S>(pub S);
 
+#[derive(Clone, Copy)]
 enum Expected {
     Snapshot,
     VerifiedConnection,
+    ProtectedConnection,
 }
 
-/// The Windows transport preserves message boundaries. Each receive has a
-/// byte budget and a deadline, including the final acknowledgement.
-pub(super) trait Messages {
+/// A message is one Windows pipe packet or one framed Unix socket write.
+pub trait Messages {
+    /// # Errors
+    /// Reports an incomplete write, a timeout or a disconnected peer.
     fn send(&mut self, bytes: &[u8]) -> Result<()>;
+
+    /// # Errors
+    /// Rejects a truncated, oversized or late frame before exposing its contents.
     fn receive(&mut self, limit: usize, timeout: Duration) -> Result<Zeroizing<Vec<u8>>>;
 }
 
@@ -57,8 +94,11 @@ impl<S: Messages> Channel<S> {
         self.0.send(bytes)
     }
 
-    pub(super) fn receive_request(&mut self) -> Result<Request> {
+    /// # Errors
+    /// Rejects invalid requests before reading a separate account frame.
+    pub fn receive_request(&mut self) -> Result<Request> {
         let bytes = self.0.receive(MAX_REQUEST, LOCAL_TIMEOUT)?;
+        // A parser error can echo arbitrary input, including account digits.
         let request = serde_json::from_slice(&bytes).map_err(|_| anyhow!("{INVALID}"))?;
         if let Request::Connect { selection, .. } = &request {
             selection.validate()?;
@@ -86,7 +126,7 @@ impl<S: Messages> Channel<S> {
 
     fn finish(&mut self, reply: &[u8]) -> Result<()> {
         self.send(reply)?;
-        // Do not hand off the tunnel if PowerShell vanished during startup.
+        // Do not hand off the tunnel if the caller vanished during startup.
         ensure!(
             self.0.receive(ACK.len(), LOCAL_TIMEOUT)?.as_slice() == ACK,
             "{INVALID}"
@@ -94,7 +134,9 @@ impl<S: Messages> Channel<S> {
         Ok(())
     }
 
-    pub(super) fn reply(&mut self, status: Status) -> Result<()> {
+    /// # Errors
+    /// Reports an invalid snapshot, a lost reply or a missing acknowledgement.
+    pub fn reply(&mut self, status: Status) -> Result<()> {
         if status.is_disconnected() {
             // Disconnected is local knowledge and deliberately not decoded
             // from an arbitrary engine status document.
@@ -108,7 +150,7 @@ impl<S: Messages> Channel<S> {
         if message.len() <= MAX_REPLY_BYTES {
             self.finish(message.as_bytes())
         } else {
-            self.finish(b"ERROR The Windows service failed. Check the bundle and try again.")
+            self.finish(b"ERROR The VPN service failed. Check the bundle and try again.")
         }
     }
 
@@ -117,18 +159,23 @@ impl<S: Messages> Channel<S> {
             b"IDLE" => Ok(Status::disconnected()),
             _ if bytes.starts_with(b"ERROR ") => {
                 let message = std::str::from_utf8(&bytes[b"ERROR ".len()..])?;
-                Err(anyhow!("Windows service: {message}"))
+                Err(anyhow!("VPN service: {message}"))
             }
             _ => Ok(Status::decode_managed_tun(std::str::from_utf8(bytes)?).context(INVALID)?),
         };
         // An acknowledgement transfers ownership of a verified connection.
         // Never send one for a malformed or premature success reply.
-        if matches!(expected, Expected::VerifiedConnection)
+        if !matches!(expected, Expected::Snapshot)
             && let Ok(status) = &reply
         {
             ensure!(
                 status.connected(),
-                "The Windows service did not verify the connection."
+                "The VPN service did not verify the connection."
+            );
+            ensure!(
+                !matches!(expected, Expected::ProtectedConnection)
+                    || status.protected_domain().is_some(),
+                "The VPN service did not confirm system traffic protection."
             );
         }
         match (reply, self.send(ACK)) {
@@ -140,25 +187,37 @@ impl<S: Messages> Channel<S> {
         }
     }
 
-    pub(super) fn query(&mut self, request: Request) -> Result<Status> {
+    /// # Errors
+    /// Rejects connect requests and propagates transport or service errors.
+    /// A stop may already have started if the reply is lost.
+    pub fn query(&mut self, request: &Request) -> Result<Status> {
         ensure!(!matches!(request, Request::Connect { .. }), "{INVALID}");
-        self.send(&serde_json::to_vec(&request)?)?;
+        self.send(&serde_json::to_vec(request)?)?;
         let reply = self.0.receive(MAX_REPLY_BYTES, LOCAL_TIMEOUT)?;
         self.response(&reply, Expected::Snapshot)
     }
 
-    pub(super) fn connect(
+    /// # Errors
+    /// Reports failed startup or handoff. A replacement may have stopped
+    /// the old engine and retained blocking filters before the error.
+    pub fn connect(
         &mut self,
+        intent: Intent,
         selection: Selection,
         ipv4_only: bool,
         protocol: ProtocolChoice,
         account: Account,
         device: impl FnOnce() -> Result<DeviceFingerprint>,
     ) -> Result<Status> {
+        let expected = match intent {
+            Intent::Connect => Expected::VerifiedConnection,
+            Intent::Protected | Intent::Replace(_) => Expected::ProtectedConnection,
+        };
         self.send(&serde_json::to_vec(&Request::Connect {
             selection,
             ipv4_only,
             protocol,
+            intent,
         })?)?;
         self.send(account.expose_number().as_bytes())?;
         drop(account);
@@ -168,10 +227,10 @@ impl<S: Messages> Channel<S> {
             "{INVALID}"
         );
         if first.as_slice() != DEVICE {
-            return self.response(&first, Expected::VerifiedConnection);
+            return self.response(&first, expected);
         }
         self.send(device()?.as_str().as_bytes())?;
         let reply = self.0.receive(MAX_REPLY_BYTES, STARTUP_TIMEOUT)?;
-        self.response(&reply, Expected::VerifiedConnection)
+        self.response(&reply, expected)
     }
 }

@@ -214,6 +214,21 @@ impl Status {
         matches!(self.state, State::Connected { .. })
     }
 
+    #[cfg(feature = "foreground")]
+    pub(crate) fn protected_domain(&self) -> Option<&str> {
+        match &self.state {
+            State::Connected {
+                server,
+                connection:
+                    Connection::Tun {
+                        kill_switch: true, ..
+                    },
+                ..
+            } => Some(&server.domain),
+            _ => None,
+        }
+    }
+
     /// Check whether this snapshot confirms the requested connection.
     ///
     /// # Errors
@@ -372,6 +387,11 @@ impl Status {
 
     #[cfg(feature = "foreground")]
     pub(crate) fn decode_foreground(text: &str) -> Result<Self> {
+        Self::decode_native(text, false)
+    }
+
+    #[cfg(feature = "foreground")]
+    fn decode_native(text: &str, managed: bool) -> Result<Self> {
         let status = Self::decode(text)?;
         if let State::Connected {
             connection:
@@ -385,7 +405,10 @@ impl Status {
         } = status.state
         {
             ensure!(
-                !kill_switch && matches!(dns, Dns::Default) && !dns_warning && !lan_dns_only,
+                (managed || !kill_switch)
+                    && matches!(dns, Dns::Default)
+                    && !dns_warning
+                    && !lan_dns_only,
                 "Unexpected system tunnel settings in local status."
             );
         }
@@ -398,7 +421,7 @@ impl Status {
     /// Rejects proxy state and unsupported DNS or kill switch claims.
     #[cfg(feature = "foreground")]
     pub fn decode_managed_tun(text: &str) -> Result<Self> {
-        let status = Self::decode_foreground(text)?;
+        let status = Self::decode_native(text, true)?;
         ensure!(
             !matches!(
                 status.state,
@@ -408,7 +431,7 @@ impl Status {
                         ..
                     }
             ),
-            "The Windows service only supports system tunnels."
+            "The VPN service only supports system tunnels."
         );
         Ok(status)
     }

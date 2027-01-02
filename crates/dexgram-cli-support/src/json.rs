@@ -5,6 +5,8 @@ use anyhow::Result;
 use dexgram_core::{AccountRejected, NoMatchingServers, Server};
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::trusttunnel::ProtocolChoice;
+
 pub const VERSION: u8 = 1;
 
 /// Version 1 remains the default, including on the private control socket.
@@ -42,6 +44,61 @@ impl Format {
         self.json
             .then_some(self.json_version.unwrap_or(Version::V1))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Storage {
+    Keyring,
+    File,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "account",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Login {
+    Missing {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol_preference: Option<ProtocolChoice>,
+    },
+    Configured {
+        storage: Storage,
+        protocol_preference: ProtocolChoice,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<&'static str>,
+    },
+    Unavailable,
+}
+
+/// Write the same redacted v1 profile on every platform.
+///
+/// # Errors
+/// Returns the lookup error after writing the unavailable document, or
+/// reports an output failure.
+pub fn profile(scope: &str, result: Result<Login>, out: impl io::Write) -> Result<()> {
+    #[derive(Serialize)]
+    struct Profile<'a> {
+        version: u8,
+        scope: &'a str,
+        #[serde(flatten)]
+        login: &'a Login,
+    }
+    let (login, outcome) = match result {
+        Ok(login) => (login, Ok(())),
+        Err(error) => (Login::Unavailable, Err(error)),
+    };
+    reply(
+        outcome,
+        out,
+        &Profile {
+            version: VERSION,
+            scope,
+            login: &login,
+        },
+    )
 }
 
 #[derive(Debug)]

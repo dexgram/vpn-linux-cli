@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 use super::{Platform, api, state, warn};
 use crate::http::{DEFAULT_ORIGIN, HttpTransport, api_id};
 use crate::input::{Feedback, piped_account, prompt_account};
+use crate::json::{self, Login, Storage};
 use crate::{diagnostic, output};
 
 fn service(origin: &str) -> String {
@@ -107,6 +108,33 @@ pub(super) fn login(host: &Platform, from_stdin: bool) -> Result<()> {
     let entry = open(&service_key(id.as_deref()))?;
     remember(&api, &entry, account, &(host.state_dir)()?, id.as_deref())?;
     output("Personal account saved. Run 'dexgram-vpn logout' to forget it.")
+}
+
+// The native credential stores can ask for authorization. Never use this
+// operation as a periodic connection probe.
+pub(super) fn profile(host: &Platform) -> Result<()> {
+    let read = || -> Result<_> {
+        let origin = HttpTransport::configured_origin()?
+            .origin()
+            .ascii_serialization();
+        let protocol = state::protocol(&(host.state_dir)()?, None)?;
+        let open = host
+            .credential
+            .context("Profile lookup requires the native credential store.")?;
+        let configured = saved(&open(&service(&origin))?)?.is_some();
+        Ok(if configured {
+            Login::Configured {
+                storage: Storage::Keyring,
+                protocol_preference: protocol,
+                mode: None,
+            }
+        } else {
+            Login::Missing {
+                protocol_preference: Some(protocol),
+            }
+        })
+    };
+    json::profile("personal", read(), io::stdout().lock())
 }
 
 fn forget(entry: &Entry) -> Result<bool> {

@@ -1,4 +1,10 @@
 //! DexGram VPN for macOS.
+#[cfg(any(test, target_os = "macos"))]
+mod firewall;
+#[cfg(target_os = "macos")]
+mod service;
+#[cfg(target_os = "macos")]
+use dexgram_cli_support::foreground::service::client::Service;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -17,7 +23,10 @@ use dexgram_cli_support::foreground::{self, Action, Platform, TunDevice};
     after_help = "Save your account in Keychain as your regular user
   ./dexgram-vpn login
 
-Start a system VPN with utun in the same terminal
+With the desktop package and delegated PF anchor
+  ./dexgram-vpn connect FR --require-service
+
+Start a portable system VPN with utun in the same terminal
   sudo -v
   ./dexgram-vpn connect FR
 
@@ -26,6 +35,12 @@ Start a local proxy without administrator rights
     arg_required_else_help = true
 )]
 struct Cli {
+    #[cfg(target_os = "macos")]
+    #[arg(long, exclusive = true, hide = true)]
+    service_host: bool,
+    #[cfg(target_os = "macos")]
+    #[arg(long, exclusive = true, hide = true)]
+    release_filters: bool,
     #[command(subcommand)]
     action: Option<Action>,
     /// Stop the VPN and remove this user's logins, device ID and packaged CLI.
@@ -45,6 +60,9 @@ const HOST: Platform = Platform {
     engine_name: "trusttunnel_client",
     command,
     tun,
+    #[cfg(target_os = "macos")]
+    check_service_idle: Some(service::check_idle),
+    #[cfg(not(target_os = "macos"))]
     check_service_idle: None,
     on_interrupt,
 };
@@ -109,6 +127,7 @@ fn uninstall() -> Result<()> {
         "Run --uninstall as your own user to remove your login keychain entries."
     );
     let bundle = uninstall::Bundle::current()?;
+    service::check_idle()?;
     uninstall::personal(&HOST)?;
     if let Some(bundle) = bundle {
         bundle.remove(|path| Ok(std::fs::remove_file(path)?))?;
@@ -129,6 +148,22 @@ fn run(cli: Cli) -> Result<()> {
         )
         .context("Cannot disable core dumps.")?;
     }
+    #[cfg(target_os = "macos")]
+    if cli.service_host {
+        return service::run();
+    }
+    #[cfg(target_os = "macos")]
+    if cli.release_filters {
+        anyhow::ensure!(
+            rustix::process::geteuid().is_root(),
+            "Filter recovery requires administrator authorization."
+        );
+        anyhow::ensure!(
+            !Path::new("/var/run/com.dexgram.VPN.sock").try_exists()?,
+            "Stop the VPN helper before recovering filters."
+        );
+        return firewall::release();
+    }
     if cli.uninstall {
         anyhow::ensure!(
             cli.action.is_none() && !cli.account_stdin,
@@ -139,9 +174,12 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("Uninstall requires the native macOS build.");
     }
-    cli.action
-        .context("Choose a command. See --help.")?
-        .run(&HOST, cli.account_stdin)
+    let action = cli.action.context("Choose a command. See --help.")?;
+    #[cfg(target_os = "macos")]
+    let result = service::Daemon::run(&HOST, action, cli.account_stdin);
+    #[cfg(not(target_os = "macos"))]
+    let result = action.run(&HOST, cli.account_stdin);
+    result
 }
 
 fn main() -> ExitCode {

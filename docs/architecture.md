@@ -2,13 +2,14 @@
 
 **0.1.5 is in development.** The Linux CLI is independent. The
 [Windows and macOS CLIs](native-cli.md) support foreground SOCKS5 and
-experimental system tunnel sessions. The optional Windows service can
-own the system tunnel after the invoking CLI exits.
+experimental system tunnel sessions. The Windows service and macOS
+launch daemon own managed tunnels after the invoking CLI exits.
 All three use the portable Rust core and a [versioned JSON contract](cli-json.md)
 for `list --json` and `status --json`.
 
-The [optional Iced desktop](desktop.md) bundles or locates the Linux CLI.
-It reads both personal and system status at startup. Only a successful
+The [Iced desktop](desktop.md) uses the matching CLI on each platform.
+Linux has independent personal and system status sources. Windows and
+macOS expose one session and a personal account. Only a successful
 JSON snapshot can confirm the current connection. An unreadable reply
 leaves the affected scope in an unknown state. Each CLI works on its own.
 
@@ -39,8 +40,8 @@ Personal connections resolve the command-line option first, then the
 `protocol` key of the user's `config.toml`, then automatic selection.
 On Linux the unprivileged helper reads the caller's profile under sudo.
 A preferences-only profile works without a saved account. On Windows and
-macOS the private file accepts only the transport preference. The Windows
-service receives the validated choice with the destination.
+macOS the private file accepts only the transport preference. Both native
+services receive the validated choice with the destination.
 
 ### Linux client
 
@@ -157,7 +158,7 @@ waits for shutdown and cleanup before starting the HTTP/2 attempt.
   The [engine preflight](../packaging/trusttunnel/dexgram_tun.h) requires
   elevated rights and holds a machine-wide lock through teardown. Windows
   verifies and holds the [Wintun DLL](../crates/dexgram-cli-windows/src/wintun.rs)
-  open before launching the engine. On macOS only the engine runs under
+  open before launching the engine. In portable macOS mode the engine runs under
   `sudo -n`. The kernel selects an available utun number. The engine
   checks the lock file's device and inode after acquiring the lock and
   again before removing it during shutdown.
@@ -168,7 +169,7 @@ waits for shutdown and cleanup before starting the HTTP/2 attempt.
   HTTPS health request to the tunnel IPv4 address, also binding the interface
   by name on macOS. A recovery requires a fresh check. Setup and verification
   errors stop the session. TUN keeps the same server across transport
-  attempts and has no persistent system kill switch.
+  attempts. Only managed TUN sessions install system filters.
 
 Closing stdin requests normal shutdown. The supervisor waits for the
 engine to release the network resources before clearing the session. It
@@ -207,8 +208,49 @@ and stop while the worker waits on the network. The CLI acknowledges the
 verified connection before the service keeps the tunnel independently.
 The worker publishes recovery and verification through the same JSON v1
 snapshot as the foreground clients. Service stop and shutdown signal the
-worker and wait for engine cleanup. The service does not yet enforce a
-Windows firewall kill switch.
+worker and wait for engine cleanup.
+
+### macOS launch daemon
+
+The [launch daemon](../crates/dexgram-cli-macos/src/service.rs) runs the
+root-owned helper from `/Library/PrivilegedHelperTools/com.dexgram.VPN`.
+The package records the UID of the console login. The helper checks the
+executable, its companion engine, directory and owner record before use.
+The socket under `/var/run` has mode 0600 and belongs to that user.
+The daemon uses `nix` for socket ownership and peer credential checks
+on macOS. Both endpoints call `getpeereid`. The CLI requires a root peer and the
+daemon requires the installation owner. Bounded length-prefixed frames
+adapt the byte stream to the same messages as the Windows pipe.
+
+### Managed tunnel protection
+
+The [controller](../crates/dexgram-cli-support/src/foreground/service)
+owns one supervisor, its public status and any cleanup error. A regular
+client never supplies a command, firewall rule or path. The CLI and
+service both compare a replacement request with the verified server.
+The successor resolves the API before stopping and joining the previous
+worker. The old worker retires its exceptions without releasing the block.
+The service refuses stale requests. A client requiring protection checks
+the verified TUN and kill switch before acknowledging the handoff.
+
+The [supervisor](../crates/dexgram-cli-support/src/foreground/tunnel.rs)
+resolves the built-in API and pins those addresses for authentication.
+It installs a restricted bootstrap policy, replaces the API exceptions
+with gateway addresses, then permits the verified interface for the
+bound health check. It reads back the installed policy before publishing
+a connected snapshot and checks it again during supervision. The
+[Windows implementation](../crates/dexgram-cli-windows/src/service/firewall.rs)
+uses the `wfp` crate for transactions and enumeration of static Windows
+Filtering Platform objects in a dedicated sublayer. The experimental
+[macOS implementation](../crates/dexgram-cli-macos/src/firewall.rs)
+uses an administrator-delegated PF anchor. See
+[limitations and recovery](native-desktop.md#system-tunnels).
+
+On failure the worker attempts to leave only the loopback exception.
+The controller releases filters after a clean, requested shutdown.
+A failed listener, failed cleanup or filters found at service startup
+produce an error requiring an explicit disconnect. A service restart
+never silently declares an abandoned session connected.
 
 ### Native removal
 
@@ -241,15 +283,31 @@ See the [uninstall guide](native-cli.md#uninstall) for the exact scope.
   fields, bearer tokens, server selection and session cleanup.
 - **Packaging** — a new [stable tag](releasing.md#publish-from-a-tag)
   triggers the [release workflow](../.github/workflows/release.yml) for
-  the Debian package, NixOS source archive and checksums. Branch pushes
-  leave releases untouched.
+  both Debian variants, the NixOS source archive, three desktop installers
+  and their checksums. Preview tags produce test artifacts only.
 
-## Linux desktop
+## Shared Iced desktop
 
 The [Iced crate](../crates/dexgram-gui/src) owns the window, notification
 area and presentation state. It reuses portable account and domain validation
 from the core. The operating system, profiles, API and engine stay behind
 the CLI. See [desktop setup](desktop.md) and the [JSON contract](cli-json.md).
+
+The Windows and macOS builds use a sibling CLI and one status poll.
+System VPN requires the installed service. The personal proxy stays in
+a foreground CLI with private null streams. The desktop waits for a
+confirmed stop before reusing its port. A protected TUN switch is a
+single service request. The GUI never requests a foreground TUN.
+
+Iced provides the OS theme and theme change notifications. `sys-locale`
+reads the preferred languages at startup. Explicit overrides use the
+workspace TOML format and `tempfile` for atomic replacement. The two
+native desktops use `fs2` for the same file lock as the CLI remover and
+`tray-icon` for event-loop menu integration. Windows also uses `winsafe`
+to check the process token, locate Program Files and request UAC for
+removal. These platform integrations keep raw OS calls out of the GUI.
+
+Linux keeps its two control paths.
 
 ```text
 dexgram-vpn-gui (desktop user)
@@ -271,12 +329,16 @@ dexgram-vpn-gui (desktop user)
 | [view](../crates/dexgram-gui/src/view.rs) | Localized controls, light and dark palettes, data and warning presentation |
 | [model](../crates/dexgram-gui/src/model.rs) | Check CLI versions, document shape, typed states and catalog rows |
 | [cli](../crates/dexgram-gui/src/cli.rs) | Resolve executables, pass separate arguments and private stdin, bound child output and wait for exit |
-| [tray](../crates/dexgram-gui/src/tray.rs) | Session-bus menu, window lifetime and fallback when a panel disappears |
+| [tray](../crates/dexgram-gui/src/tray.rs) | Shared window lifecycle, Linux StatusNotifierItem or native menu created on the event loop |
 | [directory](../crates/dexgram-gui/src/directory.rs) | Country groups, localized sorting and filtered indices into the CLI catalog |
 | [language](../crates/dexgram-gui/src/language.rs) | Typed strings and display names for the window and tray |
 | [instance](../crates/dexgram-gui/src/instance.rs) | Same-UID activation on a per-display Linux abstract socket |
+| [native_instance](../crates/dexgram-gui/src/native_instance.rs) | One Windows or macOS desktop per user, with a locked file and a bounded show request |
+| [preferences](../crates/dexgram-gui/src/preferences.rs) | Private atomic storage for explicit appearance and language overrides |
+| [uninstall](../crates/dexgram-gui/src/uninstall.rs) | Hand off to the installed Windows or macOS remover after confirmation |
 
-Iced runs one status poll per scope at a time. The scopes refresh independently.
+Iced runs one status poll per source at a time. The two Linux scopes
+refresh independently. Both native modes share one status source.
 The desktop checks the exit code and the
 requested JSON version. An action initiates a refresh. Its completion alone
 cannot establish that the engine connected, stopped or changed gateways.
@@ -290,7 +352,7 @@ existing status requests for this check. A new gateway or connection
 transition invalidates an outstanding result. An IP address is never
 evidence that a tunnel is up.
 
-The personal SOCKS5 client runs under `systemd-run --user`. Its standard
+On Linux the personal SOCKS5 client runs under `systemd-run --user`. Its standard
 streams point to null devices, so closing the window cannot break a CLI
 announcement or terminate the proxy. The GUI observes startup and the
 eventual command exit. A personal switch uses the current foreground
@@ -329,12 +391,11 @@ share the portable core, JSON v1 and opt-in v2 for lists and status.
 Test the [standalone native bundles](native-cli.md) on Windows and
 both Mac architectures alongside the Linux desktop validation.
 
-Verify the Windows service and native removal on live machines. Exercise
-the Iced desktop on Linux hosts with real display servers and systemd.
-Evaluate shared presentation code for Windows and macOS, the Windows
-firewall integration and a macOS privileged helper. Align the public
-commands across platforms while keeping separate entry points and native
-lifecycle management.
+Verify each service, protected switches and native removal on live
+machines. Exercise the Iced desktop on Linux hosts with real display
+servers and systemd. Complete Windows publisher signing and Apple
+Developer ID distribution. Evaluate Apple's supported Network Extension
+architecture before treating macOS protection as production-ready.
 
 ## Where to resume
 

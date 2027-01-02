@@ -97,6 +97,7 @@ impl Palette {
         };
         button::Style {
             background,
+            text_color: self.ink,
             border: border::rounded(9),
             ..Default::default()
         }

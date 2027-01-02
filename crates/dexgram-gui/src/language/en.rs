@@ -1,6 +1,13 @@
 use super::Text;
 
 pub static TEXT: Text = Text {
+    #[cfg(not(target_os = "linux"))]
+    removal_error: "Cannot launch the uninstaller. Check the installation and permissions.",
+    #[cfg(not(target_os = "linux"))]
+    removal_warning: "The installer will disconnect the VPN and remove this user’s saved accounts, device ID and app settings. Your subscription stays active.",
+    #[cfg(not(target_os = "linux"))]
+    uninstall: "Uninstall DexGram VPN",
+    settings_error: "Cannot read or save gui.toml. Changes apply to this session only.",
     hide: "Hide in tray",
     minimize: "Minimize window",
     connection: "Connection",
@@ -12,12 +19,18 @@ pub static TEXT: Text = Text {
     denied: "Permission denied when starting the command.",
     launch: "Could not start the command.",
     cleanup: "The command failed and may still be running. Check VPN status.",
+    #[cfg(not(target_os = "linux"))]
+    install: "Check the installed DexGram VPN application.",
+    #[cfg(target_os = "linux")]
     install: "Install dexgram-vpn and check that systemd is available.",
     missing: "Add an account in the Account tab.",
     rejected: "Account rejected. Check your number and subscription.",
     no_match: "No servers match your selection.",
     unavailable: "Operation failed. Check your local session, service, account and network.",
     invalid_reply: "Incompatible response. Check the dexgram-vpn version.",
+    #[cfg(not(target_os = "linux"))]
+    authorization: "Authorization unavailable or denied.",
+    #[cfg(target_os = "linux")]
     authorization: "Authorization denied or unavailable. Check the Polkit agent.",
     timeout: "Timed out. Check the status before retrying.",
     finding: "Finding a server…",
@@ -45,6 +58,11 @@ pub static TEXT: Text = Text {
     scope: "Scope",
     apps: "Configured apps",
     protocol: "Protocol",
+    #[cfg(not(target_os = "linux"))]
+    recover: "Disconnect and release VPN filters",
+    #[cfg(not(target_os = "linux"))]
+    system_error: "VPN status unknown. Check the service. Disconnect in Settings to remove retained filters and allow direct traffic.",
+    #[cfg(target_os = "linux")]
     system_error: "System access unavailable. Check the dexgram-vpn group and socket in Settings.",
     personal_error: "Could not read the personal session.",
     lan_warning: "The kill switch blocks local DNS. Check systemd-resolved.",
@@ -67,9 +85,15 @@ pub static TEXT: Text = Text {
     permissions: "Check profile permissions.",
     configured: "Account configured",
     root_file: "System file accessible only to root",
+    #[cfg(not(target_os = "linux"))]
+    keyring: "System credential store",
+    #[cfg(target_os = "linux")]
     keyring: "Linux session keyring",
     plain_file: "Personal plain text file",
     root_warning: "An administrator must approve plain text storage in a root-only file. The service shares this account.",
+    #[cfg(not(target_os = "linux"))]
+    keyring_hint: "Your number is saved in your OS credential store.",
+    #[cfg(target_os = "linux")]
     keyring_hint: "Your number will be saved in your Linux session keyring.",
     replace: "Replace account",
     save: "Save",
@@ -84,8 +108,16 @@ pub static TEXT: Text = Text {
     system: "System",
     light: "Light",
     dark: "Dark",
+    #[cfg(windows)]
+    system_hint: "System VPN uses the experimental Windows kill switch. Disconnect before switching modes.",
+    #[cfg(target_os = "macos")]
+    system_hint: "System VPN requires an administrator to enable PF and delegate the DexGram anchor. This kill switch is experimental. SOCKS5 works without PF.",
+    #[cfg(target_os = "linux")]
     system_hint: "The service saves this choice on the next connection. Access uses the dexgram-vpn group and dexgram-vpn-desktop.socket.",
     personal_hint: "SOCKS5 only protects configured apps. The protocol choice applies to this window.",
+    #[cfg(not(target_os = "linux"))]
+    profile: "Connection mode",
+    #[cfg(target_os = "linux")]
     profile: "Profile",
     appearance: "Appearance",
     next_protocol: "Protocol for next connection",

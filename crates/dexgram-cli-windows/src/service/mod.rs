@@ -1,14 +1,16 @@
 //! Windows service integration. Keep the protocol and lifecycle testable
 //! without requiring a driver or touching the host network.
-mod protocol;
+#[cfg(windows)]
+use dexgram_cli_support::foreground::service::{protocol, worker};
 #[cfg(test)]
 mod tests;
-mod worker;
 
 #[cfg(windows)]
 mod bundle;
 #[cfg(windows)]
 mod client;
+#[cfg(windows)]
+mod firewall;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -23,5 +25,3 @@ pub(super) use manager::uninstall_and_clear_user;
 
 #[cfg(windows)]
 const NAME: &str = "DexGramVPN";
-
-const PREVIOUS_FAILURE: &str = "The previous service session failed. Run 'dexgram-vpn disconnect' to see the error and clear the session.";
