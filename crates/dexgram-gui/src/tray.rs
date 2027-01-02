@@ -1,5 +1,6 @@
 //! An optional `StatusNotifierItem` on the user's session bus. Only discard
 //! the window once a panel has accepted the icon. Reopen it on panel loss.
+use crate::language::Language;
 use std::time::Duration;
 
 use iced::futures::{SinkExt, Stream};
@@ -94,22 +95,28 @@ pub enum Event {
 pub struct Info {
     scope: Scope,
     control: Control,
+    language: Language,
     label: &'static str,
     connected: bool,
 }
 
 impl Info {
-    fn new(scope: Scope, control: Control, status: &Status) -> Self {
+    fn new(language: Language, scope: Scope, control: Control, status: &Status) -> Self {
         Self {
             scope,
             control,
-            label: status.label(),
+            language,
+            label: status.label(language.text()),
             connected: matches!(status, Status::Connected { .. }),
         }
     }
 
     fn description(self) -> String {
-        format!("{} · {}", self.scope.label(), self.label)
+        format!(
+            "{} · {}",
+            self.scope.label(self.language.text()),
+            self.label
+        )
     }
 }
 
@@ -164,6 +171,7 @@ impl Tray for Item {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let info = self.info;
+        let t = info.language.text();
         vec![
             StandardItem {
                 label: info.description(),
@@ -172,13 +180,13 @@ impl Tray for Item {
             }
             .into(),
             StandardItem {
-                label: "Ouvrir DexGram VPN".into(),
+                label: t.open.into(),
                 activate: Box::new(|item: &mut Self| item.notify(Event::Show)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: info.control.label().into(),
+                label: info.control.label(t).into(),
                 enabled: info.control != Control::Wait,
                 activate: Box::new(move |item: &mut Self| {
                     item.notify(Event::Control(info.scope, info.control));
@@ -188,7 +196,7 @@ impl Tray for Item {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quitter l’interface".into(),
+                label: t.quit.into(),
                 activate: Box::new(|item: &mut Self| item.notify(Event::Quit)),
                 ..Default::default()
             }
@@ -205,7 +213,12 @@ impl Tray for Item {
 fn events(icon: Icon, connected: Icon) -> impl Stream<Item = Event> {
     stream::channel(8, async move |mut output| {
         let (sender, mut clicks) = mpsc::channel(8);
-        let info = Info::new(Scope::System, Control::Wait, &Status::Unavailable);
+        let info = Info::new(
+            Language::English,
+            Scope::System,
+            Control::Wait,
+            &Status::Unavailable,
+        );
         let (updates, mut changes) = watch::channel(info);
         let item = Item {
             icon,
@@ -270,9 +283,9 @@ impl Panel {
         self.window.is_none()
     }
 
-    pub fn refresh(&self, scope: Scope, control: Control, status: &Status) {
+    pub fn refresh(&self, language: Language, scope: Scope, control: Control, status: &Status) {
         if let Some(updates) = &self.updates {
-            let next = Info::new(scope, control, status);
+            let next = Info::new(language, scope, control, status);
             updates.send_if_modified(|current| {
                 let changed = *current != next;
                 *current = next;
@@ -348,6 +361,7 @@ mod tests {
         let _minimized = panel.minimize();
         assert_eq!(panel.window, Some(initial));
         let (tx, rx) = watch::channel(Info::new(
+            Language::French,
             Scope::System,
             Control::Wait,
             &Status::Unavailable,
@@ -374,6 +388,7 @@ mod tests {
             connected: icons.connected,
             events,
             info: Info::new(
+                Language::French,
                 Scope::System,
                 Control::Disconnect,
                 &Status::Connecting { server: None },
@@ -382,10 +397,20 @@ mod tests {
         assert_eq!(item.icon_pixmap()[0].data, item.icon.data);
         let connected = Status::decode(true, br#"{"version":2,"state":"connected","server":{"country":"CA","city":null,"domain":"ca.test"},"connection":{"mode":"socks5","port":1080}}
 "#);
-        item.info = Info::new(Scope::Personal, Control::Disconnect, &connected);
+        item.info = Info::new(
+            Language::French,
+            Scope::Personal,
+            Control::Disconnect,
+            &connected,
+        );
         assert_eq!(item.icon_pixmap()[0].data, item.connected.data);
         assert_eq!(item.icon_accessible_desc(), "Proxy personnel · Connecté");
-        item.info = Info::new(Scope::Personal, Control::Refresh, &Status::Unavailable);
+        item.info = Info::new(
+            Language::French,
+            Scope::Personal,
+            Control::Refresh,
+            &Status::Unavailable,
+        );
         assert_eq!(item.icon_pixmap()[0].data, item.icon.data);
     }
 }

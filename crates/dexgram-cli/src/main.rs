@@ -267,6 +267,13 @@ fn run(args: Cli) -> Result<()> {
                 output("No saved account.")
             }
         }
+        Action::ExitIp { system, json } => dexgram_cli_support::exit_ip::run(json, || {
+            if system && !geteuid().is_root() {
+                desktop::system_status()
+            } else {
+                control::structured_status()
+            }
+        }),
         Action::InspectProfile { profile, json } => {
             ensure!(
                 !from_stdin,

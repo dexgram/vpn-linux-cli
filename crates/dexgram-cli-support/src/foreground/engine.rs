@@ -43,13 +43,9 @@ impl TunInterface {
         // Only accept the address assigned by the pinned TrustTunnel build.
         // An arbitrary local source would let a direct probe appear successful.
         let source: Ipv4Addr = source.parse().ok().context(PROTOCOL_ERROR)?;
-        let utun = name.strip_prefix("utun").is_some_and(|suffix| {
-            suffix
-                .parse::<u32>()
-                .is_ok_and(|index| index.to_string() == suffix)
-        });
         ensure!(
-            source == Ipv4Addr::new(172, 16, 219, 2) && (name == "WINTUN" || utun),
+            source == crate::exit_ip::NATIVE_SOURCE
+                && (name == "WINTUN" || crate::exit_ip::is_utun(name)),
             "{PROTOCOL_ERROR}"
         );
         Ok(Self {

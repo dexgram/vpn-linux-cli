@@ -435,6 +435,10 @@ impl Supervisor<'_> {
                 Probe::Proxy(port) => status.connected_socks(*port),
                 Probe::Tun(_) => status.connected_tun(false, Dns::Default, false),
             }
+            #[cfg(target_os = "macos")]
+            if let Probe::Tun(interface) = probe {
+                status.utun = Some(interface.name.clone());
+            }
             status.set_protocol(self.transport);
             self.publish(status)?;
         }

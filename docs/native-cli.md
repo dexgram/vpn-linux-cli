@@ -30,6 +30,8 @@ ends the attempt.
 
 Use `check FR --protocol http2` to skip QUIC or `check FR --protocol http3`
 to require it. Run `status` during a connection to see the active protocol.
+Run `exit-ip --json` to [check the public address](cli-json.md#exit-ip) over
+a connected TUN. This command contacts checkip.dexgram.app separately.
 The JSON v1 output is unchanged. Use the CLI and engine from the same
 bundle. [Update the installed Windows service](#uninstall) too.
 

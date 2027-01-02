@@ -59,13 +59,32 @@ async fn query(args: &[&str], limit: u64, budget: Duration) -> Result<(bool, Vec
     read_output(command, limit, budget).await
 }
 
+fn launch_error(error: std::io::Error) -> Failure {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => Failure::NotInstalled,
+        kind => Failure::Launch(kind),
+    }
+}
+
+async fn stop_child(mut child: tokio::process::Child, cause: Failure) -> Failure {
+    if let Err(error) = child.kill().await {
+        // Keep diagnostics free of command arguments and child output.
+        eprintln!(
+            "CLI operation failed ({cause:?}). Process cleanup failed ({:?}).",
+            error.kind()
+        );
+        return Failure::Cleanup;
+    }
+    cause
+}
+
 async fn read_output(
     mut command: Command,
     limit: u64,
     budget: Duration,
 ) -> Result<(bool, Vec<u8>), Failure> {
     command.stdout(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| Failure::NotInstalled)?;
+    let mut child = command.spawn().map_err(launch_error)?;
     let read = async {
         let pipe = child.stdout.take().ok_or(Failure::Unavailable)?;
         let mut bytes = Vec::new();
@@ -84,8 +103,7 @@ async fn read_output(
         Ok(Err(error)) => error,
         Err(_) => Failure::Timeout,
     };
-    child.kill().await.map_err(|_| Failure::Unavailable)?;
-    Err(error)
+    Err(stop_child(child, error).await)
 }
 
 pub async fn status(scope: Scope) -> Status {
@@ -97,6 +115,25 @@ pub async fn status(scope: Scope) -> Status {
         Ok((success, bytes)) => Status::decode(success, &bytes),
         Err(_) => Status::Unavailable,
     }
+}
+
+pub async fn exit_ip(domain: String) -> Result<std::net::IpAddr, Failure> {
+    #[derive(serde::Deserialize)]
+    struct Address {
+        domain: String,
+        ip: std::net::IpAddr,
+    }
+    // Two desktop status reads bracket the eight-second HTTPS request.
+    let budget = LOCAL_TIMEOUT * 2 + Duration::from_secs(8);
+    let (success, bytes) = query(&["exit-ip", "--system", "--json"], SHORT_LIMIT, budget).await?;
+    if !success {
+        return Err(Failure::Unavailable);
+    }
+    let reply: Address = model::document(1, &bytes)?;
+    if reply.domain != domain {
+        return Err(Failure::InvalidResponse);
+    }
+    Ok(reply.ip)
 }
 
 pub async fn profile(scope: Scope) -> Result<Profile, Failure> {
@@ -149,9 +186,14 @@ pub async fn lockdown() -> Result<Lockdown, Failure> {
     model::document(1, &bytes)
 }
 
+pub enum Target {
+    Country(String),
+    Server(String),
+}
+
 pub enum Action {
     Connect {
-        server: Option<String>,
+        target: Option<Target>,
         protocol: Option<Protocol>,
     },
     Disconnect,
@@ -161,7 +203,7 @@ pub enum Action {
 
 fn connect(
     scope: Scope,
-    server: Option<String>,
+    target: Option<Target>,
     protocol: Option<Protocol>,
 ) -> Result<Command, Failure> {
     let cli = executable()?;
@@ -198,8 +240,11 @@ fn connect(
     if scope == Scope::System {
         command.arg("--tun");
     }
-    if let Some(server) = server {
-        command.args(["--server", &server]);
+    if let Some(target) = target {
+        match target {
+            Target::Country(code) => command.arg("--country").arg(code),
+            Target::Server(domain) => command.arg("--server").arg(domain),
+        };
     }
     if let Some(protocol) = protocol {
         command.args(["--protocol", protocol.name()]);
@@ -245,7 +290,7 @@ pub async fn act(scope: Scope, action: Action) -> Result<(), Failure> {
         _ => Some(CATALOG_TIMEOUT),
     };
     let mut command = match action {
-        Action::Connect { server, protocol } => connect(scope, server, protocol)?,
+        Action::Connect { target, protocol } => connect(scope, target, protocol)?,
         Action::Disconnect => {
             let mut command = command(executable()?);
             command.arg("disconnect");
@@ -264,13 +309,12 @@ pub async fn act(scope: Scope, action: Action) -> Result<(), Failure> {
             command
         }
     };
-    let mut child = command.spawn().map_err(|_| Failure::NotInstalled)?;
+    let mut child = command.spawn().map_err(launch_error)?;
     let status = if let Some(deadline) = budget {
         match timeout(deadline, child.wait()).await {
             Ok(result) => result,
             Err(_) => {
-                child.kill().await.map_err(|_| Failure::Unavailable)?;
-                return Err(Failure::Timeout);
+                return Err(stop_child(child, Failure::Timeout).await);
             }
         }
     } else {

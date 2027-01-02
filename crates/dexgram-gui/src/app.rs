@@ -6,7 +6,9 @@ use dexgram_core::Account;
 use iced::{Subscription, Task, Theme, futures::future::join, system, theme, time, window};
 use zeroize::Zeroizing;
 
-use crate::cli::{self, Action};
+use crate::cli::{self, Action, Target};
+use crate::directory::Directory;
+use crate::language::Language;
 use crate::model::{
     Failure, Location, Lockdown, Mode, Profile, Protocol, Rules, Scope, Server, Status,
 };
@@ -43,13 +45,13 @@ pub enum Control {
 }
 
 impl Control {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, t: &crate::language::Text) -> &'static str {
         match self {
-            Self::Connect => "Se connecter",
-            Self::Disconnect => "Déconnecter",
-            Self::AddAccount => "Ajouter un compte",
-            Self::Refresh => "Réessayer",
-            Self::Wait => "Veuillez patienter…",
+            Self::Connect => t.connect,
+            Self::Disconnect => t.disconnect,
+            Self::AddAccount => t.add,
+            Self::Refresh => t.retry,
+            Self::Wait => t.wait,
         }
     }
 }
@@ -60,11 +62,17 @@ pub enum Ui {
     Open(Page),
     Scope(Scope),
     Appearance(Appearance),
+    Language(Language),
     Protocol(Protocol),
+    ToggleProtocol,
+    ApplyProtocol(Protocol),
     Control(Control),
     Search(String),
-    Results(usize),
+    Toggle(usize),
+    Country(usize),
+    More(usize),
     Reload,
+    CheckIp,
     Select(Option<usize>),
     Number(Zeroizing<String>),
     Save,
@@ -77,11 +85,12 @@ pub enum Message {
     Tray(Event),
     Theme(theme::Mode),
     Tick,
+    ExitIp(u64, Result<std::net::IpAddr, Failure>),
     SettingsTick,
     Snapshot {
         revision: u64,
-        system: Status,
-        personal: Status,
+        scope: Scope,
+        status: Status,
     },
     Profile(u64, Result<Profile, Failure>),
     Servers(u64, Result<Vec<Server>, Failure>),
@@ -92,12 +101,14 @@ pub enum Message {
 pub enum Catalog {
     Idle,
     Loading,
-    Ready(Vec<Server>),
+    Ready(Directory),
     Failed(Failure),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Pending {
+    StopForProtocol(String, Protocol),
+    AwaitStop(String, Protocol),
     StartProxy,
     Connect,
     Disconnect,
@@ -127,16 +138,45 @@ impl Probe {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Poll {
+    Initial,
+    Running,
+    Idle,
+}
+
+pub enum ExitIp {
+    Idle,
+    Checking,
+    Known(std::net::IpAddr),
+    Unavailable,
+}
+
+fn confirmed_tun(status: &Status) -> Option<(&str, Option<Protocol>)> {
+    match status {
+        Status::Connected {
+            server,
+            connection: crate::model::Connection::Tun { .. },
+            protocol,
+        } => Some((&server.domain, *protocol)),
+        _ => None,
+    }
+}
+
 pub struct App {
+    pub exit_ip: ExitIp,
+    ip_revision: u64,
     pub panel: Panel,
     pub page: Page,
     pub scope: Scope,
+    pub language: Language,
     pub appearance: Appearance,
     system_theme: theme::Mode,
     system: Status,
     personal: Status,
     pub ready: bool,
-    polling: bool,
+    system_poll: Poll,
+    personal_poll: Poll,
     protection_probe: Probe,
     profile_probe: Probe,
     pub rules: Rules,
@@ -144,9 +184,9 @@ pub struct App {
     pub profile: Option<Profile>,
     pub catalog: Catalog,
     pub search: String,
-    pub results_offset: usize,
     pub selection: Option<Location>,
     pub protocol: Option<Protocol>,
+    pub protocol_open: bool,
     pub number: Zeroizing<String>,
     pub confirm_forget: bool,
     pub pending: Option<Pending>,
@@ -161,15 +201,19 @@ impl App {
     pub fn new(icons: tray::Icons) -> (Self, Task<Message>) {
         let (panel, task) = Panel::new(icons);
         let mut app = Self {
+            exit_ip: ExitIp::Idle,
+            ip_revision: 0,
             panel,
             page: Page::Connection,
             scope: Scope::System,
+            language: Language::English,
             appearance: Appearance::System,
             system_theme: theme::Mode::None,
             system: Status::Unavailable,
             personal: Status::Unavailable,
             ready: false,
-            polling: false,
+            system_poll: Poll::Initial,
+            personal_poll: Poll::Initial,
             protection_probe: Probe::Idle,
             profile_probe: Probe::Idle,
             rules: Rules::Unavailable,
@@ -177,9 +221,9 @@ impl App {
             profile: None,
             catalog: Catalog::Idle,
             search: String::new(),
-            results_offset: 0,
             selection: None,
             protocol: None,
+            protocol_open: false,
             number: Zeroizing::default(),
             confirm_forget: false,
             pending: None,
@@ -272,14 +316,26 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        self.panel
-            .refresh(self.scope, self.control(), self.status(self.scope));
+        self.panel.refresh(
+            self.language,
+            self.scope,
+            self.control(),
+            self.status(self.scope),
+        );
         task
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tray(event) => return self.tray(event),
+            Message::ExitIp(id, result) => {
+                if id == self.ip_revision {
+                    self.exit_ip = match result {
+                        Ok(ip) => ExitIp::Known(ip),
+                        Err(_) => ExitIp::Unavailable,
+                    };
+                }
+            }
             Message::Tick => return self.poll(),
             Message::SettingsTick => {
                 if self.ready && self.pending.is_none() && !self.panel.hidden() {
@@ -290,14 +346,14 @@ impl App {
             Message::Ui(ui) => return self.interact(ui),
             Message::Snapshot {
                 revision,
-                system,
-                personal,
+                scope,
+                status,
             } => {
-                self.polling = false;
+                *self.poll_state(scope) = Poll::Idle;
                 if revision != self.action_revision {
-                    return self.poll();
+                    return self.poll_scope(scope);
                 }
-                return self.snapshot(system, personal);
+                return self.snapshot(scope, status);
             }
             Message::Profile(id, result) if id == self.login_revision => {
                 if self.profile_probe.needs_refresh() {
@@ -306,7 +362,13 @@ impl App {
                 self.profile = Some(match result {
                     Ok(profile) => profile,
                     Err(error) => {
-                        if error == Failure::NotInstalled {
+                        if matches!(
+                            error,
+                            Failure::NotInstalled
+                                | Failure::Launch(_)
+                                | Failure::Cleanup
+                                | Failure::Timeout
+                        ) {
                             self.failure = Some(error);
                         }
                         Profile::Unavailable
@@ -315,7 +377,9 @@ impl App {
             }
             Message::Servers(id, result) if id == self.login_revision => {
                 self.catalog = match result {
-                    Ok(servers) => Catalog::Ready(servers),
+                    Ok(servers) => {
+                        Catalog::Ready(Directory::new(servers, &self.search, self.language))
+                    }
                     Err(error) => Catalog::Failed(error),
                 };
             }
@@ -363,27 +427,77 @@ impl App {
         }
     }
 
-    fn poll(&mut self) -> Task<Message> {
-        if self.polling {
-            return Task::none();
-        }
-        self.polling = true;
-        let revision = self.action_revision;
-        Task::perform(
-            join(cli::status(Scope::System), cli::status(Scope::Personal)),
-            move |(system, personal)| Message::Snapshot {
-                revision,
-                system,
-                personal,
-            },
-        )
+    fn clear_ip(&mut self) {
+        self.ip_revision += 1;
+        self.exit_ip = ExitIp::Idle;
     }
 
-    fn snapshot(&mut self, system: Status, personal: Status) -> Task<Message> {
-        let changed = std::mem::discriminant(&system) != std::mem::discriminant(&self.system);
-        self.system = system;
-        self.personal = personal;
+    fn check_ip(&mut self) -> Task<Message> {
+        if self.scope != Scope::System
+            || self.pending.is_some()
+            || self.panel.hidden()
+            || self.page != Page::Connection
+            || !matches!(self.exit_ip, ExitIp::Idle)
+        {
+            return Task::none();
+        }
+        let Some((domain, _)) = confirmed_tun(&self.system) else {
+            return Task::none();
+        };
+        self.exit_ip = ExitIp::Checking;
+        let revision = self.ip_revision;
+        Task::perform(cli::exit_ip(domain.to_owned()), move |result| {
+            Message::ExitIp(revision, result)
+        })
+    }
+
+    fn poll_state(&mut self, scope: Scope) -> &mut Poll {
+        match scope {
+            Scope::System => &mut self.system_poll,
+            Scope::Personal => &mut self.personal_poll,
+        }
+    }
+
+    fn poll_scope(&mut self, scope: Scope) -> Task<Message> {
+        let state = self.poll_state(scope);
+        if *state == Poll::Running || (*state == Poll::Idle && !self.ready) {
+            return Task::none();
+        }
+        *self.poll_state(scope) = Poll::Running;
+        let revision = self.action_revision;
+        Task::perform(cli::status(scope), move |status| Message::Snapshot {
+            revision,
+            scope,
+            status,
+        })
+    }
+
+    fn poll(&mut self) -> Task<Message> {
+        Task::batch([
+            self.poll_scope(Scope::System),
+            self.poll_scope(Scope::Personal),
+        ])
+    }
+
+    fn snapshot(&mut self, scope: Scope, status: Status) -> Task<Message> {
+        let changed = scope == Scope::System
+            && std::mem::discriminant(&status) != std::mem::discriminant(&self.system);
+        match scope {
+            Scope::System => {
+                if confirmed_tun(&self.system) != confirmed_tun(&status) {
+                    self.clear_ip();
+                }
+                self.system = status;
+            }
+            Scope::Personal => self.personal = status,
+        }
         if !self.ready {
+            // An active system tunnel has priority. Otherwise wait for both scopes.
+            if !self.system.active()
+                && (self.system_poll != Poll::Idle || self.personal_poll != Poll::Idle)
+            {
+                return Task::none();
+            }
             self.ready = true;
             if !self.system.active()
                 && (self.personal.active()
@@ -392,7 +506,29 @@ impl App {
             {
                 self.scope = Scope::Personal;
             }
-            return self.refresh();
+            return Task::batch([self.refresh(), self.check_ip()]);
+        }
+        let protection = if changed {
+            self.protection()
+        } else {
+            Task::none()
+        };
+        if scope != self.scope {
+            return protection;
+        }
+        Task::batch([protection, self.confirm_action(), self.check_ip()])
+    }
+
+    fn confirm_action(&mut self) -> Task<Message> {
+        if let Some(Pending::AwaitStop(domain, protocol)) = &self.pending
+            && !matches!(self.personal, Status::Stopping)
+        {
+            if matches!(self.personal, Status::Disconnected) {
+                self.protocol = Some(*protocol);
+                return self.connect(Some(Target::Server(domain.clone())));
+            }
+            self.pending = None;
+            self.failure = Some(Failure::Unavailable);
         }
         // systemd-run --wait may outlive this window. Once the personal
         // control socket is up, the user can disconnect without waiting for exit.
@@ -400,9 +536,6 @@ impl App {
             || self.pending == Some(Pending::StartProxy) && self.personal.active()
         {
             self.pending = None;
-        }
-        if changed {
-            return self.protection();
         }
         Task::none()
     }
@@ -441,7 +574,6 @@ impl App {
             return Task::none();
         }
         self.catalog = Catalog::Loading;
-        self.results_offset = 0;
         let id = self.login_revision;
         Task::perform(cli::servers(self.scope), move |result| {
             Message::Servers(id, result)
@@ -454,14 +586,15 @@ impl App {
         self.profile = None;
         self.catalog = Catalog::Idle;
         self.selection = None;
+        self.protocol_open = false;
         self.protocol = None;
         self.search.clear();
-        self.results_offset = 0;
         self.number = Zeroizing::default();
         self.confirm_forget = false;
     }
 
     fn open(&mut self, page: Page) -> Task<Message> {
+        self.protocol_open = false;
         self.page = page;
         self.number = Zeroizing::default();
         self.confirm_forget = false;
@@ -474,20 +607,47 @@ impl App {
         }
     }
 
+    fn update_country(&mut self, index: usize, update: fn(&mut crate::directory::Country)) {
+        if let Catalog::Ready(directory) = &mut self.catalog
+            && let Some(country) = directory.countries.get_mut(index)
+        {
+            update(country);
+        }
+    }
+
     fn interact(&mut self, ui: Ui) -> Task<Message> {
         match ui {
             Ui::Minimize => {
                 self.number = Zeroizing::default();
                 return self.panel.minimize().map(Message::Tray);
             }
+            Ui::Language(language) => {
+                self.language = language;
+                if let Catalog::Ready(directory) = &mut self.catalog {
+                    *directory = Directory::new(
+                        std::mem::take(&mut directory.servers),
+                        &self.search,
+                        language,
+                    );
+                }
+            }
             Ui::Appearance(appearance) => self.appearance = appearance,
             _ if !self.ready => {}
             Ui::Open(page) => return self.open(page),
             Ui::Search(query) => {
+                if let Catalog::Ready(directory) = &mut self.catalog {
+                    directory.filter(&query, self.language);
+                }
                 self.search = query;
-                self.results_offset = 0;
             }
-            Ui::Results(offset) => self.results_offset = offset,
+            Ui::Toggle(index) => self.update_country(index, crate::directory::Country::toggle),
+            Ui::More(index) => self.update_country(index, crate::directory::Country::show_more),
+            Ui::CheckIp => {
+                if !matches!(self.exit_ip, ExitIp::Checking) {
+                    self.clear_ip();
+                    return self.check_ip();
+                }
+            }
             Ui::Reload => return self.load_servers(),
             Ui::Number(number) => {
                 if number.len() > MAX_ACCOUNT_BYTES {
@@ -501,14 +661,32 @@ impl App {
             Ui::ConfirmForget(confirm) => self.confirm_forget = confirm,
             _ if self.pending.is_some() => {}
             Ui::Scope(scope) => {
+                self.clear_ip();
                 self.scope = scope;
                 self.action_revision += 1;
                 self.clear_login();
                 self.failure = None;
                 return self.refresh();
             }
+            Ui::ToggleProtocol => self.protocol_open = !self.protocol_open,
+            Ui::ApplyProtocol(value) => {
+                if self.protocol_open {
+                    self.protocol_open = false;
+                    return self.apply_protocol(value);
+                }
+            }
             Ui::Protocol(protocol) => self.protocol = Some(protocol),
             Ui::Control(control) if control == self.control() => return self.activate(control),
+            Ui::Country(index) if self.can_select() => {
+                if let Catalog::Ready(directory) = &self.catalog
+                    && let Some(country) = directory.countries.get(index)
+                {
+                    let code = country.code.clone();
+                    self.selection = None;
+                    self.page = Page::Connection;
+                    return self.connect(Some(Target::Country(code)));
+                }
+            }
             Ui::Select(index) if self.can_select() => return self.select(index),
             Ui::Save if self.can_edit_login() => return self.save(),
             Ui::Forget
@@ -519,7 +697,7 @@ impl App {
                 self.confirm_forget = false;
                 return self.start(Pending::Forget, Action::ForgetPersonal);
             }
-            Ui::Control(_) | Ui::Select(_) | Ui::Save | Ui::Forget => {}
+            Ui::Control(_) | Ui::Country(_) | Ui::Select(_) | Ui::Save | Ui::Forget => {}
         }
         Task::none()
     }
@@ -531,7 +709,7 @@ impl App {
                 self.failure = None;
                 Task::batch([self.poll(), self.refresh()])
             }
-            Control::Connect => self.connect(),
+            Control::Connect => self.connect(self.selected_target()),
             Control::Disconnect => self.start(Pending::Disconnect, Action::Disconnect),
             Control::Wait => Task::none(),
         }
@@ -540,10 +718,10 @@ impl App {
     fn select(&mut self, index: Option<usize>) -> Task<Message> {
         self.selection = match index {
             Some(index) => {
-                let Catalog::Ready(servers) = &self.catalog else {
+                let Catalog::Ready(directory) = &self.catalog else {
                     return Task::none();
                 };
-                let Some(server) = servers.get(index) else {
+                let Some(server) = directory.servers.get(index) else {
                     return Task::none();
                 };
                 Some(server.location.clone())
@@ -552,18 +730,66 @@ impl App {
         };
         self.page = Page::Connection;
         self.failure = None;
-        if self.status(self.scope).active() && self.selection.is_some() {
-            self.connect()
+        if self.selection.is_some() {
+            self.connect(self.selected_target())
         } else {
             Task::none()
         }
     }
 
-    fn connect(&mut self) -> Task<Message> {
-        let server = self
-            .selection
+    pub fn current_preference(&self) -> Option<Protocol> {
+        if self.scope == Scope::System && self.system.active() {
+            self.profile.as_ref()?.protocol()
+        } else {
+            self.protocol.or_else(|| self.profile.as_ref()?.protocol())
+        }
+    }
+
+    fn apply_protocol(&mut self, value: Protocol) -> Task<Message> {
+        match (self.scope, self.status(self.scope)) {
+            (_, Status::Disconnected) => self.protocol = Some(value),
+            (
+                Scope::System,
+                Status::Connected {
+                    connection: crate::model::Connection::Tun { .. },
+                    ..
+                },
+            ) if self.can_select() => {
+                // Leave the stored destination filter intact on a protocol-only restart.
+                self.protocol = None;
+                return self.start(
+                    Pending::Connect,
+                    Action::Connect {
+                        target: None,
+                        protocol: Some(value),
+                    },
+                );
+            }
+            (
+                Scope::Personal,
+                Status::Connected {
+                    server,
+                    connection: crate::model::Connection::Socks5 { .. },
+                    ..
+                },
+            ) if self.can_select() => {
+                return self.start(
+                    Pending::StopForProtocol(server.domain.clone(), value),
+                    Action::Disconnect,
+                );
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn selected_target(&self) -> Option<Target> {
+        self.selection
             .as_ref()
-            .map(|location| location.domain.clone());
+            .map(|location| Target::Server(location.domain.clone()))
+    }
+
+    fn connect(&mut self, target: Option<Target>) -> Task<Message> {
         // A running personal client accepts destination changes only.
         let protocol = if self.status(self.scope).active() {
             None
@@ -576,7 +802,7 @@ impl App {
             Scope::Personal => Pending::StartProxy,
             Scope::System => Pending::Connect,
         };
-        self.start(pending, Action::Connect { server, protocol })
+        self.start(pending, Action::Connect { target, protocol })
     }
 
     fn save(&mut self) -> Task<Message> {
@@ -592,6 +818,8 @@ impl App {
     }
 
     fn start(&mut self, pending: Pending, action: Action) -> Task<Message> {
+        self.clear_ip();
+        self.protocol_open = false;
         self.pending = Some(pending);
         self.failure = None;
         self.action_revision += 1;
@@ -602,11 +830,12 @@ impl App {
     }
 
     fn finish(&mut self, result: Result<(), Failure>) -> Task<Message> {
-        if matches!(self.pending.take(), Some(Pending::Save | Pending::Forget)) {
-            self.clear_login();
-        } else {
-            // Hold the button until a post-command snapshot has arrived.
-            self.pending = Some(Pending::ConfirmStatus);
+        match self.pending.take() {
+            Some(Pending::Save | Pending::Forget) => self.clear_login(),
+            Some(Pending::StopForProtocol(domain, protocol)) if result.is_ok() => {
+                self.pending = Some(Pending::AwaitStop(domain, protocol));
+            }
+            _ => self.pending = Some(Pending::ConfirmStatus),
         }
         if let Err(error) = result {
             self.failure = Some(error);
@@ -625,8 +854,13 @@ mod tests {
         let (mut app, _) = App::new(tray::Icons::load().unwrap());
         let _poll = app.update(Message::Snapshot {
             revision: 0,
-            system: Status::Disconnected,
-            personal: Status::Disconnected,
+            scope: Scope::System,
+            status: Status::Disconnected,
+        });
+        let _poll_personal = app.update(Message::Snapshot {
+            revision: 0,
+            scope: Scope::Personal,
+            status: Status::Disconnected,
         });
         let _profile = app.update(Message::Profile(
             0,
@@ -678,14 +912,24 @@ mod tests {
         assert!(matches!(app.rules, Rules::Unavailable));
         let _stale = app.update(Message::Snapshot {
             revision: 0,
-            system: Status::Stopping,
-            personal: Status::Disconnected,
+            scope: Scope::System,
+            status: Status::Stopping,
+        });
+        let _stale_personal = app.update(Message::Snapshot {
+            revision: 0,
+            scope: Scope::Personal,
+            status: Status::Disconnected,
         });
         assert!(matches!(app.system, Status::Disconnected));
         let _new_poll = app.update(Message::Snapshot {
             revision: 2,
-            system: Status::Unavailable,
-            personal: Status::Disconnected,
+            scope: Scope::System,
+            status: Status::Unavailable,
+        });
+        let _new_poll_personal = app.update(Message::Snapshot {
+            revision: 2,
+            scope: Scope::Personal,
+            status: Status::Disconnected,
         });
         assert!(app.scope == Scope::System);
         assert!(app.control() == Control::Refresh);
@@ -708,11 +952,15 @@ mod tests {
             domain: "other.test".into(),
             ..location()
         };
-        app.catalog = Catalog::Ready(vec![Server {
-            location: other,
-            premium_only: false,
-            load_rate: 10,
-        }]);
+        app.catalog = Catalog::Ready(Directory::new(
+            vec![Server {
+                location: other,
+                premium_only: false,
+                load_rate: 10,
+            }],
+            "",
+            app.language,
+        ));
         let _switch = app.update(Message::Ui(Ui::Select(Some(0))));
         assert_eq!(app.selection.as_ref().unwrap().domain, "other.test");
         assert_eq!(app.status(app.scope).location().unwrap().domain, "ca.test");
@@ -728,8 +976,13 @@ mod tests {
         assert!(app.pending == Some(Pending::StartProxy));
         let _report = app.update(Message::Snapshot {
             revision: 1,
-            system: Status::Unavailable,
-            personal: Status::Connecting { server: None },
+            scope: Scope::System,
+            status: Status::Unavailable,
+        });
+        let _report_personal = app.update(Message::Snapshot {
+            revision: 1,
+            scope: Scope::Personal,
+            status: Status::Connecting { server: None },
         });
         assert!(app.control() == Control::Disconnect);
         let _stop = app.update(Message::Ui(Ui::Control(Control::Disconnect)));
@@ -758,8 +1011,13 @@ mod tests {
         let (mut app, _) = App::new(tray::Icons::load().unwrap());
         let _poll = app.update(Message::Snapshot {
             revision: 0,
-            system: Status::Disconnected,
-            personal: Status::Connecting { server: None },
+            scope: Scope::System,
+            status: Status::Disconnected,
+        });
+        let _poll_personal = app.update(Message::Snapshot {
+            revision: 0,
+            scope: Scope::Personal,
+            status: Status::Connecting { server: None },
         });
         assert!(app.scope == Scope::Personal);
         assert!(app.control() == Control::Disconnect);
@@ -788,19 +1046,28 @@ mod tests {
             domain: "other.test".into(),
             ..location()
         };
-        app.catalog = Catalog::Ready(vec![Server {
-            location: next.clone(),
-            premium_only: false,
-            load_rate: 0,
-        }]);
+        app.catalog = Catalog::Ready(Directory::new(
+            vec![Server {
+                location: next.clone(),
+                premium_only: false,
+                load_rate: 0,
+            }],
+            "",
+            app.language,
+        ));
         let _switch = app.update(Message::Ui(Ui::Select(Some(0))));
         assert!(app.control() == Control::Wait);
         // The original proxy exited before the CLI could send the switch.
         // systemd-run is now watching the new proxy until it stops.
         let _status = app.update(Message::Snapshot {
             revision: 1,
-            system: Status::Disconnected,
-            personal: Status::Connecting { server: Some(next) },
+            scope: Scope::System,
+            status: Status::Disconnected,
+        });
+        let _status_personal = app.update(Message::Snapshot {
+            revision: 1,
+            scope: Scope::Personal,
+            status: Status::Connecting { server: Some(next) },
         });
         assert!(app.control() == Control::Disconnect);
     }
@@ -814,5 +1081,80 @@ mod tests {
         assert!(probe.needs_refresh());
         assert!(probe.start());
         assert!(!probe.needs_refresh());
+    }
+    fn connected() -> Status {
+        Status::Connected {
+            server: location(),
+            connection: Connection::Tun {
+                kill_switch: true,
+                dns: Dns::Default,
+                dns_warning: false,
+                lan_dns_only: false,
+            },
+            protocol: Some(Protocol::Http3),
+        }
+    }
+
+    #[test]
+    fn exit_ip_is_discarded_on_recovery_even_if_the_reply_arrives_late() {
+        let mut app = test_app();
+        let _query = app.snapshot(Scope::System, connected());
+        assert!(matches!(app.exit_ip, ExitIp::Checking));
+        let id = app.ip_revision;
+        let _recover = app.snapshot(Scope::System, Status::Recovering { server: location() });
+        let _late = app.update(Message::ExitIp(id, Ok("192.0.2.1".parse().unwrap())));
+        assert!(matches!(app.exit_ip, ExitIp::Idle));
+        let _retry = app.snapshot(Scope::System, connected());
+        assert_ne!(app.ip_revision, id);
+        let _result = app.update(Message::ExitIp(
+            app.ip_revision,
+            Ok("2001:db8::1".parse().unwrap()),
+        ));
+        assert!(matches!(app.exit_ip, ExitIp::Known(_)));
+    }
+
+    #[test]
+    fn system_protocol_change_requires_a_new_snapshot() {
+        let mut app = test_app();
+        let _query = app.snapshot(Scope::System, connected());
+        let _open = app.update(Message::Ui(Ui::ToggleProtocol));
+        let _restart = app.update(Message::Ui(Ui::ApplyProtocol(Protocol::Http2)));
+        assert!(app.pending == Some(Pending::Connect));
+        assert!(matches!(app.exit_ip, ExitIp::Idle));
+        assert_eq!(
+            confirmed_tun(&app.system).unwrap().1.unwrap().label(),
+            "HTTP/3"
+        );
+        let _finish = app.update(Message::Finished(1, Ok(())));
+        let _other = app.snapshot(Scope::Personal, Status::Disconnected);
+        assert!(app.pending == Some(Pending::ConfirmStatus));
+    }
+
+    #[test]
+    fn personal_protocol_restart_waits_for_confirmed_stop() {
+        let mut app = test_app();
+        app.scope = Scope::Personal;
+        app.profile = Some(Profile::Configured {
+            mode: None,
+            storage: Storage::Keyring,
+            protocol_preference: Protocol::Auto,
+        });
+        app.personal = Status::Connected {
+            server: location(),
+            connection: Connection::Socks5 {
+                port: 1080.try_into().unwrap(),
+            },
+            protocol: Some(Protocol::Http3),
+        };
+        let _stop = app.apply_protocol(Protocol::Http2);
+        let _finished = app.update(Message::Finished(1, Ok(())));
+        let _wait = app.snapshot(Scope::Personal, Status::Stopping);
+        assert!(
+            matches!(&app.pending, Some(Pending::AwaitStop(domain,Protocol::Http2)) if domain=="ca.test")
+        );
+        let _restart = app.snapshot(Scope::Personal, Status::Disconnected);
+        assert!(app.pending == Some(Pending::StartProxy));
+        assert!(app.protocol == Some(Protocol::Http2));
+        assert!(matches!(app.exit_ip, ExitIp::Idle));
     }
 }

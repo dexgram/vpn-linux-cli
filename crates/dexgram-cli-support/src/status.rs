@@ -169,6 +169,9 @@ impl State {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Status {
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) utun: Option<String>,
     version: u8,
     #[serde(flatten)]
     state: State,
@@ -183,6 +186,8 @@ impl Default for Status {
 impl Status {
     const fn new(state: State) -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            utun: None,
             version: json::VERSION,
             state,
         }
@@ -192,6 +197,17 @@ impl Status {
         Self::new(State::Connecting {
             server: Some(Location::new(server)),
         })
+    }
+
+    pub(crate) fn tun_domain(&self) -> Result<&str> {
+        match &self.state {
+            State::Connected {
+                server,
+                connection: Connection::Tun { .. },
+                ..
+            } => Ok(&server.domain),
+            _ => bail!("A confirmed VPN tunnel is required."),
+        }
     }
 
     pub const fn connected(&self) -> bool {
@@ -508,6 +524,10 @@ pub fn write_json_version(
             Err(error.context("Cannot determine the local VPN status.")),
         ),
     };
+    #[cfg(target_os = "macos")]
+    {
+        status.utun = None;
+    }
     status.version = version.number();
     if version == json::Version::V1
         && let State::Connected { protocol, .. } = &mut status.state

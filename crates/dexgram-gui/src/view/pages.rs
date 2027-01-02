@@ -3,6 +3,7 @@ use iced::{Center, Color, Fill, border};
 use zeroize::Zeroizing;
 
 use crate::app::{App, Appearance, Catalog, Page, Pending, Ui};
+use crate::directory::Directory;
 use crate::model::{Policy, Profile, Protocol, Rules, Scope, Server, Storage};
 
 use super::icons::Icon;
@@ -60,9 +61,10 @@ fn choice(
 }
 
 fn profiles(app: &App, colors: Palette) -> Content<'static> {
+    let t = app.language.text();
     let tab = |scope: Scope| {
         choice(
-            scope.label(),
+            scope.label(t),
             app.scope == scope,
             app.pending.is_none().then_some(Ui::Scope(scope)),
             colors,
@@ -74,84 +76,115 @@ fn profiles(app: &App, colors: Palette) -> Content<'static> {
 }
 
 pub fn servers(app: &App, colors: Palette) -> Content<'_> {
+    let t = app.language.text();
     let reload = button(Icon::Refresh.draw(21, colors.accent))
         .padding(6)
         .on_press_maybe((!matches!(app.catalog, Catalog::Loading)).then_some(Ui::Reload))
         .style(move |_, status| colors.flat(status));
-    let search = text_input("Ville, code pays ou serveur", &app.search)
+    let search = text_input(t.search, &app.search)
         .size(15)
         .padding(12)
         .on_input(Ui::Search)
         .style(move |_, status| colors.field(status));
     let mut body = column![
-        row![title("Serveurs"), space().width(Fill), reload].align_y(Center),
-        text(app.scope.label()).size(14).color(colors.muted),
+        row![title(t.servers), space().width(Fill), reload].align_y(Center),
+        text(app.scope.label(t)).size(14).color(colors.muted),
         search
     ]
     .spacing(10);
     match &app.catalog {
-        Catalog::Idle | Catalog::Loading => {
-            body = body.push(notice("Chargement des serveurs…", colors.muted))
-        }
+        Catalog::Idle | Catalog::Loading => body = body.push(notice(t.loading, colors.muted)),
         Catalog::Failed(error) => {
-            body = body.push(problem(*error, colors));
-            body = body.push(action("Voir le compte", Some(Ui::Open(Page::Account))));
+            body = body.push(problem(*error, colors, t));
+            body = body.push(action(t.view_account, Some(Ui::Open(Page::Account))));
         }
-        Catalog::Ready(servers) => {
+        Catalog::Ready(directory) => {
             if app.status(app.scope).active() {
-                body = body.push(notice(
-                    "Choisir un serveur relance la connexion.",
-                    colors.muted,
-                ));
-            } else if app.selection.is_some() {
+                body = body.push(notice(t.switch_hint, colors.muted));
+            } else {
+                body = body.push(notice(t.connect_hint, colors.muted));
+            }
+            if !app.status(app.scope).active() && app.selection.is_some() {
                 let name = match app.scope {
-                    Scope::Personal => "Sélection automatique",
-                    Scope::System => "Revenir au choix du profil système",
+                    Scope::Personal => t.automatic,
+                    Scope::System => t.reset_selection,
                 };
                 body = body.push(action(name, app.can_select().then_some(Ui::Select(None))));
             }
-            body = body.push(results(app, servers, colors));
+            body = body.push(results(app, directory, colors));
         }
     }
     body.into()
 }
 
-fn results<'a>(app: &App, servers: &'a [Server], colors: Palette) -> Content<'a> {
-    // Bound widget creation even when the CLI returns a very large catalog.
-    const PAGE_SIZE: usize = 24;
-    let search = app.search.trim().to_lowercase();
-    let mut matching = servers
-        .iter()
-        .enumerate()
-        .filter(|(_, server)| server.location.matches(&search))
-        .skip(app.results_offset)
-        .peekable();
-    if matching.peek().is_none() {
-        return notice("Aucun serveur trouvé.", colors.muted);
+fn results<'a>(app: &App, directory: &'a Directory, colors: Palette) -> Content<'a> {
+    let t = app.language.text();
+    let mut items = column![].spacing(7);
+    let current = app.status(app.scope).location();
+    let mut found = false;
+    for (index, country) in directory.countries.iter().enumerate() {
+        if country.matches.is_empty() {
+            continue;
+        }
+        found = true;
+        let active = current.is_some_and(|place| country.code.eq_ignore_ascii_case(&place.country));
+        let count = country.count();
+        let color = if active
+            && matches!(
+                app.status(app.scope),
+                crate::model::Status::Connected { .. }
+            ) {
+            colors.positive
+        } else {
+            colors.accent
+        };
+        let connect = button(
+            row![
+                super::flags::flag(&country.code, colors),
+                text(country.label()).font(BOLD).width(Fill).size(16),
+                text(count.to_string()).size(14).color(color)
+            ]
+            .align_y(Center)
+            .spacing(10),
+        )
+        .width(Fill)
+        .padding(12)
+        .on_press_maybe(app.can_select().then_some(Ui::Country(index)))
+        .style(move |_, status| colors.tile(status));
+        let toggle = button(
+            text(if country.expanded { "−" } else { "+" })
+                .size(19)
+                .align_x(Center)
+                .width(24),
+        )
+        .padding(10)
+        .on_press(Ui::Toggle(index))
+        .style(move |_, status| colors.tile(status));
+        items = items.push(row![connect, toggle].spacing(5).align_y(Center));
+        if country.expanded {
+            for &id in country.matches.iter().take(country.visible) {
+                if let Some(server) = directory.servers.get(id) {
+                    items = items.push(server_row(app, id, server, colors));
+                }
+            }
+            if country.visible < country.matches.len() {
+                items = items.push(action(t.more, Some(Ui::More(index))));
+            }
+        }
     }
-    let mut items = column![].spacing(10);
-    for (index, server) in matching.by_ref().take(PAGE_SIZE) {
-        items = items.push(server_row(app, index, server, colors));
+    if found {
+        items.into()
+    } else {
+        notice(t.empty, colors.muted)
     }
-    let previous = app.results_offset.checked_sub(PAGE_SIZE).map(Ui::Results);
-    let next = matching
-        .next()
-        .map(|_| Ui::Results(app.results_offset + PAGE_SIZE));
-    if previous.is_some() || next.is_some() {
-        items =
-            items.push(row![action("Précédents", previous), action("Suivants", next)].spacing(8));
-    }
-    items.into()
 }
 
 fn server_row<'a>(app: &App, index: usize, server: &'a Server, colors: Palette) -> Content<'a> {
+    let t = app.language.text();
     let status = app.status(app.scope);
-    let current = if status.active() {
-        status.location()
-    } else {
-        app.selection.as_ref()
-    };
-    let selected = current.is_some_and(|place| place.domain == server.location.domain);
+    let selected = status
+        .location()
+        .is_some_and(|place| place.domain == server.location.domain);
     let mut load = column![
         text(format!("{} %", server.load_rate))
             .size(14)
@@ -168,7 +201,7 @@ fn server_row<'a>(app: &App, index: usize, server: &'a Server, colors: Palette) 
     };
     button(
         row![
-            location(Some(&server.location), "Serveur", colors),
+            location(Some(&server.location), t.server, colors, app.language),
             load,
             marker
         ]
@@ -183,22 +216,17 @@ fn server_row<'a>(app: &App, index: usize, server: &'a Server, colors: Palette) 
 }
 
 pub fn account(app: &App, colors: Palette) -> Content<'_> {
+    let t = app.language.text();
     let (state, storage) = match &app.profile {
-        None => ("Vérification…", "Lecture des paramètres locaux."),
-        Some(Profile::Missing { .. }) => (
-            "Aucun compte",
-            "Ajoutez un compte pour accéder aux serveurs.",
-        ),
-        Some(Profile::Unavailable) => (
-            "Profil indisponible",
-            "Vérifiez les droits d’accès au profil.",
-        ),
+        None => (t.checking, t.reading),
+        Some(Profile::Missing { .. }) => (t.no_account, t.add_hint),
+        Some(Profile::Unavailable) => (t.profile_unavailable, t.permissions),
         Some(Profile::Configured { storage, .. }) => (
-            "Compte configuré",
+            t.configured,
             match (app.scope, storage) {
-                (Scope::System, _) => "Fichier système réservé à root",
-                (Scope::Personal, Storage::Keyring) => "Trousseau de la session Linux",
-                (Scope::Personal, Storage::File) => "Fichier personnel en clair",
+                (Scope::System, _) => t.root_file,
+                (Scope::Personal, Storage::Keyring) => t.keyring,
+                (Scope::Personal, Storage::File) => t.plain_file,
             },
         ),
     };
@@ -209,22 +237,18 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
     .spacing(12)
     .align_y(Center);
     let mut body = column![
-        title("Compte"),
+        title(t.account),
         profiles(app, colors),
         card(summary, colors)
     ]
     .spacing(13);
     if app.can_edit_login() {
         let prompt = match app.scope {
-            Scope::System => {
-                "L’administrateur doit autoriser l’enregistrement en clair dans le fichier réservé à root. Ce compte est partagé par le service."
-            }
-            Scope::Personal => {
-                "Le numéro sera enregistré dans le trousseau Linux de votre session."
-            }
+            Scope::System => t.root_warning,
+            Scope::Personal => t.keyring_hint,
         };
         let save = (!app.number.is_empty()).then_some(Ui::Save);
-        let input = text_input("16 chiffres", &app.number)
+        let input = text_input(t.digits, &app.number)
             .secure(true)
             .size(16)
             .padding(12)
@@ -232,56 +256,74 @@ pub fn account(app: &App, colors: Palette) -> Content<'_> {
             .on_submit_maybe(save.clone())
             .style(move |_, status| colors.field(status));
         let button = if matches!(app.profile, Some(Profile::Configured { .. })) {
-            "Remplacer le compte"
+            t.replace
         } else {
-            "Enregistrer"
+            t.save
         };
         body = body
-            .push(label("Numéro de compte"))
+            .push(label(t.number))
             .push(input)
             .push(text(prompt).size(13).color(colors.muted))
             .push(action(button, save));
         if app.scope == Scope::Personal && matches!(app.profile, Some(Profile::Configured { .. })) {
             if app.confirm_forget {
-                body = body.push(label("Oublier ce compte personnel ?")).push(
+                body = body.push(label(t.forget_prompt)).push(
                     row![
-                        action("Annuler", Some(Ui::ConfirmForget(false))),
-                        action("Oublier", Some(Ui::Forget))
+                        action(t.cancel, Some(Ui::ConfirmForget(false))),
+                        action(t.forget, Some(Ui::Forget))
                     ]
                     .spacing(8),
                 );
             } else {
-                body = body.push(button_forget(colors));
+                body = body.push(button_forget(colors, t));
             }
         }
     } else if matches!(app.pending, Some(Pending::Save | Pending::Forget)) {
-        body = body.push(notice("Mise à jour du profil…", colors.muted));
+        body = body.push(notice(t.updating, colors.muted));
     } else if app.status(app.scope).active() {
-        body = body.push(notice(
-            "Déconnectez cette session pour modifier le compte.",
-            colors.muted,
-        ));
+        body = body.push(notice(t.disconnect_hint, colors.muted));
     } else if app.scope == Scope::System && matches!(app.profile, Some(Profile::Unavailable)) {
-        body = body.push(notice(
-            "Vérifiez le groupe dexgram-vpn et dexgram-vpn-desktop.socket.",
-            colors.warning,
-        ));
+        body = body.push(notice(t.group_hint, colors.warning));
     }
     body.into()
 }
 
-fn button_forget(colors: Palette) -> Content<'static> {
-    button(
-        text("Oublier le compte personnel")
-            .size(14)
-            .color(colors.warning),
-    )
-    .on_press(Ui::ConfirmForget(true))
-    .style(move |_, status| colors.flat(status))
+fn button_forget(colors: Palette, t: &crate::language::Text) -> Content<'static> {
+    button(text(t.forget_personal).size(14).color(colors.warning))
+        .on_press(Ui::ConfirmForget(true))
+        .style(move |_, status| colors.flat(status))
+        .into()
+}
+
+pub(super) fn protocols(
+    app: &App,
+    colors: Palette,
+    select: fn(Protocol) -> Ui,
+) -> Content<'static> {
+    let preference = if app.page == Page::Connection {
+        app.current_preference()
+    } else {
+        app.protocol.or_else(|| app.profile.as_ref()?.protocol())
+    };
+    let protocol = |value: Protocol| {
+        choice(
+            value.label(),
+            preference == Some(value),
+            app.pending.is_none().then_some(select(value)),
+            colors,
+        )
+    };
+    row![
+        protocol(Protocol::Auto),
+        protocol(Protocol::Http2),
+        protocol(Protocol::Http3)
+    ]
+    .spacing(6)
     .into()
 }
 
 pub fn settings(app: &App, colors: Palette) -> Content<'static> {
+    let t = app.language.text();
     let theme = |name, value| {
         choice(
             name,
@@ -291,46 +333,47 @@ pub fn settings(app: &App, colors: Palette) -> Content<'static> {
         )
     };
     let themes = row![
-        theme("Système", Appearance::System),
-        theme("Clair", Appearance::Light),
-        theme("Sombre", Appearance::Dark)
-    ]
-    .spacing(6);
-    let preference = app.protocol.or_else(|| app.profile.as_ref()?.protocol());
-    let protocol = |value: Protocol| {
-        choice(
-            value.label(),
-            preference == Some(value),
-            app.pending.is_none().then_some(Ui::Protocol(value)),
-            colors,
-        )
-    };
-    let protocols = row![
-        protocol(Protocol::Auto),
-        protocol(Protocol::Http2),
-        protocol(Protocol::Http3)
+        theme(t.system, Appearance::System),
+        theme(t.light, Appearance::Light),
+        theme(t.dark, Appearance::Dark)
     ]
     .spacing(6);
     let hint = match app.scope {
-        Scope::System => {
-            "Le service enregistre le choix à la prochaine connexion. Accès via le groupe dexgram-vpn et dexgram-vpn-desktop.socket."
-        }
-        Scope::Personal => {
-            "SOCKS5 protège uniquement les applications configurées. Le choix du protocole vaut pour cette fenêtre."
-        }
+        Scope::System => t.system_hint,
+        Scope::Personal => t.personal_hint,
+    };
+    use crate::language::Language;
+    let language = |name, value| {
+        choice(
+            name,
+            app.language == value,
+            Some(Ui::Language(value)),
+            colors,
+        )
     };
     let options = column![
-        label("Profil"),
+        label(t.language),
+        row![
+            language("English", Language::English),
+            language("Français", Language::French)
+        ]
+        .spacing(6),
+        row![
+            language("Español", Language::Spanish),
+            language("Deutsch", Language::German)
+        ]
+        .spacing(6),
+        label(t.profile),
         profiles(app, colors),
-        label("Apparence"),
+        label(t.appearance),
         themes,
-        label("Protocole à la prochaine connexion"),
-        protocols,
+        label(t.next_protocol),
+        protocols(app, colors, Ui::Protocol),
         text(hint).size(13).color(colors.muted)
     ]
     .spacing(8);
     column![
-        title("Réglages"),
+        title(t.settings),
         card(options, colors),
         protection(app, colors)
     ]
@@ -339,21 +382,22 @@ pub fn settings(app: &App, colors: Palette) -> Content<'static> {
 }
 
 fn protection(app: &App, colors: Palette) -> Content<'static> {
+    let t = app.language.text();
     let firewall = match app.rules {
-        Rules::Absent => "Aucune règle",
-        Rules::Unavailable => "Inconnu",
+        Rules::Absent => t.no_rules,
+        Rules::Unavailable => t.unknown,
         Rules::Installed { policy, .. } => match policy {
-            Policy::Blocked => "Trafic bloqué",
-            Policy::Bootstrap => "Démarrage",
-            Policy::Api => "Accès API",
-            Policy::Connecting => "Connexion",
-            Policy::Connected => "Règles du tunnel",
+            Policy::Blocked => t.blocked,
+            Policy::Bootstrap => t.bootstrap,
+            Policy::Api => t.api,
+            Policy::Connecting => t.connection,
+            Policy::Connected => t.tunnel_rules,
         },
     };
     let lockdown = match &app.lockdown {
-        Err(_) => "Inconnu",
-        Ok(mode) if mode.enabled => "Activé",
-        Ok(_) => "Désactivé",
+        Err(_) => t.unknown,
+        Ok(mode) if mode.enabled => t.enabled,
+        Ok(_) => t.disabled,
     };
     let item = |name, value| {
         row![
@@ -364,15 +408,15 @@ fn protection(app: &App, colors: Palette) -> Content<'static> {
         .align_y(Center)
     };
     let mut fields = column![
-        item("Pare-feu système", firewall),
+        item(t.system_firewall, firewall),
         divider(colors),
-        item("Verrouillage", lockdown)
+        item(t.lockdown, lockdown)
     ]
     .spacing(9);
     if let Rules::Installed { exclusions, .. } = app.rules {
         fields = fields.push(divider(colors)).push(item(
-            "Exclusions",
-            if exclusions { "Actives" } else { "Aucune" },
+            t.exclusions,
+            if exclusions { t.active } else { t.none },
         ));
     }
     card(fields, colors)

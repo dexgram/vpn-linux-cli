@@ -50,6 +50,7 @@ workspace.buildRustPackage {
     install -Dm644 systemd/dexgram-vpn-desktop.socket "$out/lib/systemd/system/dexgram-vpn-desktop.socket"
     install -Dm644 crates/dexgram-gui/assets/com.dexgram.VPN.desktop "$out/share/applications/com.dexgram.VPN.desktop"
     install -Dm644 crates/dexgram-gui/assets/logo.svg "$out/share/icons/hicolor/scalable/apps/com.dexgram.VPN.svg"
+    install -m644 crates/dexgram-gui/assets/{Unicode,flag-icons}-LICENSE "$out/share/licenses/dexgram-vpn/"
     wrapProgram "$out/bin/dexgram-vpn-gui" \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath workspace.desktopLibraries}
   '';

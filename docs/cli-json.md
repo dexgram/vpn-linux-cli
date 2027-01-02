@@ -1,7 +1,7 @@
 # DexGram CLI JSON contract
 
 Run `dexgram-vpn json` for a short text guide with examples. All three CLIs
-support `--json` on `list`, its alias `servers` and `status`. Place the flag
+support `--json` on `list`, its alias `servers` and `status`, plus `exit-ip` for an explicit network check. Place the flag
 after the command. Without it, the CLI prints the usual table or status
 message. Linux also exposes profile metadata, installed firewall rules
 and the effective lockdown preference.
@@ -22,6 +22,7 @@ valid JSON.
 | `list --json --json-version 2` | 1 | A public error code for a failed lookup |
 | Linux `profile --json` | 0 / 1 | Configured or missing / unavailable |
 | Linux `firewall status --json`, `lockdown-mode get --json` | 0 / 1 | Current snapshot / unavailable |
+| `exit-ip --json` | 0 / 1 | Observed exit address / unavailable |
 | Any command | 2 | Empty on argument parsing errors, including an unsupported flag |
 
 An output failure can leave a partial document. Discard incomplete or
@@ -206,6 +207,31 @@ omits this field.
 
 An unavailable status gives no evidence that the tunnel has stopped.
 Keep that state visible and let the user decide whether to restart the VPN.
+
+## Exit IP
+
+```sh
+dexgram-vpn exit-ip --system --json  # Linux system VPN
+dexgram-vpn exit-ip --json           # Native CLI or Linux caller’s tunnel
+```
+
+This separate command requires a confirmed TUN. It sends an anonymous
+HTTPS request to `https://checkip.dexgram.app/` with redirects and proxies
+disabled. The address is the one observed for this request. A single
+response cannot establish the exit country or prove all traffic uses the VPN.
+Linux binds to dexgram0. Windows and macOS bind to the native tunnel IPv4
+source. macOS additionally binds to the confirmed utun interface.
+
+Success returns JSON v1 with the gateway domain and an IPv4 or IPv6 literal.
+
+```json
+{"version":1,"domain":"fr.test","ip":"192.0.2.1"}
+```
+
+A missing tunnel, SOCKS5 session, failed request, invalid address or changed
+gateway returns `{"version":1,"state":"unavailable"}` and exit code 1.
+Discard the address when the tunnel changes. Neither version of `status`
+performs this check or includes the address.
 
 ## Linux profile metadata
 

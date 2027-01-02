@@ -13,13 +13,13 @@ path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dexgram-core.workspace = true
-iced = { version = "0.14", default-features = false, features = ["crisp", "linux-theme-detection", "svg", "tiny-skia", "tokio", "wayland", "x11"] }
+iced = { version = "0.14", default-features = false, features = ["crisp", "linux-theme-detection", "svg", "tiny-skia", "tokio", "wayland", "wgpu", "x11"] }
 ksni = { version = "0.3.9", features = ["ayatana"] }
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
-rustix = { version = "0.38.37", features = ["process"] }
+rustix = { version = "0.38.37", features = ["process", "net"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "macros", "process", "sync", "time"] }
 zeroize.workspace = true
 
 [lints]

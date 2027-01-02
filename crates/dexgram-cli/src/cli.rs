@@ -12,6 +12,7 @@ Use --json after a read command.
 
   dexgram-vpn status --json
   dexgram-vpn status --system --json --json-version 2
+  dexgram-vpn exit-ip --system --json
   dexgram-vpn profile --personal --json
   dexgram-vpn profile --system --json
   dexgram-vpn list --json
@@ -92,6 +93,14 @@ pub enum Action {
         system: bool,
         #[command(flatten)]
         format: Format,
+    },
+    /// Check the public IP through the connected system tunnel.
+    ExitIp {
+        /// Use the system service through the desktop socket.
+        #[arg(long, conflicts_with = "account_stdin")]
+        system: bool,
+        #[arg(long, conflicts_with = "account_stdin")]
+        json: bool,
     },
     /// List servers by increasing load without registering a VPN device.
     #[command(visible_alias = "servers")]

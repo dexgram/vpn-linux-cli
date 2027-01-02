@@ -133,9 +133,10 @@ fn warn(message: &str) {
 }
 
 const JSON_HELP: &str = "\
-Use --json after status, list or its alias servers.
+Use --json after status, exit-ip, list or its alias servers.
 
   dexgram-vpn status --json
+  dexgram-vpn exit-ip --json
   dexgram-vpn list --json
   dexgram-vpn list FR --json
   dexgram-vpn servers --city Paris --account-stdin --json
@@ -163,6 +164,11 @@ pub enum Action {
     Logout,
     /// Show the current connection status.
     Status(Status),
+    /// Check the public IP through the connected system tunnel.
+    ExitIp {
+        #[arg(long, conflicts_with = "account_stdin")]
+        json: bool,
+    },
     /// List servers by increasing load without registering a VPN device.
     #[command(visible_alias = "servers")]
     List(List),
@@ -206,6 +212,7 @@ impl Action {
                 );
                 account::logout(host)
             }
+            Self::ExitIp { json } => crate::exit_ip::run(json, || host.foreground_status()),
             Self::Status(args) => args.run(host),
             Self::List(args) => args.run(host, account_stdin),
             Self::Check(args) => args.run(host, account_stdin),

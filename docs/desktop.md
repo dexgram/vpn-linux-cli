@@ -7,8 +7,8 @@ existing connection, switch between the two profiles and keep using
 
 | Profile | What it covers | Who owns the connection |
 |---|---|---|
-| **VPN système** | Machine-wide TUN routes and DNS | `dexgram-vpn.service` under systemd |
-| **Proxy personnel** | Applications configured for the local SOCKS5 proxy | A foreground CLI managed by the user's systemd instance |
+| **System VPN** | Machine-wide TUN routes and DNS | `dexgram-vpn.service` under systemd |
+| **Personal proxy** | Applications configured for the local SOCKS5 proxy | A foreground CLI managed by the user's systemd instance |
 
 ## Run from the workspace
 
@@ -27,7 +27,7 @@ The ordinary Cargo build and CLI package do not require Iced.
 New personal connections use `systemd-run --user` with systemd 254 or later.
 Personal login through the GUI uses `secret-tool` and an unlocked Secret
 Service keyring. It also recognizes an existing personal file profile.
-Use **Compte** to save a number or forget a personal login. The GUI sends
+Use **Account** to save a number or forget a personal login. The GUI sends
 the number through a pipe and clears the entry. It does not keep a copy
 in its settings.
 
@@ -107,7 +107,7 @@ dexgram-vpn lockdown-mode get --json
 ```
 
 If the account is missing, use `sudo dexgram-vpn login --system` or
-**Compte → VPN système**. Saving a system account in the GUI requires
+**Account → System VPN**. Saving a system account in the GUI requires
 `pkexec`, an installed CLI and a graphical Polkit agent. Only that explicit
 login requests administrator authorization. The service stores the number
 in plain text under `/etc/dexgram-vpn/config.toml` (root only, mode 0600).
@@ -131,34 +131,61 @@ VPN service and the [firewall](firewall.md) in place.
 
 ## Window and panel
 
-- **Connexion** shows the selected scope. The GUI checks both scopes when
+- **Connection** shows the selected scope. The GUI checks both scopes when
   it opens. The system service takes priority over an idle personal proxy.
   An existing personal session is shown if the system session is inactive.
   Switching profiles in the GUI never starts a connection.
-- **Serveurs** loads the catalog on demand. Search by city, two-letter
-  country code or domain. Selecting a server while disconnected prepares
-  the next connection. Selecting one during a connection requests a
-  switch. The current server comes from the next confirmed status.
-- **Réglages** selects the profile, light, dark or desktop appearance and
-  the preferred protocol for a subsequent connection. Preferences in the
-  window last for this run. An explicit system protocol is saved by the
-  service on connection. The actual transport appears only after
-  confirmation. Firewall rules can remain after a deliberate disconnect.
+- The **Exit IP** below Connected comes from a separate anonymous request
+  to `https://checkip.dexgram.app/` through a confirmed system tunnel.
+  Click the address to refresh it. The endpoint sees the VPN exit address.
+  An unavailable result leaves the connection state unchanged.
+- Click **Protocol** on the Connection page to choose Auto, HTTP/2 or HTTP/3.
+  A change reconnects an active VPN. The system service saves the choice
+  and retains its destination filters, which can select a different gateway.
+  A personal proxy stops before restarting on the same server. Only a
+  confirmed transport appears as active, including in Auto mode.
+- **Servers** groups the catalog by country. Click the country to connect
+  to the least loaded eligible server, or use **+** to choose an exact
+  server. Both actions start a connection or switch an active one.
+  Search by localized country, code, original or translated city, or domain.
+  Flags are bundled locally. Unknown names retain the catalog spelling.
+- **Settings** selects English (default), French, Spanish or German for the
+  window and tray, profile, appearance and protocol for the next connection.
+  Window preferences last for this run. Firewall rules can remain after a
+  deliberate disconnect.
+- Launching the application again on the same display requests that the
+  existing window reopen or gain focus. The compositor controls focus.
 - With a StatusNotifierItem host, the panel icon shows the selected scope
   and status in its menu. A green dot means the CLI confirmed a connection
   for that scope. A personal proxy still covers only configured applications.
-  Use the **Réduire dans le panneau** button or close the window
-  to leave DexGram in the panel. Activate the icon or use **Ouvrir
-  DexGram VPN** to reopen the window. **Quitter l’interface** exits the
+  Use the **Hide in tray** button or close the window
+  to leave DexGram in the panel. Activate the icon or use **Open
+  DexGram VPN** to reopen the window. **Quit interface** exits the
   GUI and leaves the VPN running.
 - The desktop controls icon placement. GNOME may require
   [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/).
-  Without a compatible panel, **Réduire la fenêtre** asks the window
+  Without a compatible panel, **Minimize window** asks the window
   manager to minimize. Use the task switcher to return. Closing the window
   then exits the GUI.
   If the panel disappears while DexGram is hidden, the window reopens.
 
 An unknown state indicates an unreadable or inaccessible status. Check
 `systemctl status dexgram-vpn-desktop.socket`, group membership and the
-[JSON responses](cli-json.md). The GUI never runs a traffic test or
-releases firewall rules as part of a status refresh.
+[JSON responses](cli-json.md). The CLI status command never sends
+a network probe. The GUI requests the exit address separately when the
+system connection becomes visible. It never releases firewall rules.
+
+### Compare rendering on Linux
+
+Iced tries WGPU first and falls back to Tiny-Skia. To compare scrolling
+at the same window size, quit the interface between runs. This leaves the
+VPN running. A forced backend can fail if it is unavailable.
+
+```sh
+ICED_BACKEND=wgpu dexgram-vpn-gui
+ICED_BACKEND=tiny-skia dexgram-vpn-gui
+```
+
+The desktop includes flag-icons 7.3.2 and Unicode CLDR country labels.
+See the [flag license](../crates/dexgram-gui/assets/flag-icons-LICENSE)
+and [Unicode license](../crates/dexgram-gui/assets/Unicode-LICENSE).

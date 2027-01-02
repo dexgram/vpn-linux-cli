@@ -268,18 +268,27 @@ dexgram-vpn-gui (desktop user)
 | Module | Responsibility |
 |---|---|
 | [app](../crates/dexgram-gui/src/app.rs) | Iced messages, selected scope, page, pending operation and refresh scheduling |
-| [view](../crates/dexgram-gui/src/view.rs) | French controls, light and dark palettes, data and warning presentation |
+| [view](../crates/dexgram-gui/src/view.rs) | Localized controls, light and dark palettes, data and warning presentation |
 | [model](../crates/dexgram-gui/src/model.rs) | Check CLI versions, document shape, typed states and catalog rows |
 | [cli](../crates/dexgram-gui/src/cli.rs) | Resolve executables, pass separate arguments and private stdin, bound child output and wait for exit |
 | [tray](../crates/dexgram-gui/src/tray.rs) | Session-bus menu, window lifetime and fallback when a panel disappears |
+| [directory](../crates/dexgram-gui/src/directory.rs) | Country groups, localized sorting and filtered indices into the CLI catalog |
+| [language](../crates/dexgram-gui/src/language.rs) | Typed strings and display names for the window and tray |
+| [instance](../crates/dexgram-gui/src/instance.rs) | Same-UID activation on a per-display Linux abstract socket |
 
-Iced runs one status poll at a time. Two asynchronous CLI processes read
-the personal and system scopes. The desktop checks the exit code and the
+Iced runs one status poll per scope at a time. The scopes refresh independently.
+The desktop checks the exit code and the
 requested JSON version. An action initiates a refresh. Its completion alone
 cannot establish that the engine connected, stopped or changed gateways.
 The desktop discards replies from a previous login or superseded action.
 It requests the server catalog on demand and never uses `check` as a
 status probe.
+
+An independent `exit-ip` command checks the confirmed TUN before and
+after its anonymous HTTPS request. The desktop socket carries only the
+existing status requests for this check. A new gateway or connection
+transition invalidates an outstanding result. An IP address is never
+evidence that a tunnel is up.
 
 The personal SOCKS5 client runs under `systemd-run --user`. Its standard
 streams point to null devices, so closing the window cannot break a CLI

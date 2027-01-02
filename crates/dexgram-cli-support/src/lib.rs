@@ -1,5 +1,6 @@
 //! Shared command-line I/O. Each platform owns its command set and profiles.
 
+pub mod exit_ip;
 #[cfg(feature = "foreground")]
 pub mod foreground;
 pub mod http;

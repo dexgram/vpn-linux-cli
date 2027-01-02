@@ -4,6 +4,12 @@ mod app;
 #[cfg(target_os = "linux")]
 mod cli;
 #[cfg(target_os = "linux")]
+mod directory;
+#[cfg(target_os = "linux")]
+mod instance;
+#[cfg(target_os = "linux")]
+mod language;
+#[cfg(target_os = "linux")]
 mod model;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -24,9 +30,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             maximum: Some(0),
         },
     )?;
+    let Some(listener) = instance::acquire()? else {
+        return Ok(());
+    };
     let icons = tray::Icons::load()?;
     iced::daemon(
-        move || app::App::new(icons.clone()),
+        move || {
+            let (app, startup) = app::App::new(icons.clone());
+            (
+                app,
+                iced::Task::batch([startup, instance::activations(listener.clone())]),
+            )
+        },
         app::App::update,
         view::window,
     )

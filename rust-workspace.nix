@@ -16,6 +16,8 @@ assert lib.assertMsg
   # Iced loads these at runtime in both the development shell and the package.
   desktopLibraries = [
     pkgs.wayland
+    pkgs.vulkan-loader
+    pkgs.libglvnd
     pkgs.libxkbcommon
     (pkgs.libx11 or pkgs.xorg.libX11)
     (pkgs.libxcursor or pkgs.xorg.libXcursor)

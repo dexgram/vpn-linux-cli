@@ -131,12 +131,13 @@ if [[ $gui == yes ]]; then
     sed -i "1s/([^)]*)/($version)/" "$work/debian/changelog"
     # Iced loads the display backend dynamically, outside dpkg-shlibdeps.
     sed -i \
-        -e '/^Depends:/s/, systemd$/, systemd (>= 254), libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0/' \
+        -e '/^Depends:/s/, systemd$/, systemd (>= 254), libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libvulkan1, libegl1/' \
         -e '/^Recommends:/s/$/, dbus-user-session, libpam-systemd, pkexec, fonts-dejavu-core/' \
         -e '/^Suggests:/s/, libpam-systemd$//' \
         -e '/^Description:/s/command-line/desktop and command-line/' "$work/debian/control"
     install -Dm755 target/release/dexgram-vpn-gui "$root/usr/bin/dexgram-vpn-gui"
     assets=crates/dexgram-gui/assets
+    install -m644 "$assets"/{Unicode,flag-icons}-LICENSE "$doc/"
     install -Dm644 "$assets/com.dexgram.VPN.desktop" "$root/usr/share/applications/com.dexgram.VPN.desktop"
     install -Dm644 "$assets/logo.svg" "$root/usr/share/icons/hicolor/scalable/apps/com.dexgram.VPN.svg"
     install -Dm644 systemd/dexgram-vpn-desktop.socket "$root/usr/lib/systemd/system/dexgram-vpn-desktop.socket"

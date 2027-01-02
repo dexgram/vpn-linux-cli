@@ -222,6 +222,9 @@ standalone CLI installation available on every platform.
 - [ ] Check tray placement and window focus on GNOME and KDE Plasma.
       Verify fallback on a desktop without a notification area.
 
+- [ ] Validate `exit-ip --json` over Wintun and utun on native machines.
+      Check recovery, service ownership and rejection of a SOCKS5 session.
+
 ### NixOS and Hyprland
 
 - [x] Build and open `dexgram-vpn-gui` on NixOS under Hyprland.
@@ -233,7 +236,15 @@ standalone CLI installation available on every platform.
       [desktop access checks](README.md#check-desktop-access) without sudo.
       Confirm that the session includes `dexgram-vpn` and that both
       `status --system` and `profile --system` return successfully.
-- [ ] Select **Réglages → Profil → VPN système**. Compare the GUI with
+- [x] Run Iced with WGPU and Tiny-Skia under Xvfb. Start the GUI twice
+      and verify one window remains. Use a simulated CLI to check country
+      selection, translated server groups, exit IP and a protocol change.
+- [ ] Compare touchpad scrolling at the same tiled size under Hyprland
+      with [both renderers](docs/desktop.md#compare-rendering-on-linux).
+      Relaunch while hidden and check window focus and the panel icon.
+- [ ] Check `exit-ip --system --json` over a live TUN. Compare the GUI
+      after switching countries and forcing HTTP/2, then restore Auto.
+- [ ] Select **Settings → Profile → System VPN**. Compare the GUI with
       the CLI for the current connection. If a tunnel is already running,
       reopen the GUI from the panel and verify it still shows the same
       server and confirmed protocol without starting a second tunnel.

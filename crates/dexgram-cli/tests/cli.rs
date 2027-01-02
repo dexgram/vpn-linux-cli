@@ -52,6 +52,7 @@ fn binary_name_and_commands() {
         "logout",
         "profile",
         "status",
+        "exit-ip",
         "list",
         "check",
         "connect",

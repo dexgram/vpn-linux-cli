@@ -56,6 +56,16 @@ pub enum Request {
     Disconnect {},
 }
 
+// Only status crosses the privileged boundary. HTTPS stays in the calling CLI.
+pub fn system_status() -> Result<dexgram_cli_support::status::Status> {
+    let (bytes, success) = Request::Status {
+        version: Some(Version::V1),
+    }
+    .exchange()?;
+    ensure!(success, "System VPN status unavailable.");
+    dexgram_cli_support::status::Status::decode(std::str::from_utf8(&bytes)?)
+}
+
 impl Request {
     pub fn run(self) -> Result<()> {
         if geteuid().is_root() {

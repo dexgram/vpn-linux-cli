@@ -263,7 +263,11 @@ If you override `services.dexgram-vpn.package`, build that package with
 After `sudo nixos-rebuild switch`, **sign out of the graphical session
 and sign back in** to pick up the new group. Open **DexGram VPN** from the
 application menu or run `dexgram-vpn-gui` as your regular user. Select
-**Réglages → Profil → VPN système** to see the machine-wide connection.
+**Settings → Profile → System VPN** to see the machine-wide connection.
+
+Choose English, French, Spanish or German in Settings. On the Connection
+page, click the protocol to change it and reconnect. A connected system
+tunnel displays its exit IP using [a separate HTTPS check](docs/cli-json.md#exit-ip).
 
 DexGram requests a resizable 420 × 620 window. If it fills the workspace
 on Hyprland, you can use floating mode for the app ID `com.dexgram.VPN`.
@@ -511,7 +515,9 @@ profile and service state. Check the error and `sudo dexgram-vpn status`.
 
 ## Read JSON from the CLI
 
-Run `dexgram-vpn json` for examples. The default `status` and `list`
+Run `dexgram-vpn json` for examples. To check a connected system tunnel
+on Linux, run `dexgram-vpn exit-ip --system --json`. On Windows and macOS,
+use `dexgram-vpn exit-ip --json`. The default `status` and `list`
 documents remain at version 1. Request version 2 for a confirmed transport
 or a stable error code when a server lookup fails.
 

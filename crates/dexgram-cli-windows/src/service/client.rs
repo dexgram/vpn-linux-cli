@@ -74,6 +74,7 @@ fn disconnect() -> Result<()> {
 
 fn native(action: Action, account_stdin: bool) -> Result<()> {
     match action {
+        Action::ExitIp { json } => dexgram_cli_support::exit_ip::run(json, status),
         Action::Status(args) => args.write(status()),
         Action::Disconnect => disconnect(),
         Action::Connect(args) if args.prefers_service() => {

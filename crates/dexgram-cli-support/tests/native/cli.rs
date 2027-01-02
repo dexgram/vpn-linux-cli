@@ -94,6 +94,7 @@ fn help_matches_the_linux_command_order_and_explains_the_native_workflow() {
             "login",
             "logout",
             "status",
+            "exit-ip",
             "list",
             "check",
             "connect",
@@ -282,4 +283,15 @@ fn tun_is_the_default_and_requires_the_bundled_engine_before_login() {
     assert!(error.contains("--tun"), "{error}");
     assert!(!error.contains("Hidden input"));
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn exit_ip_without_a_tunnel_returns_an_unavailable_document() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = run(home.path(), &["exit-ip", "--json"], &[]);
+    assert_eq!(reply.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&reply.stdout).unwrap(),
+        serde_json::json!({"version":1,"state":"unavailable"})
+    );
 }

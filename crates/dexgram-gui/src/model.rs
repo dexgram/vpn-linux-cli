@@ -20,10 +20,10 @@ impl Scope {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, t: &crate::language::Text) -> &'static str {
         match self {
-            Self::System => "VPN système",
-            Self::Personal => "Proxy personnel",
+            Self::System => t.system_vpn,
+            Self::Personal => t.personal_proxy,
         }
     }
 }
@@ -138,15 +138,15 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, t: &crate::language::Text) -> &'static str {
         match self {
-            Self::Connected { .. } => "Connecté",
-            Self::Connecting { .. } => "Connexion…",
-            Self::Verifying { .. } => "Vérification du trafic…",
-            Self::Recovering { .. } => "Reconnexion…",
-            Self::Stopping => "Déconnexion…",
-            Self::Disconnected => "Déconnecté",
-            Self::Unavailable => "État inconnu",
+            Self::Connected { .. } => t.connected,
+            Self::Connecting { .. } => t.connecting,
+            Self::Verifying { .. } => t.verifying,
+            Self::Recovering { .. } => t.recovering,
+            Self::Stopping => t.disconnecting,
+            Self::Disconnected => t.disconnected,
+            Self::Unavailable => t.unknown_status,
         }
     }
 
@@ -318,6 +318,10 @@ pub enum Failure {
     Authorization,
     #[serde(skip)]
     NotInstalled,
+    #[serde(skip)]
+    Launch(std::io::ErrorKind),
+    #[serde(skip)]
+    Cleanup,
     #[serde(skip)]
     InvalidNumber,
 }

@@ -1,4 +1,5 @@
 mod connection;
+mod flags;
 mod icons;
 mod pages;
 mod style;
@@ -27,7 +28,7 @@ pub fn window(app: &App, _: iced::window::Id) -> Element<'_, Message> {
         .max_width(500)
         .padding([11, 17]);
     if let Some(error) = app.failure {
-        content = content.push(problem(error, colors));
+        content = content.push(problem(error, colors, app.language.text()));
     }
     let rail = scrollable::Scrollbar::new()
         .width(5)
@@ -43,8 +44,7 @@ pub fn window(app: &App, _: iced::window::Id) -> Element<'_, Message> {
         })
         .height(Fill);
     // Drop the previous page's scroll position and text-input state.
-    let page =
-        iced::widget::keyed_column([((app.page, app.results_offset), scroll.into())]).height(Fill);
+    let page = iced::widget::keyed_column([(app.page, scroll.into())]).height(Fill);
     let frame: Content<'_> = container(column![
         header(app, colors),
         divider(colors),
@@ -62,6 +62,7 @@ pub fn window(app: &App, _: iced::window::Id) -> Element<'_, Message> {
 }
 
 fn header(app: &App, colors: Palette) -> Content<'static> {
+    let t = app.language.text();
     let (page, color) = if app.page == Page::Settings {
         (Page::Connection, colors.accent)
     } else {
@@ -76,9 +77,9 @@ fn header(app: &App, colors: Palette) -> Content<'static> {
         .on_press(Ui::Minimize)
         .style(move |_, status| colors.flat(status));
     let hint = if app.panel.available() {
-        "Réduire dans le panneau"
+        t.hide
     } else {
-        "Réduire la fenêtre"
+        t.minimize
     };
     let brand = row![
         icons::logo(),
@@ -98,6 +99,7 @@ fn header(app: &App, colors: Palette) -> Content<'static> {
 }
 
 fn tabs(app: &App, colors: Palette) -> Content<'static> {
+    let t = app.language.text();
     let tab = |page, name: &'static str, icon: Icon| {
         let color = if app.page == page {
             colors.accent
@@ -116,9 +118,9 @@ fn tabs(app: &App, colors: Palette) -> Content<'static> {
             .style(move |_, status| colors.flat(status))
     };
     container(row![
-        tab(Page::Connection, "Connexion", Icon::Shield),
-        tab(Page::Servers, "Serveurs", Icon::Servers),
-        tab(Page::Account, "Compte", Icon::User)
+        tab(Page::Connection, t.connection, Icon::Shield),
+        tab(Page::Servers, t.servers, Icon::Servers),
+        tab(Page::Account, t.account, Icon::User)
     ])
     .padding([4, 8])
     .style(move |_| container::background(colors.bar))
@@ -152,19 +154,20 @@ fn notice<'a>(label: &'a str, color: Color) -> Content<'a> {
         .into()
 }
 
-fn problem(error: Failure, colors: Palette) -> Content<'static> {
+fn problem(error: Failure, colors: Palette, t: &crate::language::Text) -> Content<'static> {
     let label = match error {
-        Failure::InvalidNumber => "Le numéro de compte doit contenir 16 chiffres.",
-        Failure::NotInstalled => "Installez dexgram-vpn et vérifiez la disponibilité de systemd.",
-        Failure::AccountMissing => "Ajoutez un compte dans l’onglet Compte.",
-        Failure::AccountRejected => "Compte refusé. Vérifiez le numéro et l’abonnement.",
-        Failure::NoMatchingServers => "Aucun serveur ne correspond à la sélection.",
-        Failure::Unavailable => {
-            "Opération impossible. Vérifiez la session locale, le service, le compte et le réseau."
-        }
-        Failure::InvalidResponse => "Réponse incompatible. Vérifiez la version de dexgram-vpn.",
-        Failure::Authorization => "Autorisation refusée ou indisponible. Vérifiez l’agent Polkit.",
-        Failure::Timeout => "Délai dépassé. Vérifiez l’état avant de réessayer.",
+        Failure::InvalidNumber => t.invalid_number,
+        Failure::Launch(std::io::ErrorKind::PermissionDenied) => t.denied,
+        Failure::Launch(_) => t.launch,
+        Failure::Cleanup => t.cleanup,
+        Failure::NotInstalled => t.install,
+        Failure::AccountMissing => t.missing,
+        Failure::AccountRejected => t.rejected,
+        Failure::NoMatchingServers => t.no_match,
+        Failure::Unavailable => t.unavailable,
+        Failure::InvalidResponse => t.invalid_reply,
+        Failure::Authorization => t.authorization,
+        Failure::Timeout => t.timeout,
     };
     notice(label, colors.warning)
 }
@@ -173,6 +176,7 @@ fn location<'a>(
     place: Option<&'a Location>,
     fallback: &'static str,
     colors: Palette,
+    language: crate::language::Language,
 ) -> Content<'a> {
     let Some(place) = place else {
         return row![
@@ -184,17 +188,11 @@ fn location<'a>(
         .width(Fill)
         .into();
     };
-    let country = container(
-        text(&place.country)
-            .font(BOLD)
-            .size(16)
-            .color(colors.accent),
-    )
-    .center_x(42)
-    .center_y(32)
-    .style(move |_| container::background(colors.tint).border(border::rounded(8)));
+    let country = container(flags::flag(&place.country, colors))
+        .center_x(42)
+        .center_y(32);
     let labels = column![
-        text(place.name())
+        text(language.city(place))
             .font(BOLD)
             .size(17)
             .color(colors.ink)
