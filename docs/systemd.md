@@ -123,6 +123,11 @@ or [follow stable releases](../README.md#follow-stable-releases-on-nixos).
 It installs the [early firewall unit](../systemd/dexgram-vpn-early.service)
 and the [connection unit](../systemd/dexgram-vpn.service).
 
+The [NixOS example](../README.md#configure-the-service) includes
+`desktopUsers = [ "alice" ];` inside `services.dexgram-vpn`. Replace
+`alice` with a trusted local login to build the GUI and grant control
+of the system VPN. Omit the option for the CLI alone.
+
 For automatic TUN DNS, set `services.resolved.enable = true;` alongside
 `services.dexgram-vpn`. The module orders the VPN after the resolver when
 enabled. If you enable it with a VPN already running, restart the VPN once

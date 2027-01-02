@@ -7,6 +7,23 @@ Rules-Requires-Root: no
 
 Package: dexgram-vpn
 Architecture: amd64 arm64
+Conflicts: dexgram-vpn-cli
+Replaces: dexgram-vpn-cli
+Depends: ${shlibs:Depends}, ca-certificates, iproute2, nftables, systemd (>= 254),
+ libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1,
+ libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libvulkan1, libegl1
+Recommends: libsecret-tools, dbus-user-session, libpam-systemd, pkexec, fonts-dejavu-core
+Suggests: systemd-resolved
+Description: desktop and command-line client for DexGram VPN
+ Manage a local SOCKS5 proxy or an authorized system VPN from the desktop
+ or the command line. Includes a panel icon, a systemd service and a
+ firewall based on nftables. A DexGram VPN subscription is required.
+ ${engine:Description}
+
+Package: dexgram-vpn-cli
+Architecture: amd64 arm64
+Conflicts: dexgram-vpn
+Replaces: dexgram-vpn
 Depends: ${shlibs:Depends}, ca-certificates, iproute2, nftables, systemd
 Recommends: libsecret-tools
 Suggests: systemd-resolved, libpam-systemd

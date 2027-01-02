@@ -51,12 +51,13 @@ git archive --prefix="dexgram-vpn-$version/" "$commit" -- \
     Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md \
     default.nix nixos-module.nix rust-workspace.nix shell.nix trusttunnel.nix \
     'crates/*/Cargo.toml' 'crates/*/src/*.rs' \
-    'crates/*/tests/*.rs' 'tests/*.nix' \
-    examples/config.toml.example 'systemd/*.service' | gzip -n >"$work/$archive"
+    'crates/*/tests/*.rs' crates/dexgram-cli/tests/fixtures/ready.sh \
+    crates/dexgram-gui/assets 'tests/*.nix' examples/config.toml.example \
+    'systemd/*.service' systemd/dexgram-vpn-desktop.socket | gzip -n >"$work/$archive"
 assets=("$archive")
 
 if [[ $mode != nixos ]]; then
-    # Run the same package builder on committed sources only.
+    # Both variants use the same sources, Debian revision and bundled engine.
     src=$work/src
     mkdir "$src"
     git archive "$commit" | tar -xf - -C "$src"
@@ -71,14 +72,27 @@ if [[ $mode != nixos ]]; then
     done
     args=()
     if [[ $mode == podman ]]; then args+=(--podman); fi
-    (cd "$src" && ./scripts/build-deb "${args[@]}")
-    packages=("$src/target/dist/dexgram-vpn_$version"-*_*.deb)
-    if [[ ${#packages[@]} != 1 || ! -f ${packages[0]} ]]; then
-        echo "Expected one Debian package with the bundled client." >&2
+    (
+        cd "$src"
+        ./scripts/build-deb "${args[@]}"
+        ./scripts/build-deb "${args[@]}" --cli-only
+    )
+    dist=$src/target/dist
+    desktop=("$dist/dexgram-vpn_$version"-*_*.deb)
+    if [[ ${#desktop[@]} != 1 || ! -f ${desktop[0]} ]]; then
+        echo "Expected one desktop Debian package with the bundled client." >&2
         exit 1
     fi
-    cp "${packages[0]}" "$work/"
-    assets+=("${packages[0]##*/}")
+    filename=${desktop[0]##*/}
+    for deb in "$filename" "dexgram-vpn-cli_${filename#dexgram-vpn_}"; do
+        if [[ ! -f $dist/$deb || -L $dist/$deb ]]; then
+            echo "Missing or invalid release package: $deb" >&2
+            exit 1
+        fi
+        (cd "$dist" && sha256sum --check --strict "$deb.sha256")
+        cp "$dist/$deb" "$work/"
+        assets+=("$deb")
+    done
 fi
 
 out=$PWD/target/dist/$tag
@@ -93,10 +107,6 @@ echo "Assets for $commit in $out"
 printf '  %s\n' "${assets[@]}"
 if [[ $draft == yes ]]; then
     git show "$commit:$notes" >"$work/notes.md"
-    if [[ $mode != nixos ]]; then
-        printf '\nThe experimental Debian package %s includes TrustTunnel.\n' \
-            "${assets[1]}" >>"$work/notes.md"
-    fi
     gh release create "$tag" "${upload[@]}" --repo "$repo" --draft \
         --target "$commit" --title "DexGram VPN $tag" --notes-file "$work/notes.md"
 fi

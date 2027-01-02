@@ -11,7 +11,8 @@ trap 'rm -rf -- "$src"' EXIT
 shopt -s globstar nullglob
 cp --parents -- Cargo.toml Cargo.lock rust-toolchain.toml README.md LICENSE \
     crates/*/Cargo.toml crates/*/src/**/*.rs crates/*/tests/**/*.rs \
-    crates/dexgram-gui/assets/* \
+    crates/dexgram-cli/tests/fixtures/ready.sh \
+    crates/dexgram-gui/assets/{*.desktop,*.svg,*-LICENSE,flags/*.svg} \
     tests/deb.sh scripts/{build-deb,fetch-engine} examples/config.toml.example \
     docs/{debian,desktop}.md packaging/debian/{changelog,control,prerm,reload-systemd} \
     systemd/dexgram-vpn*.service systemd/dexgram-vpn-desktop.socket "$src/"
@@ -31,7 +32,7 @@ podman run --rm --volume "$src:/src:Z" --workdir /src \
         exec ./scripts/build-deb "$@"
     ' bash "$@"
 
-packages=("$src"/target/dist/dexgram-vpn_*.deb)
+packages=("$src"/target/dist/dexgram-vpn{,-cli}_*.deb)
 if [[ ${#packages[@]} != 1 || ! -f ${packages[0]} || -L ${packages[0]} ]]; then
     echo "Expected exactly one Debian package from Podman." >&2
     exit 1

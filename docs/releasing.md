@@ -12,11 +12,18 @@ working tree, including uncommitted changes. It writes the `.deb` and its
 a tag or a release. The amd64 build has been tested on Debian 13. The
 arm64 path still needs testing.
 
-To test the [Linux desktop](desktop.md) locally, run
-`./scripts/build-deb --with-gui` from the full workspace. The resulting
-`+gui1` package includes the GUI, CLI and disabled desktop socket. This
-option also works with `--podman`. The default release package remains
-CLI-only.
+Each invocation builds one package. Run both commands to prepare both
+variants locally. They can share the output directory.
+
+| Command | Debian package | Contents |
+|---|---|---|
+| `./scripts/build-deb` | `dexgram-vpn` | [Linux desktop](desktop.md), CLI, launcher, panel icon and disabled desktop socket |
+| `./scripts/build-deb --cli-only` | `dexgram-vpn-cli` | CLI without the GUI or its graphical dependencies |
+
+Both include TrustTunnel, `dexgram-vpn-exclude` and the VPN systemd units.
+Install [one variant at a time](debian.md#choose-a-package).
+The previous `--with-gui` option still selects the default build. Both
+variants support `--podman`.
 
 The workspace requires Rust and Cargo 1.88 or newer. The release workflow
 and Podman install Debian's `rustup` package. Both read
@@ -68,8 +75,8 @@ cargo --version
 
 The builder runs the Rust tests with `Cargo.lock`, verifies the pinned
 TrustTunnel archive and runs the engine configuration test.
-It packages both DexGram commands, TrustTunnel, licenses, systemd units, an example
-profile and installation instructions. `dpkg-shlibdeps` calculates shared
+It packages the selected binaries, TrustTunnel, licenses, systemd units,
+an example profile and installation instructions. `dpkg-shlibdeps` calculates shared
 library dependencies. The build runs `tests/deb.sh` against the extracted
 package before writing the `.deb` and its `.sha256` file to `target/dist/`.
 No root access is needed for the build.
@@ -78,10 +85,10 @@ For a native offline build, run the version checks above while online
 so rustup can install the toolchain. Cache dependencies with
 `cargo fetch --locked` and the official engine with `./scripts/fetch-engine`.
 Run `CARGO_NET_OFFLINE=true ./scripts/build-deb` to use those caches.
-If the engine archive is unavailable, `./scripts/build-deb --external-engine`
-produces a separate, lower-versioned local test package. Follow the
+If the engine archive is unavailable, add `--external-engine` to either
+command to produce a lower-versioned local test package. Follow the
 [external engine instructions](debian.md#only-for-a-package-with-external-in-its-name)
-before connecting. The release builder always uses the bundled package.
+before connecting. Both release packages always include the engine.
 
 ## Publish from a tag
 
@@ -126,17 +133,18 @@ It checks that the compiler selected by `rust-toolchain.toml` matches
 the minimum Rust version of every workspace crate. It also checks the release
 versions, formatting and Clippy before running
 `./scripts/build-release`. This runs the Rust tests, checks the official
-TrustTunnel engine, tests the package and builds the NixOS source archive.
-The workflow verifies both SHA-256 files and checks that the archive
-contains the Nix expressions, workspace manifest, lockfile, toolchain
-file and all workspace crates. Both packages keep the name `dexgram-vpn`.
+TrustTunnel engine, tests each Debian package and builds the NixOS source archive.
+The workflow verifies all three SHA-256 files and checks that the archive
+contains the Nix expressions, workspace manifest, lockfile, toolchain,
+all workspace crates, the test fixture, GUI assets and desktop socket.
 
 Only the publish job has [`contents: write`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions).
 It downloads the artifact from that build and checks that the tag still
 points to the tested commit. It uses the built-in `GITHUB_TOKEN` to
-publish four files without a manual approval step.
+publish six files without a manual approval step.
 
-- `dexgram-vpn_X.Y.Z-REVISION_amd64.deb` and its `.sha256` file
+- `dexgram-vpn_X.Y.Z-REVISION_amd64.deb` (desktop and CLI) and its `.sha256` file
+- `dexgram-vpn-cli_X.Y.Z-REVISION_amd64.deb` (CLI only) and its `.sha256` file
 - `dexgram-vpn-nixos.tar.gz` and its `.sha256` file
 
 For a transient failure, inspect the run and any partial draft before
@@ -152,8 +160,9 @@ If the code needs a fix, prepare a new version and tag.
 2. Commit the changes. The release builder exports `HEAD`, so local
    edits and ignored files stay out of the release.
 3. Run **one** of the commands below. Each one writes its assets to
-   `target/dist/vX.Y.Z/`. The full builds run the Rust tests and package
-   checks. The NixOS-only build requires Git, Bash, tar and gzip.
+   `target/dist/vX.Y.Z/`. Full builds produce both Debian packages and run
+   the Rust tests and package checks. The NixOS-only build requires Git,
+   Bash, tar and gzip.
 
 ```sh
 # On Debian 13
@@ -176,12 +185,14 @@ GitHub's automatic source archives have different names.
 
 Before publishing, verify the checksums in the output directory and test
 the [installation](debian.md) and [firewall behaviour](firewall.md)
-on a disposable system. NixOS users can build the source archive locally.
+on a disposable system. NixOS users can test the source archive with the
+GUI included as shown below. Use `{}` for a CLI-only package. For system
+installation, [list the authorized desktop users](../README.md#configure-the-service).
 
 ```sh
-cd target/dist/v0.1.4
+cd target/dist/v0.1.5
 sha256sum -c ./*.sha256
-nix-build --expr 'import (builtins.fetchTarball ("file://" + toString ./dexgram-vpn-nixos.tar.gz)) {}'
+nix-build --expr 'import (builtins.fetchTarball ("file://" + toString ./dexgram-vpn-nixos.tar.gz)) { withGui = true; }'
 ```
 
 ## Create a GitHub draft manually

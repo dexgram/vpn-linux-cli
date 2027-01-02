@@ -55,6 +55,9 @@ See the [remaining release checks](#remaining-release-checks).
 - [x] Deliver the [Linux desktop](#gui-and-cli-synchronization) with
       personal SOCKS5 and system TUN controls, a panel icon and one GUI
       instance per user and display.
+- [x] Make the desktop and CLI the default [Debian build](docs/debian.md#choose-a-package).
+      Offer `dexgram-vpn-cli` with `--cli-only`. Prepare both packages
+      and their SHA-256 files for stable releases.
 - [x] Add [JSON v2](docs/cli-json.md) for confirmed transport and catalog
       errors on all three CLIs. Keep v1 as the default.
 - [x] Add [`exit-ip --json`](docs/cli-json.md#exit-ip) on Linux, Windows
@@ -180,7 +183,8 @@ See the [remaining release checks](#remaining-release-checks).
 
 #### Linux release checks
 
-- [ ] Rebuild the Debian package with `./scripts/build-deb` before sharing it.
+- [ ] Check both Debian packages and their checksums on the release
+      candidate. Test installation and switching variants on a disposable host.
 - [ ] Rebuild the [NixOS package](README.md#try-the-cli-from-a-local-checkout)
       from the release candidate. Run both [firewall VM tests](docs/firewall.md#verify-the-target-host)
       and repeat the isolated packet test on NixOS.

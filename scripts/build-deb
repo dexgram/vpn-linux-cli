@@ -7,18 +7,26 @@ cd "$(dirname "$0")/.."
 
 podman=no
 bundled=yes
-gui=no
+variant=
+usage() {
+    echo "Usage: $0 [--podman] [--external-engine] [--cli-only | --with-gui]"
+    echo "Build dexgram-vpn with the desktop and CLI by default."
+    echo "Use --cli-only for dexgram-vpn-cli without desktop components."
+    echo "Uses Debian 13 in Podman outside Debian/Ubuntu or when dpkg is missing."
+}
 for option in "$@"; do
     case "$option" in
         --podman) podman=yes ;;
         --external-engine) bundled=no ;;
-        --with-gui) gui=yes ;;
-        -h|--help)
-            echo "Usage: $0 [--podman] [--external-engine] [--with-gui]"
-            echo "Uses Debian 13 in Podman outside Debian/Ubuntu or when dpkg is missing."
-            exit 0
+        --cli-only|--with-gui)
+            if [[ -n $variant && $variant != "$option" ]]; then
+                echo "Choose either --cli-only or --with-gui." >&2
+                exit 2
+            fi
+            variant=$option
             ;;
-        *) echo "Usage: $0 [--podman] [--external-engine] [--with-gui]" >&2; exit 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
     esac
 done
 
@@ -32,7 +40,7 @@ if [[ $podman == yes || ! -f /etc/debian_version ]] || ! command -v dpkg >/dev/n
     fi
     args=()
     if [[ $bundled == no ]]; then args+=(--external-engine); fi
-    if [[ $gui == yes ]]; then args+=(--with-gui); fi
+    if [[ -n $variant ]]; then args+=("$variant"); fi
     exec ./packaging/debian/build-podman "${args[@]}"
 fi
 
@@ -76,8 +84,10 @@ export SOURCE_DATE_EPOCH
 mkdir -p target/dist
 work=$(mktemp -d "$PWD/target/.deb.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-root=$work/debian/dexgram-vpn
-doc=$root/usr/share/doc/dexgram-vpn
+package=dexgram-vpn
+if [[ $variant == --cli-only ]]; then package=dexgram-vpn-cli; fi
+root=$work/debian/$package
+doc=$root/usr/share/doc/$package
 mkdir -p "$root/DEBIAN" "$doc/examples"
 cp packaging/debian/{control,changelog} "$work/debian/"
 
@@ -86,7 +96,7 @@ unset DEXGRAM_NFT DEXGRAM_IP DEXGRAM_SYSTEMCTL DEXGRAM_LOGINCTL CARGO_BUILD_TARG
 packages=(-p dexgram-cli)
 test_flags=(--workspace)
 units=(systemd/dexgram-vpn{,-early}.service)
-if [[ $gui == yes ]]; then
+if [[ $package == dexgram-vpn ]]; then
     packages+=(-p dexgram-gui)
     units+=(systemd/dexgram-vpn-desktop@.service)
 else
@@ -126,15 +136,7 @@ if [[ $("$cli" --version) != "dexgram-vpn $upstream" ]]; then
 fi
 install -Dm755 "$cli" "$root/usr/bin/dexgram-vpn"
 install -Dm755 target/release/dexgram-vpn-exclude "$root/usr/bin/dexgram-vpn-exclude"
-if [[ $gui == yes ]]; then
-    version="$version+gui1"
-    sed -i "1s/([^)]*)/($version)/" "$work/debian/changelog"
-    # Iced loads the display backend dynamically, outside dpkg-shlibdeps.
-    sed -i \
-        -e '/^Depends:/s/, systemd$/, systemd (>= 254), libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libvulkan1, libegl1/' \
-        -e '/^Recommends:/s/$/, dbus-user-session, libpam-systemd, pkexec, fonts-dejavu-core/' \
-        -e '/^Suggests:/s/, libpam-systemd$//' \
-        -e '/^Description:/s/command-line/desktop and command-line/' "$work/debian/control"
+if [[ $package == dexgram-vpn ]]; then
     install -Dm755 target/release/dexgram-vpn-gui "$root/usr/bin/dexgram-vpn-gui"
     assets=crates/dexgram-gui/assets
     install -m644 "$assets"/{Unicode,flag-icons}-LICENSE "$doc/"
@@ -158,19 +160,19 @@ for script in postinst postrm; do
     install -m755 packaging/debian/reload-systemd "$root/DEBIAN/$script"
 done
 
-filename=dexgram-vpn_${version}_${arch}.deb
+filename=${package}_${version}_${arch}.deb
 (
     cd "$work"
-    binaries=(debian/dexgram-vpn/usr/bin/dexgram-vpn{,-exclude})
-    if [[ $gui == yes ]]; then binaries+=(debian/dexgram-vpn/usr/bin/dexgram-vpn-gui); fi
-    engine=debian/dexgram-vpn/usr/libexec/dexgram-vpn/trusttunnel_client
+    binaries=(debian/"$package"/usr/bin/dexgram-vpn{,-exclude})
+    if [[ $package == dexgram-vpn ]]; then binaries+=("debian/$package/usr/bin/dexgram-vpn-gui"); fi
+    engine=debian/$package/usr/libexec/dexgram-vpn/trusttunnel_client
     if [[ -f $engine ]]; then
         # A statically linked engine contributes no shared library dependencies.
         dynamic=$(readelf -d "$engine")
         if [[ $dynamic == *'(NEEDED)'* ]]; then binaries+=("$engine"); fi
     fi
     dpkg-shlibdeps "${binaries[@]}"
-    dpkg-gencontrol -Pdebian/dexgram-vpn -V"engine:Description=$description"
+    dpkg-gencontrol -p"$package" -P"debian/$package" -V"engine:Description=$description"
     cd "$root"
     find usr -type f -print0 | sort -z | xargs -0 md5sum >DEBIAN/md5sums
     find . -exec touch -h --date="@$SOURCE_DATE_EPOCH" {} +

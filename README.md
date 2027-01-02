@@ -27,9 +27,10 @@ official [TrustTunnel client](https://github.com/TrustTunnel/TrustTunnelClient)
 to run a SOCKS5 proxy for selected applications or a TUN interface for
 the whole machine.
 
-The optional [Linux desktop](docs/desktop.md) uses Iced and runs as the
-logged-in user. It can manage a personal SOCKS5 proxy or an authorized
-system VPN. On NixOS, [enable the desktop in the module](#enable-the-desktop-on-nixos).
+The [Linux desktop](docs/desktop.md) uses Iced and runs as the logged-in
+user. It can manage a personal SOCKS5 proxy or an authorized system VPN.
+The default Debian build includes the desktop. On NixOS,
+[enable the desktop in the module](#enable-the-desktop-on-nixos).
 To build both programs from a local checkout, run the following commands.
 
 ```sh
@@ -62,28 +63,35 @@ Already installed? [Check the connection](#first-connection),
 ### Install a published release
 
 Choose a [published release](https://github.com/dexgram/vpn-linux-cli/releases/latest)
-and download the `amd64` package built on Debian 13. Check that
+and download one `amd64` package built on Debian 13. Check that
 `dpkg --print-architecture` prints `amd64`. This build requires glibc 2.39
 or newer. Do not force installation on Debian 12 or Ubuntu 22.04.
 
-Download both files to the same directory. The example below uses
-[0.1.0](https://github.com/dexgram/vpn-linux-cli/releases/tag/0.1.0).
-Use the filenames from your release.
+Starting with 0.1.5, choose **one** of these packages. Both include
+TrustTunnel, the CLI, application exclusions and the systemd VPN service.
 
-- [dexgram-vpn_0.1.0-1_amd64.deb](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb)
-- [dexgram-vpn_0.1.0-1_amd64.deb.sha256](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb.sha256)
+| Package (0.1.5 example) | Choose it for |
+|---|---|
+| `dexgram-vpn_0.1.5-1_amd64.deb` (default) | Desktops. Includes the Iced GUI, launcher and panel icon. |
+| `dexgram-vpn-cli_0.1.5-1_amd64.deb` | Servers and terminal-only use. No graphical dependencies. |
 
-From that directory, verify the checksum and install with APT.
+Download the package and its matching `.sha256` file to the same directory.
+From that directory, set `package` to the exact filename you downloaded.
+The example selects the desktop build.
 
 ```sh
-sha256sum --check dexgram-vpn_0.1.0-1_amd64.deb.sha256 &&
-sudo apt install ./dexgram-vpn_0.1.0-1_amd64.deb &&
+package=dexgram-vpn_0.1.5-1_amd64.deb
+sha256sum --check "$package.sha256" &&
+sudo apt install "./$package" &&
 dexgram-vpn --version
 ```
 
-The package includes the CLI, TrustTunnel and both systemd units. APT
-installs the required networking tools. A fresh installation leaves the
-VPN stopped and disabled at boot. It creates no account profile. See the
+For the older CLI-only release 0.1.0, use the
+[original package](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb)
+and its [checksum](https://github.com/dexgram/vpn-linux-cli/releases/download/0.1.0/dexgram-vpn_0.1.0-1_amd64.deb.sha256).
+
+APT installs the required networking tools. A fresh installation leaves
+the VPN stopped and disabled at boot. It creates no account profile. See the
 [package guide](docs/debian.md) if you previously installed from source.
 
 For a [SOCKS5 proxy](#use-a-local-socks5-proxy), you can skip system DNS
@@ -92,15 +100,21 @@ or [Ubuntu 24.04 LTS](#ubuntu-2404-lts) before connecting.
 
 ### Test a local build on Debian or Ubuntu
 
-From the workspace root, [build the package](docs/releasing.md#test-a-local-debian-build)
+From the workspace root, [build the default package](docs/releasing.md#test-a-local-debian-build)
 and install it locally. For the 0.1.5 development build on amd64, run
 
 ```sh
 ./scripts/build-deb
 cd target/dist
 sha256sum --check dexgram-vpn_0.1.5-1_amd64.deb.sha256 &&
-sudo apt install ./dexgram-vpn_0.1.5-1_amd64.deb
+sudo apt install ./dexgram-vpn_0.1.5-1_amd64.deb &&
+dexgram-vpn-gui
 ```
+
+Run the GUI without sudo. The [desktop socket](docs/desktop.md#system-vpn-access)
+stays disabled until an administrator grants access. To build the
+[CLI-only alternative](docs/debian.md#choose-a-package), run
+`./scripts/build-deb --cli-only` from the workspace root.
 
 If you already installed another test build with the same version, run
 `sudo apt install --reinstall ./dexgram-vpn_0.1.5-1_amd64.deb` instead.
@@ -146,8 +160,10 @@ to test network outages and recovery on a disposable machine.
 ## Install the system VPN on NixOS
 
 The [NixOS module](nixos-module.nix) installs the CLI, TrustTunnel, networking
-tools and systemd units. To build 0.1.5, use a `nixpkgs` revision that
-provides Rust and Cargo 1.88 or newer.
+tools and systemd units. The [configuration example](#configure-the-service)
+also builds the GUI and grants desktop access to the users you list.
+To build 0.1.5, use a `nixpkgs` revision that provides Rust and Cargo 1.88
+or newer.
 
 Open `/etc/nixos/configuration.nix` with `sudoedit`.
 Choose **one** of the following imports and add it inside your existing
@@ -213,10 +229,14 @@ stable import when testing is complete.
 
 ### Configure the service
 
-Place these settings **outside** the imports list. Declare each option
-only once. Leave `autoStart` off until you have created the system profile
-and tested the connection. If you want the [desktop app](#enable-the-desktop-on-nixos),
-include `desktopUsers` in this block before rebuilding.
+Place these settings **outside** the imports list. If you already have
+a `services.dexgram-vpn` block, add only the missing options. Leave
+`autoStart` off until you have created the system profile and tested it.
+
+**For the GUI and CLI**, use the 0.1.5 module or newer. Replace `alice`
+with your Linux login (run `id -un` without sudo). Only list trusted
+users. Their applications can read system VPN metadata and an active
+local session can control the VPN for everyone on the machine.
 
 ```nix
 # DexGram VPN
@@ -224,8 +244,13 @@ services.resolved.enable = true;
 services.dexgram-vpn = {
   enable = true;
   autoStart = false;
+  desktopUsers = [ "alice" ];
 };
 ```
+
+**For the CLI alone**, omit `desktopUsers`. The module defaults to an
+empty list. Older modules such as the pinned 0.1.0 example above also
+require you to omit this option.
 
 Enable `systemd-resolved` for automatic tunnel DNS. **Keep the account
 number out of `configuration.nix`, Git and the Nix store.** Apply the
@@ -237,28 +262,20 @@ systemctl is-active systemd-resolved &&
 dexgram-vpn --version
 ```
 
-Continue to [First connection](#first-connection). If you enabled the resolver
-with the VPN already running, restart the service once with
-`sudo systemctl restart dexgram-vpn` to register the tunnel DNS settings.
+For the GUI, [sign back in and open DexGram VPN](#enable-the-desktop-on-nixos).
+For the CLI, continue to [First connection](#first-connection).
+If you enabled the resolver with the VPN already running, restart the
+service once with `sudo systemctl restart dexgram-vpn` to register the
+tunnel DNS settings.
 See [DNS recovery on NixOS](docs/troubleshooting.md#recover-dns-on-nixos)
 if DNS problems prevent a rebuild.
 
 ### Enable the desktop on NixOS
 
-Use a module revision that includes the desktop option, such as the 0.1.5
-development version. Add this line **inside** the existing
-`services.dexgram-vpn` block and replace `alice` with your Linux login.
-
-```nix
-desktopUsers = [ "alice" ];
-```
-
-**Only list trusted users.** Their applications can read system VPN
-metadata and server lists. An active local login also allows them to
-start, switch and stop the VPN for everyone on the machine.
-
-The module builds the GUI, adds the listed users to the `dexgram-vpn`
-group and enables the [desktop socket](docs/desktop.md#system-vpn-access).
+With a nonempty `desktopUsers` list in the [service configuration](#configure-the-service),
+the module sets `withGui = true` automatically. It builds `dexgram-vpn-gui`,
+adds the listed users to the `dexgram-vpn` group and enables the
+[desktop socket](docs/desktop.md#system-vpn-access).
 If you override `services.dexgram-vpn.package`, build that package with
 `withGui = true;` as well.
 
@@ -792,6 +809,8 @@ nix-build &&
 ./result/bin/dexgram-vpn check FR --protocol auto
 ```
 
+For a local build with the GUI, use `nix-build --arg withGui true`.
+To grant desktop access to the system VPN, [configure the module](#configure-the-service).
 For a Cargo build in the development shell, use
 `nix-shell --run 'cargo run --locked -- check FR'`.
 
@@ -811,12 +830,13 @@ for isolated kernel tests and checks on a real machine.
 
 ### Build a Debian package
 
-Run `./scripts/build-deb` to package the current checkout. It builds
+Run `./scripts/build-deb` for the desktop and CLI or
+`./scripts/build-deb --cli-only` for the CLI alone. The script builds
 natively on Debian and uses rootless Podman on NixOS. If the host Rust
 toolchain is too old, [build with Podman](docs/releasing.md#test-a-local-debian-build)
 using `./scripts/build-deb --podman`. The `.deb` and
 checksum appear in `target/dist/`. Pushing a new [stable tag](docs/releasing.md#publish-from-a-tag)
-automatically publishes the Debian package, NixOS source archive and
+automatically publishes both Debian packages, the NixOS source archive and
 their SHA-256 checksums. RPM packaging is planned.
 
 ## Troubleshooting

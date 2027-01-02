@@ -6,9 +6,18 @@ deb=${1:?Usage: tests/deb.sh PACKAGE.deb}
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
-[[ $(dpkg-deb -f "$deb" Package) == dexgram-vpn ]]
-[[ $(dpkg-deb -f "$deb" Architecture) == "$(dpkg --print-architecture)" ]]
+package=$(dpkg-deb -f "$deb" Package)
+case "$package" in
+    dexgram-vpn) other=dexgram-vpn-cli ;;
+    dexgram-vpn-cli) other=dexgram-vpn ;;
+    *) echo "Unexpected Debian package: $package" >&2; exit 1 ;;
+esac
+[[ $(dpkg-deb -f "$deb" Conflicts) == "$other" ]]
+[[ $(dpkg-deb -f "$deb" Replaces) == "$other" ]]
+arch=$(dpkg --print-architecture)
+[[ $(dpkg-deb -f "$deb" Architecture) == "$arch" ]]
 version=$(dpkg-deb -f "$deb" Version)
+[[ ${deb##*/} == "${package}_${version}_${arch}.deb" ]]
 dpkg-deb --raw-extract "$deb" "$root"
 (cd "$root" && md5sum --check --quiet DEBIAN/md5sums)
 dpkg-deb --fsys-tarfile "$deb" | tar --numeric-owner -tvf - |
@@ -32,23 +41,27 @@ units=$root/usr/lib/systemd/system
 grep -Fx 'ExecStart=/usr/bin/dexgram-vpn service' "$units/dexgram-vpn.service" >/dev/null
 grep -Fx 'ExecStart=/usr/bin/dexgram-vpn firewall early-boot' "$units/dexgram-vpn-early.service" >/dev/null
 grep -Fx 'Requires=dexgram-vpn-early.service' "$units/dexgram-vpn.service" >/dev/null
-if [[ $version == *+gui1 ]]; then
+doc=$root/usr/share/doc/$package
+launcher=$root/usr/share/applications/com.dexgram.VPN.desktop
+icon=$root/usr/share/icons/hicolor/scalable/apps/com.dexgram.VPN.svg
+deps=$(dpkg-deb -f "$deb" Depends)
+if [[ $package == dexgram-vpn ]]; then
     [[ -x $cli-gui && ! -u $cli-gui && ! -g $cli-gui ]]
-    grep -Fx 'Exec=dexgram-vpn-gui' "$root/usr/share/applications/com.dexgram.VPN.desktop" >/dev/null
-    [[ -s $root/usr/share/icons/hicolor/scalable/apps/com.dexgram.VPN.svg ]]
-    [[ -s $root/usr/share/doc/dexgram-vpn/desktop.md ]]
+    grep -Fx 'Exec=dexgram-vpn-gui' "$launcher" >/dev/null
+    [[ -s $icon && -s $doc/desktop.md && -s $doc/Unicode-LICENSE && -s $doc/flag-icons-LICENSE ]]
     grep -Fx 'ExecStart=/usr/bin/dexgram-vpn internal-desktop' "$units/dexgram-vpn-desktop@.service" >/dev/null
     grep -Fx 'SocketGroup=dexgram-vpn' "$units/dexgram-vpn-desktop.socket" >/dev/null
     grep -Fx 'SocketMode=0660' "$units/dexgram-vpn-desktop.socket" >/dev/null
-    dpkg-deb -f "$deb" Depends | grep -F 'libwayland-client0' >/dev/null
+    [[ $deps == *'systemd (>= 254)'* && $deps == *libwayland-client0* && $deps == *libx11-6* ]]
     dpkg-deb -f "$deb" Recommends | grep -F 'libpam-systemd' >/dev/null
 else
-    [[ ! -e $cli-gui && ! -e $units/dexgram-vpn-desktop.socket ]]
+    [[ ! -e $cli-gui && ! -e $launcher && ! -e $icon && ! -e $doc/desktop.md ]]
+    [[ ! -e $units/dexgram-vpn-desktop.socket && ! -e $units/dexgram-vpn-desktop@.service ]]
+    [[ $deps != *libwayland* && $deps != *libx11* && $deps != *libvulkan* && $deps != *libegl* ]]
     dpkg-deb -f "$deb" Suggests | grep -F 'libpam-systemd' >/dev/null
 fi
 
 libexec=$root/usr/libexec/dexgram-vpn
-doc=$root/usr/share/doc/dexgram-vpn
 if [[ $version == *~external* ]]; then
     [[ -x $libexec/fetch-engine && ! -e $libexec/trusttunnel_client ]]
     sh -n "$libexec/fetch-engine"
@@ -69,4 +82,4 @@ if "$cli" service --config "$profile" --check-config >/dev/null 2>&1; then
     echo "Insecure service profile unexpectedly accepted." >&2
     exit 1
 fi
-echo "Package smoke tests passed for $version."
+echo "Package smoke tests passed for $package $version."

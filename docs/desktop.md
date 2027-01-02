@@ -31,27 +31,26 @@ Use **Account** to save a number or forget a personal login. The GUI sends
 the number through a pipe and clears the entry. It does not keep a copy
 in its settings.
 
-## Install the optional desktop package
+## Install the desktop package
 
 On a Debian or Ubuntu build machine, build from the full source workspace
-with the [package prerequisites](releasing.md). This creates a separate
-`+gui1` build of the same package, including the CLI, desktop launcher,
+with the [package prerequisites](releasing.md). The default `dexgram-vpn`
+package includes the Iced GUI, CLI, launcher, panel icon, TrustTunnel
 engine and systemd units.
 
 ```sh
-./scripts/build-deb --with-gui
+./scripts/build-deb
 ```
 
-Install the resulting file from `target/dist` with APT. See the
-[Debian guide](debian.md) for upgrades and removal. The desktop socket
-remains disabled until an administrator grants access.
+Install the resulting file from `target/dist` with APT. The alternative
+`dexgram-vpn-cli` package omits the desktop. See the [Debian guide](debian.md)
+for switching packages, upgrades and removal. The desktop socket remains
+disabled until an administrator grants access.
 
-On NixOS, import the [module](../nixos-module.nix) and list the local
-users who should have system access. Replace `alice` with an existing
-login. A custom `package` must include the desktop units. To build only
-the optional package, use `nix-build --arg withGui true`. For Cargo
-development, enter `nix-shell --arg withGui true` before building and
-running the programs. This provides the display libraries and keyring tool.
+On NixOS, [import the module](../README.md#install-the-system-vpn-on-nixos)
+and list the trusted local users who should have system access. Replace
+`alice` with your Linux login. If the service is already enabled, add
+`desktopUsers` inside the existing block.
 
 ```nix
 services.dexgram-vpn = {
@@ -61,9 +60,17 @@ services.dexgram-vpn = {
 };
 ```
 
-The module provisions the group and socket when `desktopUsers` is nonempty.
-Sign out and back in after changes to group membership. Keep the system
-account in the service's private file.
+A nonempty `desktopUsers` list automatically selects `withGui = true` for
+the default package, installs the GUI alongside the CLI, adds the listed
+users to the `dexgram-vpn` group and enables the socket. Omit the list for
+a CLI-only installation. If you supply a custom `package`, build it with
+`withGui = true` to include the desktop units.
+
+Run `sudo nixos-rebuild switch` and sign out and back in after changes to
+group membership. Keep the system account in the service's private file.
+For a local package build, use `nix-build --arg withGui true`. For Cargo
+development, `nix-shell --arg withGui true` provides the display libraries
+and keyring tool.
 
 ## System VPN access
 
